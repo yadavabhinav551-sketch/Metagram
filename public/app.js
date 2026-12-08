@@ -90,6 +90,10 @@ const state = {
   privacyAutoLockTimer: null,
   privacyAwayStartedAt: Number(localStorage.getItem("privacyAwayStartedAt") || 0),
   calculatorAdvancedMode: false,
+  outboxInFlight: new Set(),
+  outboxRetryTimer: null,
+  messageReadTimer: null,
+  conversationRefreshTimer: null,
   offlineOutbox: (() => {
     try {
       return JSON.parse(localStorage.getItem("offlineOutbox") || "[]");
@@ -1211,21 +1215,22 @@ function connectSocket() {
     if (message.senderId !== state.user.id) {
       state.socket.emit("message:delivered", { messageId: message.id });
     }
-    if (message.conversationId === state.activeConversation?.id) {
-      loadMessages(state.activeConversation.id, message.senderId !== state.user.id);
+    applyRealtimeMessage(message);
+    if (message.senderId !== state.user.id && canMarkActiveConversationRead(message.conversationId)) {
+      scheduleActiveConversationRead(message.conversationId);
     }
-    loadConversations();
     notifyNewMessage(message);
   });
   state.socket.on("message:status", ({ messageId, readBy, readDetails, deliveredTo, deliveredDetails }) => {
     const message = state.messages.find((item) => item.id === messageId);
-    if (message) {
+    if (message && state.activeConversation?.id === message.conversationId) {
       message.readBy = readBy || message.readBy;
       message.readDetails = readDetails || message.readDetails;
       message.deliveredTo = deliveredTo || message.deliveredTo;
       message.deliveredDetails = deliveredDetails || message.deliveredDetails;
+      cacheMessages(message.conversationId);
+      renderMessageDeliveryStatus(message);
     }
-    renderMessages({ preserveScroll: true });
   });
   state.socket.on("message:edited", ({ message }) => {
     const index = state.messages.findIndex((item) => item.id === message?.id);
@@ -3021,7 +3026,9 @@ function renderMessages({ preserveScroll = true } = {}) {
           <time>${new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
           ${message.editedAt ? `<span class="edited-label">edited</span>` : ""}
           ${starred ? `<span class="star-label">saved</span>` : ""}
-          ${own ? `<span class="ticks ${ticks === "blue" ? "blue" : ""}">${ticks === "single" ? "&check;" : "&check;&check;"}</span>` : ""}
+          ${own ? (message.deliveryFailed
+            ? `<span class="delivery-failed">Not sent</span>`
+            : `<span class="ticks ${ticks === "blue" ? "blue" : ""}">${ticks === "single" ? "&check;" : "&check;&check;"}</span>`) : ""}
         </footer>
         ${state.reactionPickerMessageId === message.id ? renderReactionPicker(message) : ""}
       </article>`;
@@ -3037,6 +3044,25 @@ function renderMessages({ preserveScroll = true } = {}) {
   renderReplyComposer();
   renderEditComposer();
   updateBulkActions();
+}
+
+function renderMessageDeliveryStatus(message) {
+  const article = $("messages").querySelector(`[data-message="${CSS.escape(message.id)}"]`);
+  const footer = article?.querySelector("footer");
+  if (!footer) return;
+  let status = footer.querySelector(".ticks, .delivery-failed");
+  if (!status) {
+    status = document.createElement("span");
+    footer.append(status);
+  }
+  if (message.deliveryFailed) {
+    status.className = "delivery-failed";
+    status.textContent = "Not sent";
+    return;
+  }
+  const ticks = tickLabel(message);
+  status.className = `ticks ${ticks === "blue" ? "blue" : ""}`;
+  status.innerHTML = ticks === "single" ? "&check;" : "&check;&check;";
 }
 
 function updateBulkActions() {
@@ -3555,10 +3581,10 @@ async function sendPendingShare() {
         conversationId = conversation.id;
       }
       if (state.pendingShare.text) {
-        state.socket.emit("message:send", { conversationId, text: state.pendingShare.text });
+        queueMessageForDelivery({ conversationId, text: state.pendingShare.text }, { optimistic: false });
       }
       for (const media of state.pendingShare.media || []) {
-        state.socket.emit("message:send", { conversationId, media });
+        queueMessageForDelivery({ conversationId, media }, { optimistic: false });
       }
     }
     if (state.pendingShare.id) {
@@ -3587,6 +3613,90 @@ function saveOfflineOutbox() {
   localStorage.setItem("offlineOutbox", JSON.stringify(state.offlineOutbox));
 }
 
+function canMarkActiveConversationRead(conversationId) {
+  return state.activeConversation?.id === conversationId
+    && state.mainTab === "chats"
+    && document.visibilityState === "visible"
+    && !$("chatView").classList.contains("hidden")
+    && $("chatView").classList.contains("conversation-open")
+    && (!privacyEnabled() || Boolean(state.privacyToken));
+}
+
+function scheduleActiveConversationRead(conversationId) {
+  clearTimeout(state.messageReadTimer);
+  state.messageReadTimer = setTimeout(async () => {
+    state.messageReadTimer = null;
+    if (!canMarkActiveConversationRead(conversationId)) return;
+    const lockCode = state.activeConversation.locked ? state.lockedChatCode : "";
+    try {
+      const { statuses = [] } = await api(`/api/conversations/${encodeURIComponent(conversationId)}/read`, {
+        method: "POST",
+        body: JSON.stringify({ lockCode })
+      });
+      const statusById = new Map(statuses.map((status) => [status.id, status]));
+      if (statusById.size && state.activeConversation?.id === conversationId) {
+        state.messages = state.messages.map((message) => (
+          statusById.has(message.id) ? { ...message, ...statusById.get(message.id) } : message
+        ));
+        cacheMessages(conversationId);
+        renderMessages({ preserveScroll: true });
+      }
+      const conversation = state.conversations.find((item) => item.id === conversationId);
+      if (conversation) {
+        conversation.unreadCount = 0;
+        cacheConversations();
+        renderConversations();
+      }
+    } catch (error) {
+      console.error("Could not mark conversation messages as read:", error);
+    }
+  }, 120);
+}
+
+function scheduleConversationRefresh() {
+  clearTimeout(state.conversationRefreshTimer);
+  state.conversationRefreshTimer = setTimeout(() => {
+    state.conversationRefreshTimer = null;
+    loadConversations().catch((error) => {
+      console.error("Could not refresh conversations:", error);
+    });
+  }, 200);
+}
+
+function applyRealtimeMessage(message) {
+  if (!message?.id || !message.conversationId) return;
+  const isActiveConversation = state.activeConversation?.id === message.conversationId;
+  if (isActiveConversation) {
+    const existingIndex = state.messages.findIndex((item) => (
+      item.id === message.id
+      || (message.clientMessageId && item.clientMessageId === message.clientMessageId)
+    ));
+    if (existingIndex < 0) state.messages.push(message);
+    else state.messages[existingIndex] = message;
+    state.messages.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+    cacheMessages(message.conversationId);
+    renderMessages({ preserveScroll: true });
+  }
+
+  const conversation = state.conversations.find((item) => item.id === message.conversationId);
+  if (!conversation) {
+    scheduleConversationRefresh();
+    return;
+  }
+  const isNewConversationMessage = conversation.lastMessage?.id !== message.id;
+  conversation.lastMessage = message;
+  if (isActiveConversation) state.activeConversation.lastMessage = message;
+  if (
+    message.senderId !== state.user.id
+    && isNewConversationMessage
+    && !canMarkActiveConversationRead(message.conversationId)
+  ) {
+    conversation.unreadCount = Number(conversation.unreadCount || 0) + 1;
+  }
+  cacheConversations();
+  renderConversations();
+}
+
 function updateCachedConversationPreview(conversationId, message) {
   const conversation = state.conversations.find((item) => item.id === conversationId);
   if (!conversation) return;
@@ -3595,14 +3705,15 @@ function updateCachedConversationPreview(conversationId, message) {
   renderConversations();
 }
 
-function addLocalOutgoingMessage({ conversationId, text, replyToId }) {
+function addLocalOutgoingMessage({ conversationId, text, media, replyToId, clientMessageId }) {
   const replyTo = state.messages.find((message) => message.id === replyToId);
   const message = {
     id: `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    clientMessageId,
     conversationId,
     senderId: state.user.id,
-    text: text.trim(),
-    media: null,
+    text: String(text || "").trim(),
+    media: media || null,
     createdAt: new Date().toISOString(),
     deliveredTo: [],
     readBy: [state.user.id],
@@ -3624,29 +3735,87 @@ function addLocalOutgoingMessage({ conversationId, text, replyToId }) {
   return message;
 }
 
-function sendTextMessage(conversationId, text, replyToId = null) {
-  const payload = { conversationId, text: text.trim(), replyToId };
-  if (!payload.text) return;
-  if (state.socket?.connected) {
-    state.socket.emit("message:send", payload);
-    return;
-  }
-  state.offlineOutbox.push({ ...payload, queuedAt: new Date().toISOString() });
+function queueMessageForDelivery(payload, { optimistic = true } = {}) {
+  const queuedMessage = {
+    ...payload,
+    clientMessageId: payload.clientMessageId
+      || window.crypto?.randomUUID?.()
+      || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  };
+  if (!String(queuedMessage.text || "").trim() && !queuedMessage.media) return;
+  state.offlineOutbox.push({ ...queuedMessage, queuedAt: new Date().toISOString() });
   saveOfflineOutbox();
-  addLocalOutgoingMessage(payload);
+  if (optimistic && state.activeConversation?.id === queuedMessage.conversationId) {
+    addLocalOutgoingMessage(queuedMessage);
+  }
+  sendQueuedMessage(queuedMessage);
+}
+
+function removeFromOfflineOutbox(clientMessageId) {
+  state.offlineOutbox = state.offlineOutbox.filter((item) => item.clientMessageId !== clientMessageId);
+  saveOfflineOutbox();
+}
+
+function markOutgoingMessageFailed(clientMessageId) {
+  const message = state.messages.find((item) => item.clientMessageId === clientMessageId);
+  if (!message) return;
+  message.pending = false;
+  message.deliveryFailed = true;
+  cacheMessages(message.conversationId);
+  renderMessages({ preserveScroll: true });
+}
+
+function scheduleOutboxRetry() {
+  if (state.outboxRetryTimer) return;
+  state.outboxRetryTimer = setTimeout(() => {
+    state.outboxRetryTimer = null;
+    flushOfflineOutbox().catch((error) => {
+      console.error("Could not retry queued messages:", error);
+    });
+  }, 1500);
+}
+
+function sendQueuedMessage(payload) {
+  const socket = state.socket;
+  const clientMessageId = payload.clientMessageId;
+  if (!socket?.connected || !clientMessageId || state.outboxInFlight.has(clientMessageId)) return;
+  state.outboxInFlight.add(clientMessageId);
+  socket.timeout(10000).emit("message:send", payload, (timeoutError, result) => {
+    state.outboxInFlight.delete(clientMessageId);
+    if (state.socket !== socket) {
+      if (state.socket?.connected) scheduleOutboxRetry();
+      return;
+    }
+    if (timeoutError || !result?.ok) {
+      if (!timeoutError && result?.retryable === false) {
+        removeFromOfflineOutbox(clientMessageId);
+        markOutgoingMessageFailed(clientMessageId);
+        showAppMessage("Message not sent", result.error || "Please check the chat and try again.")
+          .catch((error) => console.error("Could not display message delivery error:", error));
+        return;
+      }
+      scheduleOutboxRetry();
+      return;
+    }
+    removeFromOfflineOutbox(clientMessageId);
+    if (result.message) applyRealtimeMessage(result.message);
+  });
+}
+
+function sendTextMessage(conversationId, text, replyToId = null) {
+  const normalizedText = text.trim();
+  if (!normalizedText) return;
+  queueMessageForDelivery({ conversationId, text: normalizedText, replyToId });
 }
 
 async function flushOfflineOutbox() {
   if (!state.offlineOutbox.length || !state.socket?.connected) return;
   if (privacyEnabled() && !state.privacyToken && !(await refreshPrivacyTokenFromCachedPin())) return;
-  const queued = [...state.offlineOutbox];
-  state.offlineOutbox = [];
-  saveOfflineOutbox();
-  queued.forEach((payload) => state.socket.emit("message:send", payload));
-  if (state.activeConversation) {
-    await loadMessages(state.activeConversation.id).catch(() => {});
+  for (const payload of state.offlineOutbox) {
+    payload.clientMessageId ||= window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    sendQueuedMessage(payload);
   }
-  await loadConversations().catch(() => {});
+  saveOfflineOutbox();
 }
 
 function notifyNewMessage(message) {
@@ -4093,7 +4262,11 @@ async function sendMediaFile(file) {
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || "Upload failed.");
-  state.socket.emit("message:send", { conversationId: state.activeConversation.id, media: data.media, replyToId: state.replyToMessageId });
+  queueMessageForDelivery({
+    conversationId: state.activeConversation.id,
+    media: data.media,
+    replyToId: state.replyToMessageId
+  });
   clearReplyComposer();
 }
 
@@ -4110,7 +4283,7 @@ async function uploadMediaToConversation(file, conversationId, text = "") {
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || "Upload failed.");
-  state.socket.emit("message:send", { conversationId, media: data.media, text });
+  queueMessageForDelivery({ conversationId, media: data.media, text });
   return data.media;
 }
 

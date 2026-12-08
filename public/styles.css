@@ -3078,6 +3078,11 @@ input:focus, select:focus {
   color: #34b7f1;
 }
 
+.delivery-failed {
+  color: var(--wa-danger);
+  font-weight: 600;
+}
+
 .reply-preview-card {
   padding: 6px 10px;
   margin-bottom: 6px;

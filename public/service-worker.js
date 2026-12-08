@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v154-scroll-flash-fix";
+const CACHE_VERSION = "calculator-pwa-v155-conversation-fast-reliable";
 const APP_SHELL = [
   "/",
   "/offline.html",

@@ -4998,11 +4998,51 @@ io.on("connection", (socket) => {
     markMessageDelivered(message, socket.user.id);
   });
 
-  socket.on("message:send", ({ conversationId, text = "", media = null, replyToId = null }) => {
-    if (socket.user?.deleted || socket.user?.blocked || socket.user?.suspended) return;
+  socket.on("message:send", (payload = {}, acknowledge) => {
+    const respond = typeof acknowledge === "function" ? acknowledge : () => {};
+    const reject = (error) => respond({ ok: false, error, retryable: false });
+    const {
+      conversationId,
+      text = "",
+      media = null,
+      replyToId = null,
+      clientMessageId
+    } = payload || {};
+    const messageText = typeof text === "string" ? text.trim() : "";
+    if (socket.user?.deleted || socket.user?.blocked || socket.user?.suspended) {
+      reject("Your account cannot send messages.");
+      return;
+    }
     const conversation = db.conversations.find((item) => item.id === conversationId && item.participants.includes(socket.user?.id));
-    if (!conversation || (!text.trim() && !media)) return;
-    if (!conversation.groupId && blockedBetween(socket.user.id, otherParticipant(conversation, socket.user.id))) return;
+    if (!conversation) {
+      reject("Conversation not found.");
+      return;
+    }
+    if (!messageText && !media) {
+      reject("Message cannot be empty.");
+      return;
+    }
+    if (clientMessageId !== undefined && (
+      typeof clientMessageId !== "string"
+      || clientMessageId.length > 128
+      || !/^[a-zA-Z0-9_-]+$/.test(clientMessageId)
+    )) {
+      reject("Invalid message delivery ID.");
+      return;
+    }
+    if (!conversation.groupId && blockedBetween(socket.user.id, otherParticipant(conversation, socket.user.id))) {
+      reject("This conversation cannot receive messages.");
+      return;
+    }
+    if (clientMessageId) {
+      const duplicate = db.messages.find((item) => item.conversationId === conversationId
+        && item.senderId === socket.user.id
+        && item.clientMessageId === clientMessageId);
+      if (duplicate) {
+        respond({ ok: true, message: duplicate });
+        return;
+      }
+    }
     const repliedMessage = replyToId
       ? db.messages.find((item) => item.id === replyToId && item.conversationId === conversation.id)
       : null;
@@ -5011,7 +5051,8 @@ io.on("connection", (socket) => {
       id: crypto.randomUUID(),
       conversationId,
       senderId: socket.user.id,
-      text: text.trim(),
+      text: messageText,
+      ...(clientMessageId ? { clientMessageId } : {}),
       media,
       createdAt: now,
       deliveredTo: [],
@@ -5029,6 +5070,7 @@ io.on("connection", (socket) => {
     saveDb();
     io.to([conversationId, ...conversation.participants]).emit("message:new", message);
     io.to("admins").emit("admin:message", message);
+    respond({ ok: true, message });
 
     const pushPayload = {
       title: `New message from ${socket.user.displayName || socket.user.userId}`,
