@@ -50,7 +50,8 @@ html, body {
   min-height: 100dvh;
   margin: 0;
   padding: 0;
-  overflow-x: hidden;
+  overflow: hidden;
+  overscroll-behavior: none;
   font-family: var(--font-main);
   background: var(--wa-bg);
   color: var(--wa-text-primary);

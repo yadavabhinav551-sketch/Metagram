@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v153-profile-admin-password-guidance";
+const CACHE_VERSION = "calculator-pwa-v154-scroll-flash-fix";
 const APP_SHELL = [
   "/",
   "/offline.html",

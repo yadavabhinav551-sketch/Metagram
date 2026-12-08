@@ -42,12 +42,30 @@
         if (themeColor) themeColor.content = theme === "light" ? "#f0f2f5" : "#000000";
       })();
     </script>
+    <style>
+      html, body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        background: #000;
+        overscroll-behavior: none;
+      }
+
+      body {
+        overflow: hidden;
+      }
+
+      html:not(.styles-ready) .app-shell {
+        visibility: hidden;
+      }
+    </style>
     <title>Calculator</title>
     <link rel="manifest" href="/manifest.json">
     <link rel="icon" href="/icons/calculator-192.png" type="image/png">
     <link rel="apple-touch-icon" href="/icons/ios-calculator-icon.png">
-    <link rel="preload" href="/styles.css?v=v149-account-change-otp-validity" as="style">
-    <link rel="stylesheet" href="/styles.css?v=v149-account-change-otp-validity">
+    <link rel="preload" href="/styles.css?v=v150-scroll-flash-fix" as="style">
+    <link rel="stylesheet" href="/styles.css?v=v150-scroll-flash-fix">
+    <script>document.documentElement.classList.add("styles-ready");</script>
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script src="/socket.io/socket.io.js" defer></script>
     <script src="/app.js?v=v149-account-change-otp-validity" defer></script>
