@@ -37,6 +37,8 @@ const state = {
   mainTab: "chats",
   conversationView: "active",
   activeConversation: null,
+  activeViewSessionId: null,
+  viewedAfterViewingIds: new Set(),
   contactDetailsConversationId: null,
   messages: [],
   messageExpirationTimer: null,
@@ -113,6 +115,8 @@ const state = {
   userActionClickResetTimer: null,
   updateNotify: null,
   updateBlocked: false,
+  pendingLaunchAction: null,
+  nativeOverlayOpen: false,
   call: {
     peerConnection: null,
     localStream: null,
@@ -330,6 +334,7 @@ function applyThemePreference(preference) {
   document.documentElement.dataset.theme = resolvedTheme;
   const themeColor = document.querySelector('meta[name="theme-color"]');
   if (themeColor) themeColor.content = resolvedTheme === "light" ? "#f0f2f5" : "#000000";
+  syncAndroidSystemBars();
 }
 
 function getThemePreference() {
@@ -483,12 +488,17 @@ function ensureTopbarControlsVisible() {
   ["panicHideBtn", "topbarMenuBtn", "profileBtn", "forgotHiddenSecretBtn", "sidebarInstallBtn", "shareAppBtn", "logoutBtn"].forEach((id) => {
     const button = $(id);
     if (!button) return;
+    if (id === "sidebarInstallBtn" && isAndroidNativeApp()) {
+      button.classList.add("hidden");
+      return;
+    }
     button.classList.remove("hidden");
     button.hidden = false;
     button.style.removeProperty("display");
     button.style.removeProperty("visibility");
     button.style.removeProperty("opacity");
   });
+  if (isAndroidNativeApp()) setInstallButtonsVisible(false);
 }
 
 function normalizeUiText() {
@@ -1104,6 +1114,7 @@ async function establishSession({ token, privacyToken, user }) {
     sessionStorage.setItem("privacyToken", privacyToken);
   }
   localStorage.setItem("chatToken", token);
+  notifyAndroidPushBridge({ type: "auth", token });
   cacheCurrentUser();
   showChat();
   connectSocket();
@@ -1150,6 +1161,7 @@ function showChat() {
   syncPrivacySettings();
   syncMessageAutoDeleteSettings();
   clearPrivacyAwayLock();
+  syncAndroidSystemBars();
   requestNotificationPermission();
   if ("Notification" in window && Notification.permission === "granted") {
     ensurePushSubscription().catch(() => {});
@@ -1171,6 +1183,10 @@ async function showAuth() {
 }
 
 async function logout() {
+  if (state.activeConversation?.id) {
+    flushAfterViewingMessages(state.activeConversation.id, { keepalive: true });
+  }
+  notifyAndroidPushBridge({ type: "logout" });
   localStorage.removeItem("chatToken");
   sessionStorage.removeItem("privacyToken");
   sessionStorage.removeItem("adminUserMode");
@@ -1187,6 +1203,7 @@ async function logout() {
   state.user = null;
   state.offlineOutbox = [];
   await showAuth();
+  syncAndroidSystemBars();
 }
 
 function connectSocket() {
@@ -1230,6 +1247,7 @@ function connectSocket() {
       message.deliveredDetails = deliveredDetails || message.deliveredDetails;
       cacheMessages(message.conversationId);
       renderMessageDeliveryStatus(message);
+      recordViewedAfterViewingMessages(message.conversationId);
     }
   });
   state.socket.on("message:edited", ({ message }) => {
@@ -1247,11 +1265,19 @@ function connectSocket() {
     loadConversations();
   });
   state.socket.on("message:deleted", ({ messageId, conversationId, deletedFor }) => {
-    if (conversationId !== state.activeConversation?.id || !deletedFor?.includes(state.user.id)) return;
+    if (!deletedFor?.includes(state.user.id)) return;
+    const cached = loadCachedMessages(conversationId).filter((message) => message.id !== messageId);
+    cacheMessages(conversationId, cached);
+    if (conversationId !== state.activeConversation?.id) {
+      loadConversations().catch(() => {});
+      return;
+    }
     state.messages = state.messages.filter((message) => message.id !== messageId);
+    state.viewedAfterViewingIds.delete(messageId);
     state.selectedMessageIds.delete(messageId);
     renderMessages();
     updateBulkActions();
+    loadConversations().catch(() => {});
   });
   state.socket.on("conversation:cleared", ({ conversationId }) => {
     if (conversationId === state.activeConversation?.id) {
@@ -1339,10 +1365,45 @@ function connectSocket() {
   });
 }
 
+function captureLaunchActionFromUrl(rawUrl = location.href) {
+  try {
+    const parsed = new URL(rawUrl, location.origin);
+    const searchParams = parsed.searchParams;
+    const conversationId = searchParams.get("conversationId");
+    if (!conversationId) return null;
+    const action = {
+      type: searchParams.get("incomingCall") === "1" && searchParams.get("fromUserId") ? "call" : "conversation",
+      conversationId,
+      fromUserId: searchParams.get("fromUserId") || "",
+      fromName: searchParams.get("fromName") || "User",
+      callType: searchParams.get("callType") === "video" ? "video" : "voice",
+      callAction: searchParams.get("callAction") || ""
+    };
+    state.pendingLaunchAction = action;
+    return action;
+  } catch {
+    return null;
+  }
+}
+
+async function consumePendingLaunchAction() {
+  const action = state.pendingLaunchAction;
+  if (!action || !state.user || (privacyEnabled() && !state.privacyToken && navigator.onLine)) return;
+  state.pendingLaunchAction = null;
+  await openConversationById(action.conversationId).catch(() => {});
+  if (action.type === "call" && action.fromUserId) {
+    handleNativeCallAction(action);
+  }
+  if (location.search.includes("conversationId=")) {
+    history.replaceState(null, "", `/?conversationId=${encodeURIComponent(action.conversationId)}`);
+  }
+}
+
 async function bootstrap() {
   setAppReady();
   registerPwa();
   showPendingShareError();
+  captureLaunchActionFromUrl(location.href);
   const canContinue = await checkRequiredUpdate();
   if (!canContinue) return;
   if (!state.token) {
@@ -1365,16 +1426,34 @@ async function bootstrap() {
       return;
     }
     showChat();
+    notifyAndroidPushBridge({ type: "auth", token: state.token });
     connectSocket();
     await loadConversations();
     await loadPendingShare();
     ensureTopbarControlsVisible();
-    const conversationId = new URLSearchParams(location.search).get("conversationId");
-    if (conversationId) {
-      await openConversationById(conversationId).catch(() => {});
-    }
+    await consumePendingLaunchAction();
   } catch (error) {
-    showAuth();
+    if (error.status === 401 || error.status === 403) {
+      localStorage.removeItem("chatToken");
+      sessionStorage.removeItem("privacyToken");
+      state.token = null;
+      state.privacyToken = null;
+      showAuth();
+      return;
+    }
+    const cachedUser = loadCachedUser();
+    if (!cachedUser) {
+      showCalculatorPrivacy();
+      return;
+    }
+    state.user = cachedUser;
+    if (privacyEnabled() && (privacyAwayExpired() || !state.privacyToken)) {
+      showCalculatorPrivacy();
+      return;
+    }
+    showChat();
+    await loadConversations().catch(() => {});
+    await consumePendingLaunchAction();
   }
 }
 
@@ -1564,12 +1643,14 @@ function registerPwa() {
 }
 
 function setInstallButtonsVisible(visible) {
+  const show = Boolean(visible) && !isAndroidNativeApp();
   document.querySelectorAll(".install-control").forEach((button) => {
-    button.classList.toggle("hidden", !visible);
+    button.classList.toggle("hidden", !show);
   });
 }
 
 async function installApp() {
+  if (isAndroidNativeApp()) return;
   if (!state.installPrompt) {
     alert("Browser menu se Install app ya Add to Home screen option use karein.");
     return;
@@ -1581,30 +1662,42 @@ async function installApp() {
   ensureTopbarControlsVisible();
 }
 
-async function shareApp() {
-  const appUrl = new URL("/", location.origin).href;
-  const shareData = {
-    title: "Calculator",
-    text: "Is app ko open karke Install App ya Add to Home screen se download kar sakte hain.",
-    url: appUrl
-  };
-  if (navigator.share) {
-    await navigator.share(shareData);
+async function shareWithDeviceOrCopy({ title = "Metagram", text = "", url = "", copiedAlert = "Copied to clipboard." }) {
+  const cleanUrl = url ? String(url) : "";
+  if (notifyAndroidNativeBridge({ type: "share", title, text, url: cleanUrl })) {
     return;
   }
-  const copiedText = `${shareData.text}\n${appUrl}`;
+  if (navigator.share) {
+    await navigator.share({ title, text, url: cleanUrl || undefined });
+    return;
+  }
+  const copiedText = [text, cleanUrl].filter(Boolean).join("\n");
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(copiedText);
-    alert("App link copied. Ab ise kisi bhi user ko bhej sakte hain.");
+    alert(copiedAlert);
+    return;
+  }
+  if (notifyAndroidNativeBridge({ type: "copy", text: copiedText })) {
+    alert(copiedAlert);
     return;
   }
   await showAppInputDialog({
-    title: "Copy app link",
-    message: "Copy this link to share the app.",
-    label: "App link",
-    initialValue: appUrl,
+    title: "Copy details",
+    message: "Copy this content to share.",
+    label: "Content",
+    initialValue: copiedText,
     submitLabel: "Done",
     showCancel: false
+  });
+}
+
+async function shareApp() {
+  const appUrl = new URL("/", location.origin).href;
+  await shareWithDeviceOrCopy({
+    title: "Calculator",
+    text: "Is app ko open karke Install App ya Add to Home screen se download kar sakte hain.",
+    url: appUrl,
+    copiedAlert: "App link copied. Ab ise kisi bhi user ko bhej sakte hain."
   });
 }
 
@@ -1647,12 +1740,29 @@ function syncNotificationSettings() {
   $("notificationToggle").checked = state.user.notificationEnabled !== false;
 }
 
+function updateMessageAutoDeleteHint() {
+  const hint = $("messageAutoDeleteHint");
+  if (!hint) return;
+  const enabled = Boolean($("messageAutoDeleteToggle")?.checked);
+  const ttl = Number($("messageAutoDeleteTtl")?.value || 24);
+  if (!enabled) {
+    hint.textContent = "Turn on Auto-delete messages to choose Delete after viewing or a timer.";
+  } else if (ttl === -1) {
+    hint.textContent = "Messages will be deleted from your chat after viewing as soon as you leave or close it.";
+  } else {
+    hint.textContent = "Messages will automatically be deleted from your chat after your selected time.";
+  }
+}
+
 function syncMessageAutoDeleteSettings() {
   if (!$("messageAutoDeleteToggle") || !state.user) return;
   const settings = state.user.messageAutoDelete || {};
   $("messageAutoDeleteToggle").checked = Boolean(settings.enabled);
-  $("messageAutoDeleteTtl").value = String(settings.ttlHours || 24);
+  const ttl = Number(settings.ttlHours);
+  $("messageAutoDeleteTtl").value = ttl === -1 || ttl > 0 ? String(ttl) : "24";
   $("messageAutoDeleteTtl").disabled = !$("messageAutoDeleteToggle").checked;
+  refreshCustomSelect($("messageAutoDeleteTtl"));
+  updateMessageAutoDeleteHint();
 }
 
 async function verifyPrivacySession() {
@@ -1702,20 +1812,30 @@ function showCalculatorPrivacy() {
   $("authView").classList.add("hidden");
   $("chatView").classList.add("hidden");
   $("calculatorPrivacyView").classList.remove("hidden", "unlocking");
+  syncAndroidSystemBars();
+  if (isAndroidNativeApp()) {
+    notifyAndroidNativeBridge({ type: "lock_calculator" });
+  }
   setAppReady();
 }
 
 async function openUnlockedChat() {
-  $("calculatorPrivacyView").classList.add("unlocking");
-  await new Promise((resolve) => setTimeout(resolve, 160));
+  if (!isAndroidNativeApp()) {
+    $("calculatorPrivacyView").classList.add("unlocking");
+    await new Promise((resolve) => setTimeout(resolve, 160));
+  }
   showChat();
   if (navigator.onLine) connectSocket();
   await loadConversations().catch(() => {});
   await loadPendingShare().catch(() => {});
+  await consumePendingLaunchAction();
 }
 
 function lockToCalculator() {
   if (!privacyEnabled()) return;
+  if (state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
+    flushAfterViewingMessages(state.activeConversation.id, { keepalive: true });
+  }
   sessionStorage.removeItem("privacyToken");
   state.privacyToken = null;
   showCalculatorPrivacy();
@@ -1735,7 +1855,7 @@ function clearPrivacyAwayLock() {
 function startPrivacyAwayLock() {
   clearTimeout(state.privacyAutoLockTimer);
   const timeoutMs = privacyAutoLockMs();
-  if (!timeoutMs || $("chatView").classList.contains("hidden")) return;
+  if (!timeoutMs || $("chatView").classList.contains("hidden") || state.nativeOverlayOpen || state.call.active) return;
   if (!state.privacyAwayStartedAt) {
     state.privacyAwayStartedAt = Date.now();
     localStorage.setItem("privacyAwayStartedAt", String(state.privacyAwayStartedAt));
@@ -1950,22 +2070,32 @@ function updateCalculatorOutput(displayValue, historyValue = "") {
 }
 
 async function tryPrivacyUnlock(code) {
-  if (!navigator.onLine && getOfflineUnlockCode() === code) {
-    await openUnlockedChat();
-    return true;
+  if (!navigator.onLine) {
+    if (getOfflineUnlockCode() === code) {
+      await openUnlockedChat();
+      return { ok: true };
+    }
+    return { ok: false, reason: "invalid_code" };
   }
   try {
     const data = await api("/api/privacy/unlock", { method: "POST", body: JSON.stringify({ code }) });
-    if (!data.ok || !data.privacyToken) return false;
+    if (!data.ok || !data.privacyToken) return { ok: false, reason: "invalid_code" };
     state.privacyToken = data.privacyToken;
     sessionStorage.setItem("privacyToken", data.privacyToken);
     state.user = data.user;
     cacheCurrentUser();
     cacheOfflineUnlockCode(code);
     await openUnlockedChat();
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (error) {
+    if ((error.offline || error.status >= 500) && getOfflineUnlockCode() === code) {
+      await openUnlockedChat();
+      return { ok: true };
+    }
+    if (error.status === 401) {
+      return { ok: false, reason: "unauthorized" };
+    }
+    return { ok: false, reason: "invalid_code" };
   }
 }
 
@@ -1997,8 +2127,22 @@ async function handleCalculatorEquals() {
     const code = unlockMatch[1];
     state.token = state.token || localStorage.getItem("chatToken");
     if (state.token) {
-      const unlocked = await tryPrivacyUnlock(code);
-      if (unlocked) return;
+      const result = await tryPrivacyUnlock(code);
+      if (result.ok) return;
+      if (result.reason === "unauthorized") {
+        localStorage.removeItem("chatToken");
+        sessionStorage.removeItem("privacyToken");
+        state.token = null;
+        state.privacyToken = null;
+        showAuth();
+        return;
+      }
+      updateCalculatorOutput(code, `${code} =`);
+      state.calculatorExpression = code;
+      state.calculatorJustEvaluated = true;
+      clearCalculatorResetTimer();
+      scheduleCalculatorResetTimer();
+      return;
     }
     showAuth();
     return;
@@ -2009,6 +2153,42 @@ async function handleCalculatorEquals() {
   state.calculatorJustEvaluated = true;
   clearCalculatorResetTimer();
 }
+
+window.__metagramNativeUnlockAttempt = async (rawCode) => {
+  const code = String(rawCode || "").trim();
+  if (!/^\d{6}$/.test(code)) {
+    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: false, reason: "invalid_code", code });
+    return;
+  }
+  state.token = state.token || localStorage.getItem("chatToken");
+  if (!state.token) {
+    await showAuth();
+    syncAndroidSystemBars();
+    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "auth", code });
+    return;
+  }
+  if (state.user && !privacyEnabled()) {
+    await openUnlockedChat();
+    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "chat", code });
+    return;
+  }
+  const result = await tryPrivacyUnlock(code);
+  if (result.ok) {
+    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "chat", code });
+    return;
+  }
+  if (result.reason === "unauthorized") {
+    localStorage.removeItem("chatToken");
+    sessionStorage.removeItem("privacyToken");
+    state.token = null;
+    state.privacyToken = null;
+    await showAuth();
+    syncAndroidSystemBars();
+    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "auth", code });
+    return;
+  }
+  notifyAndroidNativeBridge({ type: "unlock_result", unlocked: false, reason: "invalid_code", code });
+};
 
 function showAppInputDialog({
   title,
@@ -2148,8 +2328,17 @@ async function promptForLockPin(action) {
 
 async function loadConversations() {
   try {
-    const archived = state.conversationView === "archived" ? "?archived=1" : "";
-    const { conversations } = await api(`/api/conversations${archived}`);
+    const params = new URLSearchParams();
+    if (state.conversationView === "archived") params.set("archived", "1");
+    if (state.token && (!privacyEnabled() || Boolean(state.privacyToken))) {
+      params.set("cleanupAfterViewing", "1");
+      if (state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
+        params.set("activeConversationId", state.activeConversation.id);
+        if (state.activeViewSessionId) params.set("viewSessionId", state.activeViewSessionId);
+      }
+    }
+    const query = params.toString() ? `?${params.toString()}` : "";
+    const { conversations } = await api(`/api/conversations${query}`);
     state.conversations = conversations;
     cacheConversations();
     renderConversations();
@@ -2165,6 +2354,9 @@ async function toggleConversationLock(conversation = state.activeConversation) {
   const action = conversation.locked ? "unlock" : "lock";
   const code = await promptForLockPin(action);
   if (!code) return;
+  if (action === "lock" && state.activeConversation?.id === conversation.id) {
+    await flushAfterViewingMessages(conversation.id);
+  }
   const url = `/api/conversations/${encodeURIComponent(conversation.id)}/${action}`;
   const result = await api(url, { method: "POST", body: JSON.stringify({ code }) });
   state.lockedChatCode = action === "lock" ? code : "";
@@ -2411,6 +2603,9 @@ function renderSectionPanel() {
 
 async function setMainTab(tab) {
   if (!["chats", "updates", "communities", "calls"].includes(tab)) return;
+  if (tab !== "chats" && state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
+    await flushAfterViewingMessages(state.activeConversation.id);
+  }
   if (tab !== "chats" && state.activeConversation?.locked) {
     state.lockedChatCode = "";
     state.messages = [];
@@ -2474,13 +2669,103 @@ async function loadPendingShare() {
   }
 }
 
+function isAfterViewingConversation(conversation) {
+  if (!conversation) return false;
+  return Number(conversation.disappearingHours || 0) === -1 || conversation.disappearingMode === "after_viewing";
+}
+
+function createViewSessionId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function recordViewedAfterViewingMessages(conversationId = state.activeConversation?.id) {
+  const conversation = state.activeConversation;
+  if (!conversation || conversation.id !== conversationId || !isAfterViewingConversation(conversation)) return;
+  if (!canMarkActiveConversationRead(conversationId)) return;
+  const others = (conversation.members || []).map((member) => member.id).filter((id) => id && id !== state.user?.id);
+  for (const message of state.messages) {
+    if (!message?.id) continue;
+    if (message.senderId !== state.user?.id) {
+      state.viewedAfterViewingIds.add(message.id);
+    } else if (others.length > 0 && others.every((id) => (message.readBy || []).includes(id))) {
+      state.viewedAfterViewingIds.add(message.id);
+    }
+  }
+}
+
+async function flushAfterViewingMessages(conversationId, { keepalive = false, reloadConversations = false } = {}) {
+  if (!conversationId) return;
+  const conversation = state.activeConversation?.id === conversationId
+    ? state.activeConversation
+    : state.conversations.find((item) => item.id === conversationId);
+  const viewSessionId = state.activeViewSessionId;
+  const messageIds = [...state.viewedAfterViewingIds];
+  state.viewedAfterViewingIds.clear();
+  if (!keepalive) state.activeViewSessionId = null;
+
+  if (!conversation || !isAfterViewingConversation(conversation)) return;
+
+  if (messageIds.length) {
+    const expiredSet = new Set(messageIds);
+    const cached = loadCachedMessages(conversationId).filter((message) => !expiredSet.has(message.id));
+    cacheMessages(conversationId, cached);
+    if (state.activeConversation?.id === conversationId) {
+      state.messages = state.messages.filter((message) => !expiredSet.has(message.id));
+      renderMessages({ preserveScroll: true });
+    }
+    const convInList = state.conversations.find((item) => item.id === conversationId);
+    if (convInList?.lastMessage && expiredSet.has(convInList.lastMessage.id)) {
+      convInList.lastMessage = cached.at(-1) || null;
+      cacheConversations();
+      renderConversations();
+    }
+  }
+
+  if (!state.token || (privacyEnabled() && !state.privacyToken)) return;
+  if (!messageIds.length && !viewSessionId) return;
+
+  const url = `/api/conversations/${encodeURIComponent(conversationId)}/after-viewing`;
+  const payload = JSON.stringify({ messageIds, viewSessionId });
+  if (keepalive && typeof fetch === "function") {
+    try {
+      fetch(url, {
+        method: "POST",
+        keepalive: true,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${state.token}`,
+          ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
+        },
+        body: payload
+      }).catch(() => {});
+    } catch {}
+    return;
+  }
+
+  try {
+    await api(url, { method: "POST", body: payload });
+    if (reloadConversations) await loadConversations();
+  } catch (error) {
+    console.error("Could not clear viewed disappearing messages:", error);
+  }
+}
+
 async function loadMessages(conversationId, preserveScroll = false) {
   let loadedFromServer = false;
+  if (state.activeConversation?.id === conversationId && !state.activeViewSessionId) {
+    state.activeViewSessionId = createViewSessionId();
+  }
   try {
     const lockCode = state.activeConversation?.id === conversationId && state.activeConversation.locked
       ? state.lockedChatCode
       : "";
-    const { messages } = await api(`/api/conversations/${conversationId}/messages`, {
+    const viewSessionQuery = state.activeConversation?.id === conversationId && state.activeViewSessionId
+      ? `?viewSessionId=${encodeURIComponent(state.activeViewSessionId)}`
+      : "";
+    const { messages } = await api(`/api/conversations/${conversationId}/messages${viewSessionQuery}`, {
       headers: lockCode ? { "X-Lock-Pin": lockCode } : {}
     });
     state.messages = messages;
@@ -2491,13 +2776,7 @@ async function loadMessages(conversationId, preserveScroll = false) {
     state.messages = loadCachedMessages(conversationId);
   }
   renderMessages({ preserveScroll });
-  const canMarkRead = loadedFromServer
-    && state.activeConversation?.id === conversationId
-    && state.mainTab === "chats"
-    && document.visibilityState === "visible"
-    && !$("chatView").classList.contains("hidden")
-    && $("chatView").classList.contains("conversation-open")
-    && (!privacyEnabled() || Boolean(state.privacyToken));
+  const canMarkRead = loadedFromServer && canMarkActiveConversationRead(conversationId);
   const hasUnreadMessages = state.messages.some((message) => (
     message.senderId !== state.user.id && !(message.readBy || []).includes(state.user.id)
   ));
@@ -2508,7 +2787,7 @@ async function loadMessages(conversationId, preserveScroll = false) {
         : "";
       const { statuses = [] } = await api(`/api/conversations/${encodeURIComponent(conversationId)}/read`, {
         method: "POST",
-        body: JSON.stringify({ lockCode })
+        body: JSON.stringify({ lockCode, viewSessionId: state.activeViewSessionId || "" })
       });
       const statusById = new Map(statuses.map((status) => [status.id, status]));
       state.messages = state.messages.map((message) => (
@@ -2521,6 +2800,7 @@ async function loadMessages(conversationId, preserveScroll = false) {
       console.error("Could not mark conversation messages as read:", error);
     }
   }
+  if (loadedFromServer) recordViewedAfterViewingMessages(conversationId);
   scheduleMessageExpiry(conversationId);
 }
 
@@ -2667,6 +2947,26 @@ function renderConversations() {
   if (state.mainTab === "communities") renderSectionPanel();
 }
 
+function closeChatOptionsMenu() {
+  $("chatOptionsMenu")?.classList.add("hidden");
+  $("chatOptionsBtn")?.setAttribute("aria-expanded", "false");
+}
+
+function syncChatOptionsMenu() {
+  const conversation = state.activeConversation;
+  if ($("chatOptionsBtn")) $("chatOptionsBtn").disabled = !conversation;
+  if (!conversation) {
+    closeChatOptionsMenu();
+    return;
+  }
+  const afterViewing = isAfterViewingConversation(conversation);
+  if ($("chatAfterViewingMenuBtn")) {
+    $("chatAfterViewingMenuBtn").textContent = afterViewing ? "After viewing: On" : "After viewing: Off";
+  }
+  if ($("chatPinMenuBtn")) $("chatPinMenuBtn").textContent = conversation.pinned ? "Unpin chat" : "Pin chat";
+  if ($("chatArchiveMenuBtn")) $("chatArchiveMenuBtn").textContent = conversation.archived ? "Unarchive chat" : "Archive chat";
+}
+
 function renderHeader() {
   const conversation = state.activeConversation;
   $("selectMessagesBtn").disabled = !conversation;
@@ -2677,6 +2977,7 @@ function renderHeader() {
   $("groupInfoBtn").classList.add("hidden");
   $("callBtn").classList.add("hidden");
   $("videoCallBtn").classList.add("hidden");
+  syncChatOptionsMenu();
   if (!conversation) return;
   const other = getOtherMember(conversation);
   const title = conversation.group?.name || contactDisplayName(other);
@@ -2695,6 +2996,7 @@ function renderHeader() {
     $("callBtn").classList.toggle("active-call", state.call.active && state.call.conversationId === conversation.id);
     $("videoCallBtn").classList.toggle("active-call", state.call.active && state.call.conversationId === conversation.id);
   }
+  syncChatOptionsMenu();
 }
 
 function currentContactDetailsConversation() {
@@ -2763,18 +3065,61 @@ function showContactDetails() {
     ? "Notifications are muted until you turn them back on."
     : conversation.muted ? `Muted until ${new Date(conversation.muteUntil).toLocaleString()}.` : "Notifications are on.";
   const disappearingValue = Number(conversation.disappearingHours || 0);
-  const commonDurations = new Set([0, 1, 6, 12, 24, 72, 168, 720]);
+  const commonDurations = new Set([-1, 0, 1, 6, 12, 24, 72, 168, 720]);
+  if ($("contactAfterViewingToggle")) {
+    $("contactAfterViewingToggle").checked = disappearingValue === -1;
+  }
   $("contactDisappearingSelect").value = commonDurations.has(disappearingValue) ? String(disappearingValue) : "custom";
-  $("contactDisappearingHours").value = disappearingValue && !commonDurations.has(disappearingValue) ? String(disappearingValue) : "";
+  refreshCustomSelect($("contactDisappearingSelect"));
+  $("contactDisappearingHours").value = disappearingValue > 0 && !commonDurations.has(disappearingValue) ? String(disappearingValue) : "";
   $("contactDisappearingCustom").classList.toggle("hidden", $("contactDisappearingSelect").value !== "custom");
+  if ($("contactDisappearingNote")) {
+    $("contactDisappearingNote").textContent = disappearingValue === -1
+      ? "Messages disappear from your chat after viewing when you leave the chat. This only changes what is retained in your account."
+      : "This only changes what is retained in your account for this chat.";
+  }
   $("contactLockChatBtn").textContent = conversation.locked ? "Unlock chat" : "Lock chat";
   $("contactHideChatBtn").textContent = conversation.hidden ? "Unhide chat" : "Hide chat";
   $("contactDetailsModal").classList.remove("hidden");
 }
 
+async function setConversationDisappearing(conversationId, hours) {
+  if (!conversationId) return null;
+  const numericHours = Number(hours);
+  const { conversation: updatedConversation } = await api(
+    `/api/conversations/${encodeURIComponent(conversationId)}/preferences`,
+    { method: "PATCH", body: JSON.stringify({ disappearingHours: numericHours }) }
+  );
+  if (numericHours !== -1 && state.activeConversation?.id === conversationId) {
+    state.viewedAfterViewingIds.clear();
+  }
+  if (state.activeConversation?.id === conversationId) {
+    state.activeConversation = updatedConversation;
+  }
+  const index = state.conversations.findIndex((item) => item.id === conversationId);
+  if (index >= 0) state.conversations[index] = updatedConversation;
+  cacheConversations();
+  renderConversations();
+  if (state.activeConversation?.id === conversationId) {
+    renderHeader();
+    await loadMessages(conversationId);
+  }
+  if ($("groupAfterViewingToggle") && state.activeConversation?.id === conversationId) {
+    $("groupAfterViewingToggle").checked = isAfterViewingConversation(updatedConversation);
+  }
+  if (!$("contactDetailsModal").classList.contains("hidden") && currentContactDetailsConversation()?.id === conversationId) {
+    showContactDetails();
+  }
+  return updatedConversation;
+}
+
 async function updateContactConversationPreferences(changes) {
   const conversation = currentContactDetailsConversation();
   if (!conversation) return;
+  if (changes.disappearingHours !== undefined && Object.keys(changes).length === 1) {
+    await setConversationDisappearing(conversation.id, changes.disappearingHours);
+    return;
+  }
   const editingContactName = !$("contactNameForm").classList.contains("hidden");
   const { conversation: updatedConversation } = await api(
     `/api/conversations/${encodeURIComponent(conversation.id)}/preferences`,
@@ -2793,6 +3138,7 @@ async function updateContactConversationPreferences(changes) {
     $("contactNameMessage").textContent = "Contact name saved on this account.";
   }
   if (changes.disappearingHours !== undefined && state.activeConversation?.id === conversation.id) {
+    if (Number(changes.disappearingHours) !== -1) state.viewedAfterViewingIds.clear();
     await loadMessages(conversation.id);
   }
 }
@@ -2820,12 +3166,11 @@ async function shareContactOutside() {
   const conversation = currentContactDetailsConversation();
   if (!conversation) return;
   const text = contactShareText(conversation);
-  if (navigator.share) {
-    await navigator.share({ title: "Contact", text });
-    return;
-  }
-  await navigator.clipboard.writeText(text);
-  alert("Contact details copied.");
+  await shareWithDeviceOrCopy({
+    title: "Contact",
+    text,
+    copiedAlert: "Contact details copied."
+  });
 }
 
 function startGroupWithContact() {
@@ -3000,8 +3345,11 @@ function renderMessages({ preserveScroll = true } = {}) {
   const previousScrollTop = messagesEl.scrollTop;
   const wasScrolledToBottom = previousScrollHeight - previousScrollTop - messagesEl.clientHeight <= 80;
   updateMessageSearchMatches();
+  const afterViewingBanner = isAfterViewingConversation(state.activeConversation)
+    ? `<div class="disappearing-banner"><span>After viewing · Viewed messages disappear when you leave this chat</span><button class="disappearing-banner-action" type="button" data-toggle-after-viewing="off">Turn off</button></div>`
+    : "";
   let previousDateKey = "";
-  $("messages").innerHTML = state.messages.map((message) => {
+  $("messages").innerHTML = afterViewingBanner + state.messages.map((message) => {
     const messageDate = new Date(message.createdAt);
     const dateKey = Number.isNaN(messageDate.getTime()) ? "" : messageDate.toDateString();
     const dateDivider = dateKey && dateKey !== previousDateKey
@@ -3458,12 +3806,12 @@ async function shareMessageOutside(messageId) {
   const text = [message.text, message.media?.originalName, mediaUrl].filter(Boolean).join("\n");
   state.reactionPickerMessageId = null;
   renderMessages({ preserveScroll: true });
-  if (navigator.share) {
-    await navigator.share({ title: "Shared message", text: text || "Message", url: mediaUrl || undefined });
-    return;
-  }
-  await navigator.clipboard.writeText(text || "Message");
-  alert("Share content copied.");
+  await shareWithDeviceOrCopy({
+    title: "Shared message",
+    text: text || "Message",
+    url: mediaUrl || "",
+    copiedAlert: "Share content copied."
+  });
 }
 
 function renderMedia(media) {
@@ -3631,7 +3979,7 @@ function scheduleActiveConversationRead(conversationId) {
     try {
       const { statuses = [] } = await api(`/api/conversations/${encodeURIComponent(conversationId)}/read`, {
         method: "POST",
-        body: JSON.stringify({ lockCode })
+        body: JSON.stringify({ lockCode, viewSessionId: state.activeViewSessionId || "" })
       });
       const statusById = new Map(statuses.map((status) => [status.id, status]));
       if (statusById.size && state.activeConversation?.id === conversationId) {
@@ -3641,6 +3989,7 @@ function scheduleActiveConversationRead(conversationId) {
         cacheMessages(conversationId);
         renderMessages({ preserveScroll: true });
       }
+      recordViewedAfterViewingMessages(conversationId);
       const conversation = state.conversations.find((item) => item.id === conversationId);
       if (conversation) {
         conversation.unreadCount = 0;
@@ -3676,6 +4025,9 @@ function applyRealtimeMessage(message) {
     state.messages.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     cacheMessages(message.conversationId);
     renderMessages({ preserveScroll: true });
+    if (message.senderId !== state.user?.id) {
+      recordViewedAfterViewingMessages(message.conversationId);
+    }
   }
 
   const conversation = state.conversations.find((item) => item.id === message.conversationId);
@@ -3892,6 +4244,9 @@ async function openConversationById(conversationId, messageId = null, knownConve
   } else {
     state.lockedChatCode = "";
   }
+  if (state.activeConversation?.id && state.activeConversation.id !== conversationId) {
+    await flushAfterViewingMessages(state.activeConversation.id);
+  }
   state.mainTab = "chats";
   $("chatView").classList.remove("section-mode");
   $("sectionPanel").classList.add("hidden");
@@ -3902,6 +4257,8 @@ async function openConversationById(conversationId, messageId = null, knownConve
     else button.removeAttribute("aria-current");
   });
   state.activeConversation = conversation;
+  state.activeViewSessionId = createViewSessionId();
+  state.viewedAfterViewingIds.clear();
   state.selectionMode = false;
   state.selectedMessageIds.clear();
   $("chatView").classList.add("conversation-open");
@@ -4436,6 +4793,7 @@ async function startVoiceRecording() {
     $("toggleVoicePauseBtn").setAttribute("aria-pressed", "false");
     $("stopVoiceRecordBtn").classList.add("hidden");
     if (state.recorder === recorder) state.recorder = null;
+    if (!state.call.active) notifyAndroidPushBridge({ type: "audio_idle" });
     if (cancelled) return;
     try {
       setUploadStatus("Sending voice message...");
@@ -4608,6 +4966,7 @@ async function startVideoRecording() {
     state.videoStream = null;
     $("videoRecordPreview").srcObject = null;
     $("videoPreviewModal").classList.add("hidden");
+    if (!state.call.active) notifyAndroidPushBridge({ type: "audio_idle" });
     if (cancelled) {
       setUploadStatus("");
       return;
@@ -5020,6 +5379,7 @@ async function acceptIncomingCall() {
   const { conversationId, peerId, type } = state.call;
   clearTimeout(state.call.ringTimeout);
   state.call.ringTimeout = null;
+  notifyAndroidPushBridge({ type: "call_state", state: "accepted", conversationId });
   $("incomingCallActions").classList.add("hidden");
   $("endCallBtn").classList.remove("hidden");
   $("callStatus").textContent = "Connecting...";
@@ -5028,6 +5388,182 @@ async function acceptIncomingCall() {
   await persistCallHistory(state.call, "connected");
   state.socket.emit("call:accept", { conversationId, targetUserId: peerId });
 }
+
+function isAndroidNativeApp() {
+  return /MetagramAndroidApp/i.test(navigator.userAgent || "")
+    || typeof window.AndroidNative?.postMessage === "function"
+    || typeof window.AndroidPush?.postMessage === "function";
+}
+
+function notifyAndroidNativeBridge(payload) {
+  try {
+    const bridge = window.AndroidNative;
+    if (bridge && typeof bridge.postMessage === "function") {
+      bridge.postMessage(JSON.stringify(payload));
+      return true;
+    }
+  } catch {
+  }
+  return false;
+}
+
+function syncAndroidSystemBars() {
+  const calculatorLockedVisible = !$("calculatorPrivacyView")?.classList.contains("hidden");
+  const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  notifyAndroidNativeBridge({
+    type: "theme",
+    theme: calculatorLockedVisible ? "calculator" : theme
+  });
+}
+
+function notifyAndroidPushBridge(payload) {
+  try {
+    const bridge = window.AndroidPush;
+    if (bridge && typeof bridge.postMessage === "function") {
+      bridge.postMessage(JSON.stringify(payload));
+    }
+  } catch {
+  }
+}
+
+function handleNativeCallAction({ conversationId, fromUserId, fromName = "User", callType = "voice", callAction = "" }) {
+  if (!conversationId || !fromUserId || !state.user) return;
+  if (!$("calculatorPrivacyView").classList.contains("hidden") || (privacyEnabled() && !state.privacyToken && navigator.onLine)) {
+    state.pendingLaunchAction = {
+      type: "call",
+      conversationId,
+      fromUserId,
+      fromName,
+      callType,
+      callAction
+    };
+    return;
+  }
+  if (!state.call.active || state.call.conversationId !== conversationId) {
+    showIncomingCall({ conversationId, fromUserId, fromName, callType });
+  }
+  if (callAction === "accept") {
+    acceptIncomingCall().catch(() => {});
+  } else if (callAction === "decline") {
+    state.socket?.emit("call:reject", { conversationId, targetUserId: fromUserId });
+    endCall(false, "rejected");
+  }
+}
+
+window.__metagramHandleCallAction = handleNativeCallAction;
+window.__metagramSetNativeOverlayOpen = (open) => {
+  state.nativeOverlayOpen = Boolean(open);
+  if (!state.nativeOverlayOpen) clearPrivacyAwayLock();
+};
+window.__metagramOpenDeepLink = async (rawUrl) => {
+  const action = captureLaunchActionFromUrl(rawUrl);
+  if (!action) return;
+  if (!$("calculatorPrivacyView").classList.contains("hidden") || (privacyEnabled() && !state.privacyToken && navigator.onLine)) {
+    return;
+  }
+  await consumePendingLaunchAction();
+};
+window.__metagramHandleAndroidBack = () => {
+  if (activeCustomSelect) {
+    closeCustomSelect(false);
+    return "handled";
+  }
+  if (!$("appInputDialog")?.classList.contains("hidden")) {
+    $("appInputDialogCancel")?.click();
+    return "handled";
+  }
+  if (!$("topbarActionMenu")?.classList.contains("hidden")) {
+    closeTopbarMenu();
+    return "handled";
+  }
+  if (!$("chatOptionsMenu")?.classList.contains("hidden")) {
+    closeChatOptionsMenu();
+    return "handled";
+  }
+  if (!$("userActionMenu")?.classList.contains("hidden")) {
+    closeUserActionMenu();
+    return "handled";
+  }
+  if (!$("contactDetailsMenu")?.classList.contains("hidden")) {
+    $("contactDetailsMenu").classList.add("hidden");
+    $("contactDetailsMenuBtn")?.setAttribute("aria-expanded", "false");
+    return "handled";
+  }
+  if (!$("emojiPicker")?.classList.contains("hidden")) {
+    $("emojiPicker").classList.add("hidden");
+    return "handled";
+  }
+  const modalClosers = [
+    ["accountFieldModal", () => closeAccountFieldEditor()],
+    ["passwordChangeModal", () => closePasswordChangeDialog()],
+    ["profileEditModal", () => $("closeProfileEditBtn")?.click()],
+    ["profileModal", () => $("closeProfileBtn")?.click()],
+    ["contactDetailsModal", () => $("closeContactDetailsBtn")?.click()],
+    ["groupModal", () => $("closeGroupBtn")?.click()],
+    ["createGroupModal", () => $("closeCreateGroupBtn")?.click()],
+    ["newChatModal", () => $("closeNewChatBtn")?.click()],
+    ["shareModal", () => $("closeShareBtn")?.click()],
+    ["detailsModal", () => $("closeDetailsBtn")?.click()],
+    ["statusViewerModal", () => closeStatusViewer()],
+    ["voicePreviewModal", () => cancelVoiceRecording()],
+    ["videoPreviewModal", () => cancelVideoRecording()]
+  ];
+  for (const [id, closeFn] of modalClosers) {
+    const el = $(id);
+    if (el && !el.classList.contains("hidden")) {
+      closeFn();
+      return "handled";
+    }
+  }
+  if (!$("callModal")?.classList.contains("hidden")
+    || !$("firstLoginEmailVerificationOverlay")?.classList.contains("hidden")
+    || !$("googleOnboardingOverlay")?.classList.contains("hidden")
+    || !$("updateRequiredView")?.classList.contains("hidden")) {
+    return "handled";
+  }
+  if (!$("calculatorPrivacyView")?.classList.contains("hidden")) {
+    if (state.calculatorExpression) {
+      state.calculatorExpression = "";
+      state.calculatorJustEvaluated = false;
+      updateCalculatorHistory("");
+      updateCalculatorDisplay("0");
+      return "handled";
+    }
+    return "exit";
+  }
+  if (!$("authView")?.classList.contains("hidden")) {
+    if (state.authMode === "signup") {
+      setAuthMode("login");
+      return "handled";
+    }
+    return "exit";
+  }
+  if (!$("chatView")?.classList.contains("hidden")) {
+    if (state.messageSearch?.open) {
+      setMessageSearchOpen(false);
+      return "handled";
+    }
+    if (state.selectionMode) {
+      $("cancelSelectBtn")?.click();
+      return "handled";
+    }
+    if ($("chatView").classList.contains("conversation-open")) {
+      $("backBtn")?.click();
+      return "handled";
+    }
+    if (state.mainTab !== "chats") {
+      setMainTab("chats").catch(() => {});
+      return "handled";
+    }
+    if (state.conversationView !== "active") {
+      state.conversationView = "active";
+      loadConversations().catch(() => {});
+      return "handled";
+    }
+    return "exit";
+  }
+  return "exit";
+};
 
 function sendCallSignal(signal) {
   if (!state.call.conversationId || !state.call.peerId) return;
@@ -5064,6 +5600,9 @@ async function handleCallSignal({ conversationId, fromUserId, signal }) {
 function endCall(notifyPeer = true, status = null) {
   const call = { ...state.call };
   const { conversationId, peerId } = call;
+  if (conversationId) {
+    notifyAndroidPushBridge({ type: "call_state", state: "ended", conversationId });
+  }
   const finalStatus = status || (call.connectedAt
     ? "completed"
     : call.direction === "incoming" ? "missed" : "cancelled");
@@ -5336,7 +5875,19 @@ $("calculatorModeToggle").addEventListener("click", () => {
   $("calculatorAdvancedRow").classList.toggle("hidden", !state.calculatorAdvancedMode);
   document.body.classList.toggle("calculator-advanced", state.calculatorAdvancedMode);
 });
-$("panicHideBtn").addEventListener("click", lockToCalculator);
+$("panicHideBtn").addEventListener("click", () => {
+  closeTopbarMenu();
+  if (privacyEnabled()) {
+    lockToCalculator();
+    return;
+  }
+  if (state.user) {
+    $("profileBtn")?.click();
+    $("profileMessage").textContent = "Enable Calculator privacy mode and set a 6-digit code first.";
+    $("profileMessage").classList.remove("success-text");
+    $("privacyModeToggle")?.focus();
+  }
+});
 document.addEventListener("visibilitychange", () => {
   handlePrivacyVisibilityChange();
   if (
@@ -5353,11 +5904,70 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("blur", startPrivacyAwayLock);
 window.addEventListener("focus", handlePrivacyReturn);
-window.addEventListener("pagehide", startPrivacyAwayLock);
+window.addEventListener("pagehide", () => {
+  startPrivacyAwayLock();
+  if (state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
+    flushAfterViewingMessages(state.activeConversation.id, { keepalive: true });
+  }
+});
 document.addEventListener("dblclick", (event) => {
-  // Don't trigger panic lock if double-tapping calculator buttons
   if ($("calculatorPrivacyView").contains(event.target)) return;
   if (state.user?.privacyMode?.panicShortcut === "double-tap") lockToCalculator();
+});
+let lastTouchTapAt = 0;
+let lastTouchTapX = 0;
+let lastTouchTapY = 0;
+document.addEventListener("touchend", (event) => {
+  if (state.user?.privacyMode?.panicShortcut !== "double-tap") return;
+  if (!$("calculatorPrivacyView").classList.contains("hidden")) return;
+  if ($("chatView").classList.contains("hidden")) return;
+  if (event.changedTouches.length !== 1 || event.touches.length > 0) {
+    lastTouchTapAt = 0;
+    return;
+  }
+  const target = event.target;
+  if (target.closest("#calculatorPrivacyView, input, textarea, select, button, a, video, audio, label, [contenteditable]")) {
+    lastTouchTapAt = 0;
+    return;
+  }
+  const touch = event.changedTouches[0];
+  const now = Date.now();
+  const dt = now - lastTouchTapAt;
+  const dx = Math.abs(touch.clientX - lastTouchTapX);
+  const dy = Math.abs(touch.clientY - lastTouchTapY);
+  if (dt > 0 && dt <= 320 && dx <= 36 && dy <= 36) {
+    lastTouchTapAt = 0;
+    lockToCalculator();
+    return;
+  }
+  lastTouchTapAt = now;
+  lastTouchTapX = touch.clientX;
+  lastTouchTapY = touch.clientY;
+}, { passive: true });
+document.addEventListener("click", (event) => {
+  const link = event.target.closest("a[href]");
+  if (!link || !isAndroidNativeApp() || typeof window.AndroidNative?.postMessage !== "function") return;
+  const href = link.getAttribute("href") || "";
+  if (!href.startsWith("blob:") && !href.startsWith("data:")) return;
+  event.preventDefault();
+  const fileName = link.getAttribute("download") || `metagram_file_${Date.now()}`;
+  fetch(link.href)
+    .then((res) => res.blob())
+    .then((blob) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === "string") {
+          notifyAndroidNativeBridge({
+            type: "download_blob",
+            fileName,
+            mimeType: blob.type || "application/octet-stream",
+            dataUrl: reader.result
+          });
+        }
+      };
+      reader.readAsDataURL(blob);
+    })
+    .catch(() => {});
 });
 document.addEventListener("keydown", (event) => {
   if ($("calculatorPrivacyView").classList.contains("hidden")) return;
@@ -5951,6 +6561,11 @@ $("themePreference").addEventListener("change", (event) => {
 });
 $("messageAutoDeleteToggle").addEventListener("change", () => {
   $("messageAutoDeleteTtl").disabled = !$("messageAutoDeleteToggle").checked;
+  refreshCustomSelect($("messageAutoDeleteTtl"));
+  updateMessageAutoDeleteHint();
+});
+$("messageAutoDeleteTtl").addEventListener("change", () => {
+  updateMessageAutoDeleteHint();
 });
 document.addEventListener("pointerdown", startSidebarUserActionLongPress);
 document.addEventListener("pointerup", cancelSidebarUserActionLongPress);
@@ -6012,7 +6627,11 @@ document.addEventListener("click", (event) => {
   if (event.target.closest(".sidebar-fixed-actions")) return;
   closeTopbarMenu();
 });
-$("backBtn").addEventListener("click", () => {
+$("backBtn").addEventListener("click", async () => {
+  const closingConversationId = state.activeConversation?.id;
+  if (closingConversationId) {
+    await flushAfterViewingMessages(closingConversationId, { reloadConversations: true });
+  }
   if (state.activeConversation?.locked) {
     state.lockedChatCode = "";
     state.messages = [];
@@ -6145,8 +6764,60 @@ $("groupInfoBtn").addEventListener("click", () => {
   $("groupNameInput").value = group.name || "";
   $("groupDescriptionInput").value = group.description || "";
   $("groupMessage").textContent = "";
+  if ($("groupAfterViewingToggle")) {
+    $("groupAfterViewingToggle").checked = isAfterViewingConversation(state.activeConversation);
+  }
   renderGroupMembersList();
   $("groupModal").classList.remove("hidden");
+});
+$("groupAfterViewingToggle")?.addEventListener("change", async (event) => {
+  const conversation = state.activeConversation;
+  if (!conversation) return;
+  try {
+    await setConversationDisappearing(conversation.id, event.currentTarget.checked ? -1 : 0);
+  } catch (error) {
+    event.currentTarget.checked = !event.currentTarget.checked;
+    alert(error.message);
+  }
+});
+$("chatOptionsBtn")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (!state.activeConversation) return;
+  const menu = $("chatOptionsMenu");
+  const open = menu.classList.contains("hidden");
+  syncChatOptionsMenu();
+  menu.classList.toggle("hidden", !open);
+  $("chatOptionsBtn").setAttribute("aria-expanded", String(open));
+});
+$("chatOptionsMenu")?.addEventListener("click", async (event) => {
+  const button = event.target.closest("button");
+  if (!button || !state.activeConversation) return;
+  closeChatOptionsMenu();
+  if (button.id === "chatAfterViewingMenuBtn") {
+    const nextHours = isAfterViewingConversation(state.activeConversation) ? 0 : -1;
+    try {
+      await setConversationDisappearing(state.activeConversation.id, nextHours);
+    } catch (error) {
+      alert(error.message);
+    }
+  } else if (button.id === "chatDisappearingMenuBtn") {
+    showContactDetails();
+  } else if (button.id === "chatPinMenuBtn") {
+    $("pinChatBtn")?.click();
+  } else if (button.id === "chatArchiveMenuBtn") {
+    $("archiveChatBtn")?.click();
+  } else if (button.id === "chatSelectMenuBtn") {
+    $("selectMessagesBtn")?.click();
+  } else if (button.id === "chatClearMenuBtn") {
+    $("clearChatBtn")?.click();
+  }
+});
+document.addEventListener("click", (event) => {
+  if (event.target.closest("#chatOptionsMenu, #chatOptionsBtn")) return;
+  closeChatOptionsMenu();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeChatOptionsMenu();
 });
 $("chatIdentity").addEventListener("click", showContactDetails);
 $("chatAvatar").addEventListener("click", showContactDetails);
@@ -6242,6 +6913,16 @@ $("saveContactMuteBtn").addEventListener("click", async () => {
   try {
     await saveCustomContactMute();
   } catch (error) {
+    alert(error.message);
+  }
+});
+$("contactAfterViewingToggle")?.addEventListener("change", async (event) => {
+  const conversation = currentContactDetailsConversation();
+  if (!conversation) return;
+  try {
+    await setConversationDisappearing(conversation.id, event.currentTarget.checked ? -1 : 0);
+  } catch (error) {
+    event.currentTarget.checked = !event.currentTarget.checked;
     alert(error.message);
   }
 });
@@ -6849,7 +7530,7 @@ $("profileForm").addEventListener("submit", async (event) => {
     notificationEnabled: $("notificationToggle")?.checked === true,
     messageAutoDelete: {
       enabled: $("messageAutoDeleteToggle").checked,
-      ttlHours: Number(form.get("messageAutoDeleteTtl") || 24)
+      ttlHours: Number($("messageAutoDeleteTtl")?.value || 24)
     }
   };
   const privacyBody = {
@@ -6891,6 +7572,13 @@ $("profileForm").addEventListener("submit", async (event) => {
     $("privacyCodeInput").value = "";
     $("privacyCurrentPassword").value = "";
     syncPrivacySettings();
+    syncMessageAutoDeleteSettings();
+    await loadConversations().catch(() => {});
+    if (state.activeConversation?.id) {
+      const refreshed = state.conversations.find((item) => item.id === state.activeConversation.id);
+      if (refreshed) state.activeConversation = refreshed;
+      await loadMessages(state.activeConversation.id).catch(() => {});
+    }
     $("profileMessage").textContent = "Preferences saved.";
     $("profileMessage").classList.add("success-text");
     state.emailVerificationToken = "";
@@ -7150,6 +7838,16 @@ $("newChatContacts").addEventListener("click", async (event) => {
 });
 
 $("messages").addEventListener("click", async (event) => {
+  const toggleBannerBtn = event.target.closest("[data-toggle-after-viewing]");
+  if (toggleBannerBtn && state.activeConversation) {
+    const nextHours = toggleBannerBtn.dataset.toggleAfterViewing === "on" ? -1 : 0;
+    try {
+      await setConversationDisappearing(state.activeConversation.id, nextHours);
+    } catch (error) {
+      alert(error.message);
+    }
+    return;
+  }
   if (state.suppressNextMessageClick && !event.target.closest(".reaction-picker")) {
     event.preventDefault();
     state.suppressNextMessageClick = false;

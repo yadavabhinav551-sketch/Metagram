@@ -16,6 +16,7 @@ import ffmpegPath from "ffmpeg-static";
 import webPush from "web-push";
 import { MongoClient } from "mongodb";
 import nodemailer from "nodemailer";
+import * as fcmService from "./fcmService.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -97,6 +98,7 @@ function normalizeAnimationSettings(settings = {}) {
 }
 
 webPush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+fcmService.initFcm();
 
 function execFilePromise(command, args) {
   return new Promise((resolve, reject) => {
@@ -362,6 +364,7 @@ const defaultDb = {
   calls: [],
   sharedItems: [],
   pushSubscriptions: [],
+  fcmTokens: [],
   admin: {
     loginId: "6388391842",
     email: "yadavabhinav551@gmail.com",
@@ -413,6 +416,7 @@ function normalizeDb(raw = {}) {
     calls: Array.isArray(raw.calls) ? raw.calls : [],
     sharedItems: raw.sharedItems || [],
     pushSubscriptions: raw.pushSubscriptions || [],
+    fcmTokens: Array.isArray(raw.fcmTokens) ? raw.fcmTokens : [],
     admin
   };
 }
@@ -613,6 +617,90 @@ async function sendPushNotification(userId, payload) {
       removePushSubscription(userId, subscription.endpoint);
     }
   }
+}
+
+function registerFcmToken(userId, { token, deviceId = "", platform = "android", appVersion = "" } = {}) {
+  const cleanToken = String(token || "").trim();
+  const cleanDeviceId = String(deviceId || "").trim().slice(0, 128);
+  const cleanPlatform = String(platform || "android").trim().slice(0, 32) || "android";
+  const cleanAppVersion = String(appVersion || "").trim().slice(0, 32);
+  if (!cleanToken || cleanToken.length > 4096) return null;
+
+  const now = new Date().toISOString();
+  const existing = (db.fcmTokens || []).find((item) => item.token === cleanToken);
+  db.fcmTokens = (db.fcmTokens || []).filter((item) => {
+    if (!item || !item.token) return false;
+    if (item.token === cleanToken) return false;
+    if (cleanDeviceId && item.userId === userId && item.deviceId === cleanDeviceId) return false;
+    return true;
+  });
+
+  const entry = {
+    id: existing?.id || crypto.randomUUID(),
+    userId,
+    token: cleanToken,
+    deviceId: cleanDeviceId,
+    platform: cleanPlatform,
+    appVersion: cleanAppVersion,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now
+  };
+  db.fcmTokens.push(entry);
+  saveDb();
+  return entry;
+}
+
+function unregisterFcmToken(userId, { token = "", deviceId = "" } = {}) {
+  const cleanToken = String(token || "").trim();
+  const cleanDeviceId = String(deviceId || "").trim();
+  if (!cleanToken && !cleanDeviceId) return 0;
+
+  const before = (db.fcmTokens || []).length;
+  db.fcmTokens = (db.fcmTokens || []).filter((item) => {
+    if (!item || item.userId !== userId) return true;
+    if (cleanToken && item.token === cleanToken) return false;
+    if (cleanDeviceId && item.deviceId === cleanDeviceId) return false;
+    return true;
+  });
+  const removed = before - db.fcmTokens.length;
+  if (removed > 0) saveDb();
+  return removed;
+}
+
+function getEligibleFcmRecipientIds(
+  recipientIds = [],
+  conversationId = null,
+  { respectMute = true, respectNotificationSetting = true } = {}
+) {
+  return recipientIds.filter((recipientId) => {
+    const recipient = db.users.find((user) => user.id === recipientId);
+    if (!recipient || recipient.deleted || recipient.blocked || recipient.suspended) return false;
+    if (respectNotificationSetting && recipient.notificationEnabled === false) return false;
+    if (respectMute && conversationId && isConversationMutedForUser(recipient, conversationId)) return false;
+    return true;
+  });
+}
+
+async function sendFcmEventToUsers(
+  recipientIds,
+  data,
+  { conversationId = null, respectMute = true, respectNotificationSetting = true, priority = "high", ttlMs = 24 * 60 * 60 * 1000, collapseKey = undefined } = {}
+) {
+  if (!fcmService.isFcmEnabled()) return { sent: 0, failed: 0, removed: 0 };
+  const eligibleIds = getEligibleFcmRecipientIds(recipientIds, conversationId, {
+    respectMute,
+    respectNotificationSetting
+  });
+  if (!eligibleIds.length) return { sent: 0, failed: 0, removed: 0 };
+  return fcmService.sendFcmToUsers({
+    userIds: eligibleIds,
+    db,
+    saveDb,
+    data,
+    priority,
+    ttlMs,
+    collapseKey
+  });
 }
 
 function startMongoKeepalive() {
@@ -1082,13 +1170,109 @@ function groupCanManage(group, userId) {
   return Boolean(group?.ownerId === userId || (group?.adminIds || []).includes(userId));
 }
 
-function messageExpiredForUser(message, user) {
-  const conversationPreferences = user?.conversationPreferences?.[message.conversationId];
+const AFTER_VIEWING_TTL = -1;
+const activeChatViews = new Map();
+
+function getEffectiveDisappearingHours(user, conversationId) {
+  const conversationPreferences = user?.conversationPreferences?.[conversationId];
   const hasConversationTtl = conversationPreferences
     && Object.prototype.hasOwnProperty.call(conversationPreferences, "disappearingHours");
-  const ttlHours = hasConversationTtl
+  const rawHours = hasConversationTtl
     ? Number(conversationPreferences.disappearingHours || 0)
     : Number(user?.messageAutoDelete?.enabled ? user.messageAutoDelete.ttlHours : 0);
+  if (rawHours === AFTER_VIEWING_TTL) return AFTER_VIEWING_TTL;
+  return Number.isFinite(rawHours) && rawHours > 0 ? rawHours : 0;
+}
+
+function isAfterViewingEnabled(user, conversationId) {
+  return getEffectiveDisappearingHours(user, conversationId) === AFTER_VIEWING_TTL;
+}
+
+function setActiveChatView(userId, conversationId, viewSessionId) {
+  const cleanSession = String(viewSessionId || "").trim().slice(0, 120);
+  if (!userId || !conversationId || !cleanSession) return;
+  activeChatViews.set(userId, {
+    conversationId,
+    viewSessionId: cleanSession,
+    updatedAt: Date.now()
+  });
+}
+
+function clearActiveChatView(userId, conversationId = null, viewSessionId = null) {
+  const current = activeChatViews.get(userId);
+  if (!current) return;
+  if (conversationId && current.conversationId !== conversationId) return;
+  if (viewSessionId && current.viewSessionId !== String(viewSessionId).trim().slice(0, 120)) return;
+  activeChatViews.delete(userId);
+}
+
+function markMessageViewedAfterViewing(message, userId, viewSessionId) {
+  if (!message || !userId || message.adminOnly) return false;
+  message.afterViewingState ||= {};
+  const sessionId = String(viewSessionId || "").trim().slice(0, 120) || "__away__";
+  const existing = message.afterViewingState[userId];
+  if (existing && existing.sessionId === sessionId) return false;
+  message.afterViewingState[userId] = {
+    sessionId,
+    seenAt: new Date().toISOString()
+  };
+  return true;
+}
+
+function expireAfterViewingForUser(user, conversationId = null, activeViewSessionId = null, onlyMessageIds = null) {
+  if (!user?.id) return [];
+  const cleanActiveSession = String(activeViewSessionId || "").trim().slice(0, 120);
+  const idFilter = onlyMessageIds instanceof Set ? onlyMessageIds : null;
+  const conversationCache = new Map();
+  const expiredMessages = [];
+
+  for (const message of db.messages) {
+    if (message.adminOnly) continue;
+    if (conversationId && message.conversationId !== conversationId) continue;
+    if ((message.deletedFor || []).includes(user.id)) continue;
+    if (!isAfterViewingEnabled(user, message.conversationId)) continue;
+
+    const stateEntry = message.afterViewingState?.[user.id] || null;
+    const isSameOpenSession = Boolean(
+      cleanActiveSession
+      && stateEntry
+      && stateEntry.sessionId === cleanActiveSession
+      && (!conversationId || message.conversationId === conversationId)
+    );
+    if (isSameOpenSession && !(idFilter && idFilter.has(message.id))) continue;
+
+    let eligible = false;
+    if (idFilter) {
+      if (idFilter.has(message.id)) {
+        if (message.senderId !== user.id) {
+          eligible = true;
+        } else {
+          let conv = conversationCache.get(message.conversationId);
+          if (!conv) {
+            conv = db.conversations.find((item) => item.id === message.conversationId);
+            conversationCache.set(message.conversationId, conv || null);
+          }
+          const others = (conv?.participants || []).filter((id) => id !== user.id);
+          eligible = others.length > 0 && others.every((id) => (message.readBy || []).includes(id));
+        }
+      }
+    } else if (stateEntry) {
+      eligible = !cleanActiveSession || stateEntry.sessionId !== cleanActiveSession;
+    }
+
+    if (!eligible) continue;
+    deleteForUser(message, user.id);
+    message.disappearedAfterViewingFor = [...new Set([...(message.disappearedAfterViewingFor || []), user.id])];
+    if (message.senderId === user.id) message.isDeletedBySender = true;
+    else message.isDeletedByReceiver = true;
+    if (message.afterViewingState) delete message.afterViewingState[user.id];
+    expiredMessages.push(message);
+  }
+  return expiredMessages;
+}
+
+function messageExpiredForUser(message, user) {
+  const ttlHours = getEffectiveDisappearingHours(user, message.conversationId);
   if (!Number.isFinite(ttlHours) || ttlHours <= 0) return false;
   const createdAt = new Date(message.createdAt).getTime();
   if (!Number.isFinite(createdAt)) return false;
@@ -1159,9 +1343,10 @@ function hydrateConversation(conversation, user) {
     muted: isConversationMutedForUser(user, conversation.id),
     muteUntil: preferences.muteUntil || null,
     muteForever: Boolean(preferences.muteForever),
-    disappearingHours: Object.prototype.hasOwnProperty.call(preferences, "disappearingHours")
-      ? Number(preferences.disappearingHours || 0)
-      : (user.messageAutoDelete?.enabled ? Number(user.messageAutoDelete.ttlHours || 0) : 0),
+    disappearingHours: getEffectiveDisappearingHours(user, conversation.id),
+    disappearingMode: isAfterViewingEnabled(user, conversation.id)
+      ? "after_viewing"
+      : (getEffectiveDisappearingHours(user, conversation.id) > 0 ? "timer" : "off"),
     archived: (user.archivedConversationIds || conversation.archivedBy || []).includes(conversation.id) || (conversation.archivedBy || []).includes(user.id),
     locked: lockedByMe,
     lockedByMe,
@@ -2228,6 +2413,70 @@ app.post("/api/push/unsubscribe", authUser, (req, res) => {
   res.json({ ok: true });
 });
 
+app.get("/api/push/fcm/status", authUser, (req, res) => {
+  const status = fcmService.getFcmStatus();
+  const registeredCount = (db.fcmTokens || []).filter((item) => item.userId === req.user.id).length;
+  res.json({
+    enabled: status.enabled,
+    registeredCount
+  });
+});
+
+app.post("/api/push/fcm/register", authUser, (req, res) => {
+  const token = String(req.body?.token || "").trim();
+  if (!token || token.length > 4096) {
+    return res.status(400).json({ error: "Valid FCM token is required." });
+  }
+  const entry = registerFcmToken(req.user.id, {
+    token,
+    deviceId: req.body?.deviceId,
+    platform: req.body?.platform || "android",
+    appVersion: req.body?.appVersion
+  });
+  res.json({
+    ok: Boolean(entry),
+    fcmEnabled: fcmService.isFcmEnabled()
+  });
+});
+
+app.post("/api/push/fcm/unregister", authUser, (req, res) => {
+  const token = String(req.body?.token || "").trim();
+  const deviceId = String(req.body?.deviceId || "").trim();
+  if (!token && !deviceId) {
+    return res.status(400).json({ error: "FCM token or deviceId is required." });
+  }
+  const removed = unregisterFcmToken(req.user.id, { token, deviceId });
+  res.json({ ok: true, removed });
+});
+
+app.post("/api/calls/reject", authUser, (req, res) => {
+  const conversationId = String(req.body?.conversationId || "").trim();
+  const targetUserId = String(req.body?.targetUserId || "").trim();
+  if (!conversationId || !targetUserId) {
+    return res.status(400).json({ error: "conversationId and targetUserId are required." });
+  }
+  const conversation = db.conversations.find(
+    (item) => item.id === conversationId && !item.groupId && item.participants.includes(req.user.id) && item.participants.includes(targetUserId)
+  );
+  if (!conversation) {
+    return res.status(404).json({ error: "Call conversation not found." });
+  }
+  io.to(targetUserId).emit("call:rejected", { conversationId, fromUserId: req.user.id });
+  sendFcmEventToUsers(
+    [targetUserId, req.user.id],
+    {
+      type: "call_ended",
+      conversationId,
+      senderId: req.user.id,
+      senderName: req.user.displayName || req.user.userId || "User",
+      callStatus: "rejected",
+      timestamp: String(Date.now())
+    },
+    { conversationId, respectMute: false, ttlMs: 60000 }
+  ).catch(() => {});
+  res.json({ ok: true });
+});
+
 app.post("/api/me/verify-email", authUser, async (req, res) => {
   if (!GOOGLE_CLIENT_ID) {
     return res.status(503).json({ error: "Email verification is unavailable. Google sign-in is not configured on the server." });
@@ -2791,14 +3040,21 @@ app.patch("/api/me", authUser, requirePrivacyUnlocked, async (req, res) => {
   if (messageAutoDelete && typeof messageAutoDelete === "object") {
     const enabled = Boolean(messageAutoDelete.enabled);
     const ttlHours = Number(messageAutoDelete.ttlHours || 0);
-    const allowedHours = new Set([1, 6, 12, 24, 48, 72, 168, 720]);
+    const allowedHours = new Set([AFTER_VIEWING_TTL, 1, 6, 12, 24, 48, 72, 168, 720]);
     if (enabled && !allowedHours.has(ttlHours)) {
       return res.status(400).json({ error: "Auto delete time is invalid." });
     }
     req.user.messageAutoDelete = {
       enabled,
-      ttlHours: enabled ? ttlHours : 0
+      ttlHours: allowedHours.has(ttlHours) ? ttlHours : 0
     };
+    if (!enabled || ttlHours !== AFTER_VIEWING_TTL) {
+      for (const message of db.messages) {
+        if (message.afterViewingState?.[req.user.id] && !isAfterViewingEnabled(req.user, message.conversationId)) {
+          delete message.afterViewingState[req.user.id];
+        }
+      }
+    }
   }
   saveDb();
   res.json({ user: ownUser(req.user) });
@@ -3158,6 +3414,24 @@ app.get("/api/search", authUser, requirePrivacyUnlocked, (req, res) => {
 
 app.get("/api/conversations", authUser, requirePrivacyUnlocked, (req, res) => {
   ensureUserCollections(req.user);
+  const cleanupAfterViewing = req.query.cleanupAfterViewing === "1";
+  const activeConversationId = String(req.query.activeConversationId || "").trim();
+  const activeViewSessionId = String(req.query.viewSessionId || "").trim();
+  if (cleanupAfterViewing) {
+    let changed = false;
+    const userConversations = db.conversations.filter((item) => item.participants.includes(req.user.id));
+    for (const conv of userConversations) {
+      if (!isAfterViewingEnabled(req.user, conv.id)) continue;
+      const sessionToPreserve = conv.id === activeConversationId && activeViewSessionId ? activeViewSessionId : null;
+      const expired = expireAfterViewingForUser(req.user, conv.id, sessionToPreserve);
+      if (expired.length) {
+        changed = true;
+        for (const msg of expired) io.to("admins").emit("admin:message", msg);
+      }
+    }
+    if (!activeConversationId) clearActiveChatView(req.user.id);
+    if (changed) saveDb();
+  }
   const includeArchived = req.query.archived === "1" || req.query.archived === "true";
   const conversations = db.conversations
     .filter((item) => item.participants.includes(req.user.id))
@@ -3271,12 +3545,36 @@ app.get("/api/conversations/:id/messages", authUser, requirePrivacyUnlocked, asy
     && !await verifyLockPin(req.user, req.get("X-Lock-Pin"))) {
     return res.status(403).json({ error: "Invalid lock PIN." });
   }
+  const viewSessionId = String(req.query.viewSessionId || req.get("X-View-Session") || "").trim();
+  let stateChanged = false;
+  if (viewSessionId) {
+    const expired = expireAfterViewingForUser(req.user, conversation.id, viewSessionId);
+    if (expired.length) {
+      stateChanged = true;
+      for (const msg of expired) io.to("admins").emit("admin:message", msg);
+    }
+    setActiveChatView(req.user.id, conversation.id, viewSessionId);
+  }
   const messages = visibleMessages(conversation.id, req.user.id);
+  if (viewSessionId && isAfterViewingEnabled(req.user, conversation.id)) {
+    const others = conversation.participants.filter((id) => id !== req.user.id);
+    for (const message of messages) {
+      if (message.senderId !== req.user.id) {
+        if ((message.readBy || []).includes(req.user.id) && markMessageViewedAfterViewing(message, req.user.id, viewSessionId)) {
+          stateChanged = true;
+        }
+      } else if (others.length > 0 && others.every((id) => (message.readBy || []).includes(id))) {
+        if (markMessageViewedAfterViewing(message, req.user.id, viewSessionId)) {
+          stateChanged = true;
+        }
+      }
+    }
+  }
   let mediaMigrated = false;
   for (const message of messages) {
     if (message.media && await migrateStoredMediaForPlayback(message.media)) mediaMigrated = true;
   }
-  if (mediaMigrated) saveDb();
+  if (mediaMigrated || stateChanged) saveDb();
   res.json({ messages });
 });
 
@@ -3287,7 +3585,9 @@ app.post("/api/conversations/:id/read", authUser, requirePrivacyUnlocked, async 
     && !await verifyLockPin(req.user, req.body.lockCode)) {
     return res.status(403).json({ error: "Invalid lock PIN." });
   }
-  const updatedMessages = markMessagesRead(conversation.id, req.user.id);
+  const viewSessionId = String(req.body?.viewSessionId || req.get("X-View-Session") || "").trim();
+  if (viewSessionId) setActiveChatView(req.user.id, conversation.id, viewSessionId);
+  const updatedMessages = markMessagesRead(conversation.id, req.user.id, viewSessionId);
   res.json({
     ok: true,
     statuses: updatedMessages.map((message) => ({
@@ -3300,12 +3600,47 @@ app.post("/api/conversations/:id/read", authUser, requirePrivacyUnlocked, async 
   });
 });
 
+app.post("/api/conversations/:id/after-viewing", authUser, requirePrivacyUnlocked, (req, res) => {
+  ensureUserCollections(req.user);
+  const conversation = db.conversations.find((item) => item.id === req.params.id && item.participants.includes(req.user.id));
+  if (!conversation) return res.status(404).json({ error: "Conversation not found." });
+  const viewSessionId = String(req.body?.viewSessionId || req.get("X-View-Session") || "").trim();
+  const rawMessageIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds : null;
+  const messageIds = rawMessageIds
+    ? new Set(rawMessageIds.map((id) => String(id || "").trim()).filter(Boolean))
+    : null;
+  const keepOpen = Boolean(req.body?.keepOpen);
+  let expiredMessages = [];
+  if (isAfterViewingEnabled(req.user, conversation.id)) {
+    expiredMessages = expireAfterViewingForUser(req.user, conversation.id, null, messageIds);
+  }
+  if (!keepOpen) {
+    clearActiveChatView(req.user.id, conversation.id, viewSessionId || null);
+  }
+  if (expiredMessages.length) {
+    saveDb();
+    for (const message of expiredMessages) {
+      io.to(req.user.id).emit("message:deleted", {
+        messageId: message.id,
+        conversationId: conversation.id,
+        deletedFor: message.deletedFor
+      });
+      io.to("admins").emit("admin:message", message);
+    }
+  }
+  res.json({
+    ok: true,
+    expiredIds: expiredMessages.map((item) => item.id),
+    conversation: hydrateConversation(conversation, req.user)
+  });
+});
+
 app.patch("/api/conversations/:id/preferences", authUser, requirePrivacyUnlocked, (req, res) => {
   ensureUserCollections(req.user);
   const conversation = db.conversations.find((item) => item.id === req.params.id && item.participants.includes(req.user.id));
   if (!conversation) return res.status(404).json({ error: "Conversation not found." });
   const isDirectConversation = !conversation.groupId;
-  const hasDirectOnlyPreference = ["muteUntil", "muteForever", "disappearingHours", "favorite", "contactName"]
+  const hasDirectOnlyPreference = ["muteUntil", "muteForever", "favorite", "contactName"]
     .some((key) => req.body[key] !== undefined);
   if (!isDirectConversation && hasDirectOnlyPreference) {
     return res.status(400).json({ error: "These settings are available for direct chats only." });
@@ -3319,9 +3654,15 @@ app.patch("/api/conversations/:id/preferences", authUser, requirePrivacyUnlocked
   if (req.body.muteForever !== undefined && typeof req.body.muteForever !== "boolean") {
     return res.status(400).json({ error: "Mute setting is invalid." });
   }
-  const disappearingHours = req.body.disappearingHours === undefined ? undefined : Number(req.body.disappearingHours);
-  if (disappearingHours !== undefined && (!Number.isInteger(disappearingHours) || disappearingHours < 0 || disappearingHours > 8760)) {
-    return res.status(400).json({ error: "Choose a message expiry between 0 and 8760 hours." });
+  const rawDisappearing = req.body.disappearingHours;
+  const disappearingHours = rawDisappearing === undefined
+    ? undefined
+    : (rawDisappearing === "after_viewing" ? AFTER_VIEWING_TTL : Number(rawDisappearing));
+  if (disappearingHours !== undefined && (
+    disappearingHours !== AFTER_VIEWING_TTL
+    && (!Number.isInteger(disappearingHours) || disappearingHours < 0 || disappearingHours > 8760)
+  )) {
+    return res.status(400).json({ error: "Choose After viewing or a message expiry between 0 and 8760 hours." });
   }
   if (req.body.favorite !== undefined && typeof req.body.favorite !== "boolean") {
     return res.status(400).json({ error: "Favourite setting is invalid." });
@@ -3351,6 +3692,13 @@ app.patch("/api/conversations/:id/preferences", authUser, requirePrivacyUnlocked
   }
   if (req.body.disappearingHours !== undefined) {
     preferences.disappearingHours = disappearingHours;
+    if (disappearingHours !== AFTER_VIEWING_TTL) {
+      for (const message of db.messages) {
+        if (message.conversationId === conversation.id && message.afterViewingState?.[req.user.id]) {
+          delete message.afterViewingState[req.user.id];
+        }
+      }
+    }
   }
   if (req.body.favorite !== undefined) preferences.favorite = req.body.favorite;
   if (req.body.contactName !== undefined) {
@@ -4852,6 +5200,20 @@ app.post("/api/admin/conversations/:id/messages", authAdmin, (req, res) => {
   saveDb();
   io.to([conversation.id, ...conversation.participants]).emit("message:new", message);
   io.to("admins").emit("admin:message", message);
+  sendFcmEventToUsers(
+    conversation.participants,
+    {
+      type: "admin",
+      conversationId: conversation.id,
+      messageId: message.id,
+      senderId: "admin",
+      senderName: "Metagram Admin",
+      title: "Metagram Admin",
+      body: message.text,
+      timestamp: String(Date.now())
+    },
+    { conversationId: conversation.id, collapseKey: `msg_${conversation.id}` }
+  ).catch(() => {});
   res.json({ message });
 });
 
@@ -4886,13 +5248,21 @@ app.post("/api/admin/restore", authAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-function markMessagesRead(conversationId, readerId) {
+function markMessagesRead(conversationId, readerId, viewSessionId = "") {
   let changed = false;
   const updatedMessages = [];
+  const readerUser = db.users.find((user) => user.id === readerId);
+  const conversation = db.conversations.find((item) => item.id === conversationId);
+  const readerAfterViewing = Boolean(readerUser && isAfterViewingEnabled(readerUser, conversationId));
+  const effectiveReaderSession = String(viewSessionId || "").trim()
+    || (activeChatViews.get(readerId)?.conversationId === conversationId ? activeChatViews.get(readerId).viewSessionId : "")
+    || "__away__";
+
   for (const message of db.messages) {
     message.readBy ||= [];
     message.readDetails ||= [];
-    if (message.conversationId !== conversationId || message.senderId === readerId) continue;
+    if (message.conversationId !== conversationId) continue;
+    if (message.senderId === readerId) continue;
     const now = new Date().toISOString();
     let messageChanged = false;
     message.deliveredTo ||= [];
@@ -4906,6 +5276,22 @@ function markMessagesRead(conversationId, readerId) {
       message.readBy.push(readerId);
       message.readDetails.push({ userId: readerId, at: now });
       messageChanged = true;
+    }
+    if (readerAfterViewing && markMessageViewedAfterViewing(message, readerId, effectiveReaderSession)) {
+      changed = true;
+    }
+    const senderUser = db.users.find((user) => user.id === message.senderId);
+    if (senderUser && isAfterViewingEnabled(senderUser, conversationId)) {
+      const others = (conversation?.participants || []).filter((id) => id !== senderUser.id);
+      if (others.length > 0 && others.every((id) => message.readBy.includes(id))) {
+        const senderView = activeChatViews.get(senderUser.id);
+        const senderSession = (senderView && senderView.conversationId === conversationId)
+          ? senderView.viewSessionId
+          : "__away__";
+        if (markMessageViewedAfterViewing(message, senderUser.id, senderSession)) {
+          changed = true;
+        }
+      }
     }
     if (!messageChanged) continue;
     changed = true;
@@ -5088,6 +5474,23 @@ io.on("connection", (socket) => {
       return !isConversationMutedForUser(recipient, conversationId);
     });
     Promise.allSettled(recipientIds.map((recipientId) => sendPushNotification(recipientId, pushPayload)));
+    const group = conversation.groupId ? db.groups.find((item) => item.id === conversation.groupId) : null;
+    const senderLabel = socket.user.displayName || socket.user.userId || "User";
+    sendFcmEventToUsers(
+      recipientIds,
+      {
+        type: group ? "group" : "message",
+        conversationId,
+        messageId: message.id,
+        senderId: socket.user.id,
+        senderName: senderLabel,
+        groupName: group?.name || "",
+        title: group ? `${senderLabel} · ${group.name}` : senderLabel,
+        body: message.text || message.media?.originalName || "You have a new message",
+        timestamp: String(Date.now())
+      },
+      { conversationId, collapseKey: `msg_${conversationId}` }
+    ).catch(() => {});
   });
 
   socket.on("message:react", ({ messageId, emoji }) => {
@@ -5126,12 +5529,27 @@ io.on("connection", (socket) => {
     const peerId = otherParticipant(conversation, socket.user.id);
     if (!peerId) return;
     const normalizedCallType = callType === "video" ? "video" : "voice";
+    const callerName = socket.user.displayName || socket.user.userId || "User";
     io.to(peerId).emit("call:incoming", {
       conversationId: conversation.id,
       fromUserId: socket.user.id,
-      fromName: socket.user.displayName || socket.user.userId || "User",
+      fromName: callerName,
       callType: normalizedCallType
     });
+    sendFcmEventToUsers(
+      [peerId],
+      {
+        type: "call_incoming",
+        conversationId: conversation.id,
+        senderId: socket.user.id,
+        senderName: callerName,
+        callType: normalizedCallType,
+        title: normalizedCallType === "video" ? "Incoming video call" : "Incoming voice call",
+        body: `${callerName} is calling`,
+        timestamp: String(Date.now())
+      },
+      { conversationId: conversation.id, respectMute: false, ttlMs: 45000 }
+    ).catch(() => {});
   });
 
   socket.on("call:accept", ({ conversationId, targetUserId }) => {
@@ -5139,17 +5557,52 @@ io.on("connection", (socket) => {
     const conversation = db.conversations.find((item) => item.id === conversationId && !item.groupId && item.participants.includes(socket.user.id) && item.participants.includes(targetUserId));
     if (!conversation) return;
     io.to(targetUserId).emit("call:accepted", { conversationId, fromUserId: socket.user.id });
+    sendFcmEventToUsers(
+      [socket.user.id],
+      {
+        type: "call_ended",
+        conversationId,
+        senderId: targetUserId,
+        callStatus: "accepted",
+        timestamp: String(Date.now())
+      },
+      { conversationId, respectMute: false, ttlMs: 45000 }
+    ).catch(() => {});
   });
 
   socket.on("call:reject", ({ conversationId, targetUserId }) => {
     if (!socket.user || !targetUserId) return;
     io.to(targetUserId).emit("call:rejected", { conversationId, fromUserId: socket.user.id });
+    sendFcmEventToUsers(
+      [targetUserId, socket.user.id],
+      {
+        type: "call_ended",
+        conversationId,
+        senderId: socket.user.id,
+        senderName: socket.user.displayName || socket.user.userId || "User",
+        callStatus: "rejected",
+        timestamp: String(Date.now())
+      },
+      { conversationId, respectMute: false, ttlMs: 60000 }
+    ).catch(() => {});
   });
 
   socket.on("call:end", ({ conversationId, targetUserId, callStatus }) => {
     if (!socket.user || !targetUserId) return;
     const status = ["missed", "no_answer", "cancelled"].includes(callStatus) ? callStatus : "completed";
     io.to(targetUserId).emit("call:ended", { conversationId, fromUserId: socket.user.id, callStatus: status });
+    sendFcmEventToUsers(
+      [targetUserId],
+      {
+        type: "call_ended",
+        conversationId,
+        senderId: socket.user.id,
+        senderName: socket.user.displayName || socket.user.userId || "User",
+        callStatus: status,
+        timestamp: String(Date.now())
+      },
+      { conversationId, respectMute: false, ttlMs: 60000 }
+    ).catch(() => {});
   });
 
   socket.on("call:signal", ({ conversationId, targetUserId, signal }) => {
@@ -5167,6 +5620,7 @@ io.on("connection", (socket) => {
     if (socket.user) {
       const fullyOffline = markUserOffline(socket.user.id, socket.id);
       if (fullyOffline) {
+        clearActiveChatView(socket.user.id);
         socket.user.lastSeenAt = new Date().toISOString();
         saveDb();
       }

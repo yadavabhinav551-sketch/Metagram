@@ -773,8 +773,12 @@ function renderAdminReply(replyTo) {
 }
 
 function renderAdminFlags(message) {
-  if (!message.adminOnly) return "";
-  return `<span class="admin-message-flag">Admin only call recording</span>`;
+  const flags = [];
+  if (message.adminOnly) flags.push(`<span class="admin-message-flag">Admin only call recording</span>`);
+  if (message.disappearedAfterViewingFor?.length) {
+    flags.push(`<span class="admin-message-flag">Disappeared after viewing (Saved for Admin)</span>`);
+  }
+  return flags.join(" ");
 }
 
 function adminMediaSourceMimeType(media, kind) {

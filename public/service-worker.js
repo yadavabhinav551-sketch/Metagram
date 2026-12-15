@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v155-conversation-fast-reliable";
+const CACHE_VERSION = "calculator-pwa-v159-android-parity";
 const APP_SHELL = [
   "/",
   "/offline.html",

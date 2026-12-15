@@ -63,12 +63,12 @@
     <link rel="manifest" href="/manifest.json">
     <link rel="icon" href="/icons/calculator-192.png" type="image/png">
     <link rel="apple-touch-icon" href="/icons/ios-calculator-icon.png">
-    <link rel="preload" href="/styles.css?v=v150-scroll-flash-fix" as="style">
-    <link rel="stylesheet" href="/styles.css?v=v150-scroll-flash-fix">
+    <link rel="preload" href="/styles.css?v=v154-calculator-android-parity" as="style">
+    <link rel="stylesheet" href="/styles.css?v=v154-calculator-android-parity">
     <script>document.documentElement.classList.add("styles-ready");</script>
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script src="/socket.io/socket.io.js" defer></script>
-    <script src="/app.js?v=v150-conversation-fast-reliable" defer></script>
+    <script src="/app.js?v=v154-calculator-android-parity" defer></script>
   </head>
   <body class="app-booting">
     <main class="app-shell">
@@ -336,7 +336,7 @@
               <button id="callBtn" class="icon-button call-action-btn hidden" type="button" title="Voice Call"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a14 14 0 0 0 5 5L15 13l5 2v4a1 1 0 0 1-1 1C10 20 4 14 4 5a1 1 0 0 1 1-1Z"></path></svg></button>
               <button id="videoCallBtn" class="icon-button call-action-btn hidden" type="button" title="Video Call"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"></rect><path d="m16 10 5-3v10l-5-3"></path></svg></button>
               <button id="messageSearchBtn" class="icon-button" type="button" title="Search"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"></circle><path d="m16 16 4 4"></path></svg></button>
-              <button id="chatOptionsBtn" class="icon-button" type="button" title="More options">⋮</button>
+              <button id="chatOptionsBtn" class="icon-button" type="button" title="More options" aria-haspopup="menu" aria-expanded="false">⋮</button>
               <button id="pinChatBtn" class="text-button hidden" type="button"></button>
               <button id="archiveChatBtn" class="text-button hidden" type="button"></button>
               <button id="groupInfoBtn" class="text-button hidden" type="button"></button>
@@ -344,6 +344,14 @@
               <button id="clearChatBtn" class="text-button hidden" type="button"></button>
             </div>
           </header>
+          <div id="chatOptionsMenu" class="topbar-action-menu chat-options-menu hidden" role="menu" aria-label="Chat options">
+            <button id="chatAfterViewingMenuBtn" type="button" role="menuitem">After viewing: Off</button>
+            <button id="chatDisappearingMenuBtn" type="button" role="menuitem">Disappearing settings</button>
+            <button id="chatPinMenuBtn" type="button" role="menuitem">Pin chat</button>
+            <button id="chatArchiveMenuBtn" type="button" role="menuitem">Archive chat</button>
+            <button id="chatSelectMenuBtn" type="button" role="menuitem">Select messages</button>
+            <button id="chatClearMenuBtn" type="button" role="menuitem">Clear chat</button>
+          </div>
           <div id="messageSearchBar" class="message-search-bar hidden">
             <input id="messageSearchInput" placeholder="Search in this chat">
             <input id="messageSearchDate" type="date">
@@ -513,9 +521,17 @@
           </section>
           <section class="contact-setting-section" aria-labelledby="contactDisappearingHeading">
             <h2 id="contactDisappearingHeading">Disappearing messages</h2>
+            <label class="setting-toggle contact-disappearing-toggle">
+              <input id="contactAfterViewingToggle" type="checkbox">
+              <span>
+                <strong>After viewing</strong>
+                <small>Messages disappear from your chat when you leave</small>
+              </span>
+            </label>
             <label for="contactDisappearingSelect">Remove this chat's messages from your account after</label>
             <select id="contactDisappearingSelect">
               <option value="0">Off</option>
+              <option value="-1">After viewing</option>
               <option value="1">1 hour</option>
               <option value="6">6 hours</option>
               <option value="12">12 hours</option>
@@ -530,7 +546,7 @@
               <input id="contactDisappearingHours" type="number" min="1" max="8760" step="1" inputmode="numeric" placeholder="Hours (1–8760)">
               <button id="saveContactDisappearingBtn" type="button">Save duration</button>
             </div>
-            <small class="contact-setting-note">This only changes what is retained in your account for this chat.</small>
+            <small id="contactDisappearingNote" class="contact-setting-note">This only changes what is retained in your account for this chat.</small>
           </section>
           <div class="contact-chat-actions">
             <button id="contactLockChatBtn" class="contact-lock-button" type="button">Lock chat</button>
@@ -560,6 +576,13 @@
           <input name="description" id="groupDescriptionInput" placeholder="Description">
           <input id="groupMemberInput" placeholder="Add member by User ID or mobile">
           <div id="groupMembersList" class="group-members-list"></div>
+          <label class="setting-toggle contact-disappearing-toggle">
+            <input id="groupAfterViewingToggle" type="checkbox">
+            <span>
+              <strong>After viewing</strong>
+              <small>Messages disappear from your chat when you leave</small>
+            </span>
+          </label>
           <button class="primary" type="submit">Save Group</button>
           <button id="leaveGroupBtn" class="text-button danger" type="button">Leave Group</button>
           <p id="groupMessage" class="error-text"></p>
@@ -724,6 +747,7 @@
             <label>
               <span>Delete after</span>
               <select id="messageAutoDeleteTtl" name="messageAutoDeleteTtl">
+                <option value="-1">Delete after viewing</option>
                 <option value="1">1 hour</option>
                 <option value="6">6 hours</option>
                 <option value="12">12 hours</option>
@@ -734,6 +758,7 @@
                 <option value="720">30 days</option>
               </select>
             </label>
+            <small id="messageAutoDeleteHint" class="theme-preference-hint"></small>
           </fieldset>
 
           <div class="profile-save-bar">
