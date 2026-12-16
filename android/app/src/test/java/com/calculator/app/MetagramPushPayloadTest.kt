@@ -169,4 +169,97 @@ class MetagramPushPayloadTest {
             )
         )
     }
+
+    @Test
+    fun `incoming call notification respects disabled notification settings`() {
+        assertFalse(
+            MetagramPushPayload.shouldShowIncomingCallNotification(
+                notificationsEnabledSetting = false,
+                payloadAllowsNotification = true,
+                isAppForeground = false,
+                isCalculatorLocked = false,
+                conversationId = "c1"
+            )
+        )
+        assertFalse(
+            MetagramPushPayload.shouldShowIncomingCallNotification(
+                notificationsEnabledSetting = true,
+                payloadAllowsNotification = false,
+                isAppForeground = true,
+                isCalculatorLocked = true,
+                conversationId = "c1"
+            )
+        )
+        assertFalse(
+            MetagramPushPayload.shouldShowIncomingCallNotification(
+                notificationsEnabledSetting = true,
+                payloadAllowsNotification = true,
+                isAppForeground = true,
+                isCalculatorLocked = false,
+                conversationId = "c1"
+            )
+        )
+        assertTrue(
+            MetagramPushPayload.shouldShowIncomingCallNotification(
+                notificationsEnabledSetting = true,
+                payloadAllowsNotification = true,
+                isAppForeground = false,
+                isCalculatorLocked = false,
+                conversationId = "c1"
+            )
+        )
+        assertTrue(
+            MetagramPushPayload.shouldShowIncomingCallNotification(
+                notificationsEnabledSetting = true,
+                payloadAllowsNotification = true,
+                isAppForeground = true,
+                isCalculatorLocked = true,
+                conversationId = "c1"
+            )
+        )
+    }
+
+    @Test
+    fun `resolveNotificationsEnabled respects logout stored pref and cached user json`() {
+        assertFalse(
+            MetagramPushTokenManager.resolveNotificationsEnabled(
+                explicitlyLoggedOut = true,
+                hasStoredPreference = true,
+                storedPreference = true,
+                cachedUserJson = """{"notificationEnabled":true}"""
+            )
+        )
+        assertFalse(
+            MetagramPushTokenManager.resolveNotificationsEnabled(
+                explicitlyLoggedOut = false,
+                hasStoredPreference = true,
+                storedPreference = false,
+                cachedUserJson = """{"notificationEnabled":true}"""
+            )
+        )
+        assertFalse(
+            MetagramPushTokenManager.resolveNotificationsEnabled(
+                explicitlyLoggedOut = false,
+                hasStoredPreference = false,
+                storedPreference = true,
+                cachedUserJson = """{"notificationEnabled":false}"""
+            )
+        )
+        assertTrue(
+            MetagramPushTokenManager.resolveNotificationsEnabled(
+                explicitlyLoggedOut = false,
+                hasStoredPreference = false,
+                storedPreference = true,
+                cachedUserJson = """{"notificationEnabled":true}"""
+            )
+        )
+        assertTrue(
+            MetagramPushTokenManager.resolveNotificationsEnabled(
+                explicitlyLoggedOut = false,
+                hasStoredPreference = false,
+                storedPreference = true,
+                cachedUserJson = null
+            )
+        )
+    }
 }

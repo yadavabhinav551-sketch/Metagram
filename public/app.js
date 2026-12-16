@@ -564,7 +564,11 @@ function updateAuthToken(nextToken) {
     state.token = cleanToken;
     localStorage.setItem("chatToken", cleanToken);
   }
-  notifyAndroidPushBridge({ type: "auth", token: cleanToken });
+  notifyAndroidPushBridge({
+    type: "auth",
+    token: cleanToken,
+    notificationEnabled: state.user ? state.user.notificationEnabled !== false : undefined
+  });
   syncSessionToAndroid();
 }
 
@@ -1360,10 +1364,13 @@ async function establishSession({ token, privacyToken, user }) {
     sessionStorage.setItem("privacyToken", privacyToken);
   }
   localStorage.setItem("chatToken", token);
-  notifyAndroidPushBridge({ type: "auth", token });
   cacheCurrentUser();
-  syncSessionToAndroid();
   syncNotificationPreferencesToNative();
+  notifyAndroidPushBridge({
+    type: "auth",
+    token,
+    notificationEnabled: state.user?.notificationEnabled !== false
+  });
   showChat();
   connectSocket();
   await loadConversations();
@@ -1410,6 +1417,7 @@ function showChat() {
   syncMessageAutoDeleteSettings();
   clearPrivacyAwayLock();
   syncAndroidSystemBars();
+  syncNotificationPreferencesToNative();
   updateNetworkStatusBanner();
   if (state.user?.notificationEnabled !== false && !isAndroidNativeApp()) {
     requestNotificationPermission();
@@ -1803,9 +1811,13 @@ async function bootstrap() {
       return;
     }
     showChat();
-    notifyAndroidPushBridge({ type: "auth", token: state.token });
-    syncSessionToAndroid();
     syncNotificationPreferencesToNative();
+    notifyAndroidPushBridge({
+      type: "auth",
+      token: state.token,
+      notificationEnabled: state.user?.notificationEnabled !== false
+    });
+    syncSessionToAndroid();
     connectSocket();
     await loadConversations();
     await loadPendingShare();
@@ -2160,6 +2172,57 @@ function syncNotificationSettings() {
   $("notificationToggle").checked = state.user.notificationEnabled !== false;
   syncNotificationPreferencesToNative();
 }
+
+$("notificationToggle")?.addEventListener("change", async (event) => {
+  if (!state.user) return;
+  const nextEnabled = event.target.checked === true;
+  const previousEnabled = state.user.notificationEnabled !== false;
+  state.user.notificationEnabled = nextEnabled;
+  cacheCurrentUser();
+  syncNotificationPreferencesToNative({ requestPermission: nextEnabled });
+  if (!isAndroidNativeApp()) {
+    if (nextEnabled) {
+      requestNotificationPermission().catch(() => {});
+    } else {
+      unregisterPushSubscription().catch(() => {});
+    }
+  }
+  try {
+    const result = await api("/api/me", {
+      method: "PATCH",
+      body: JSON.stringify({ notificationEnabled: nextEnabled })
+    });
+    if (result?.user) {
+      state.user = result.user;
+      cacheCurrentUser();
+      const confirmed = state.user.notificationEnabled !== false;
+      $("notificationToggle").checked = confirmed;
+      syncNotificationPreferencesToNative({ requestPermission: confirmed });
+    }
+    if ($("profileMessage")) {
+      $("profileMessage").textContent = nextEnabled ? "Push notifications enabled." : "Push notifications disabled.";
+      $("profileMessage").classList.add("success-text");
+    }
+  } catch (error) {
+    if (error?.offline) {
+      if ($("profileMessage")) {
+        $("profileMessage").textContent = nextEnabled
+          ? "Connect to internet to enable notifications on server."
+          : "Notifications muted on this device. Connect to internet to sync.";
+        $("profileMessage").classList.remove("success-text");
+      }
+      return;
+    }
+    state.user.notificationEnabled = previousEnabled;
+    $("notificationToggle").checked = previousEnabled;
+    cacheCurrentUser();
+    syncNotificationPreferencesToNative({ requestPermission: false });
+    if ($("profileMessage")) {
+      $("profileMessage").textContent = error?.message || "Could not update notification setting.";
+      $("profileMessage").classList.remove("success-text");
+    }
+  }
+});
 
 function updateMessageAutoDeleteHint() {
   const hint = $("messageAutoDeleteHint");
@@ -5009,9 +5072,7 @@ function updateNetworkStatusBanner() {
     banner.classList.remove("hidden", "offline", "syncing");
     if (isOffline) {
       banner.classList.add("offline");
-      banner.textContent = pendingCount > 0
-        ? `Offline · ${pendingCount} message${pendingCount === 1 ? "" : "s"} queued, will send automatically when online`
-        : "Offline mode · Viewing saved chats. New messages will send when net returns.";
+      banner.textContent = "Offline";
     } else {
       banner.classList.add("syncing");
       banner.textContent = state.outboxFlushing

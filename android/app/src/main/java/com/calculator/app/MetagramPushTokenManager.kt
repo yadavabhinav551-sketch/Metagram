@@ -52,11 +52,52 @@ object MetagramPushTokenManager {
     }
 
     fun isNotificationsEnabled(context: Context): Boolean {
-        return prefs(context).getBoolean(KEY_NOTIFICATIONS_ENABLED, true)
+        val sp = prefs(context)
+        return resolveNotificationsEnabled(
+            explicitlyLoggedOut = sp.getBoolean(KEY_EXPLICIT_LOGOUT, false),
+            hasStoredPreference = sp.contains(KEY_NOTIFICATIONS_ENABLED),
+            storedPreference = sp.getBoolean(KEY_NOTIFICATIONS_ENABLED, true),
+            cachedUserJson = sp.getString(KEY_CACHED_USER_JSON, null)
+        )
+    }
+
+    internal fun resolveNotificationsEnabled(
+        explicitlyLoggedOut: Boolean,
+        hasStoredPreference: Boolean,
+        storedPreference: Boolean,
+        cachedUserJson: String?
+    ): Boolean {
+        if (explicitlyLoggedOut) return false
+        if (hasStoredPreference) return storedPreference
+        val rawUser = cachedUserJson?.trim().orEmpty()
+        if (rawUser.isNotEmpty() && rawUser != "null" && rawUser != "undefined") {
+            val match = Regex(""""notificationEnabled"\s*:\s*(true|false)""", RegexOption.IGNORE_CASE)
+                .find(rawUser)
+            if (match != null) {
+                return match.groupValues[1].equals("true", ignoreCase = true)
+            }
+        }
+        return true
     }
 
     fun setNotificationsEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit().putBoolean(KEY_NOTIFICATIONS_ENABLED, enabled).commit()
+        val appContext = context.applicationContext
+        val sp = prefs(appContext)
+        val editor = sp.edit().putBoolean(KEY_NOTIFICATIONS_ENABLED, enabled)
+        val rawUser = sp.getString(KEY_CACHED_USER_JSON, null)
+        if (!rawUser.isNullOrBlank()) {
+            try {
+                val parsed = JSONObject(rawUser)
+                parsed.put("notificationEnabled", enabled)
+                editor.putString(KEY_CACHED_USER_JSON, parsed.toString())
+            } catch (_: Exception) {
+            }
+        }
+        editor.commit()
+        if (!enabled) {
+            MetagramNotificationService.stop(appContext)
+            MetagramNotificationHelper.cancelAllChatAndCallNotifications(appContext)
+        }
     }
 
     fun getLastNotificationEventTimestamp(context: Context): Long {
@@ -163,6 +204,11 @@ object MetagramPushTokenManager {
         }
 
         editor.commit()
+
+        if (!isNotificationsEnabled(appContext)) {
+            MetagramNotificationService.stop(appContext)
+            MetagramNotificationHelper.cancelAllChatAndCallNotifications(appContext)
+        }
 
         val cachedFcm = sp.getString(KEY_FCM_TOKEN, null)
         if (!cachedFcm.isNullOrBlank()) {

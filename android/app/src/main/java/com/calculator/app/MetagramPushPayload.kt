@@ -118,6 +118,18 @@ data class MetagramPushPayload(
             }
         }
 
+        fun shouldShowIncomingCallNotification(
+            notificationsEnabledSetting: Boolean,
+            payloadAllowsNotification: Boolean,
+            isAppForeground: Boolean,
+            isCalculatorLocked: Boolean,
+            conversationId: String
+        ): Boolean {
+            if (!notificationsEnabledSetting || !payloadAllowsNotification) return false
+            if (conversationId.isBlank()) return false
+            return !isAppForeground || isCalculatorLocked
+        }
+
         private fun encodeQuery(value: String): String {
             return URLEncoder.encode(value, StandardCharsets.UTF_8.name())
         }

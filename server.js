@@ -775,6 +775,10 @@ function getPendingNotificationEvents(userId, sinceMs = 0) {
 
 function emitNotificationToUserStreams(userId, data) {
   if (!userId) return null;
+  const recipient = db.users.find((user) => user.id === userId);
+  if (!recipient || recipient.deleted || recipient.blocked || recipient.suspended || recipient.notificationEnabled === false) {
+    return null;
+  }
   const now = Date.now();
   const normalized = fcmService.normalizeFcmData(data);
   if (!normalized.timestamp) normalized.timestamp = String(now);
@@ -2686,8 +2690,12 @@ app.post("/api/push/subscribe", authUser, (req, res) => {
   if (!subscription || !subscription.endpoint) {
     return res.status(400).json({ error: "Subscription object is required." });
   }
+  if (req.user.notificationEnabled === false) {
+    removePushSubscription(req.user.id, subscription.endpoint);
+    return res.json({ ok: true, notificationEnabled: false });
+  }
   savePushSubscription(req.user.id, subscription);
-  res.json({ ok: true });
+  res.json({ ok: true, notificationEnabled: true });
 });
 
 app.post("/api/push/unsubscribe", authUser, (req, res) => {
@@ -2722,7 +2730,8 @@ app.post("/api/push/fcm/register", authUser, (req, res) => {
   });
   res.json({
     ok: Boolean(entry),
-    fcmEnabled: fcmService.isFcmEnabled()
+    fcmEnabled: fcmService.isFcmEnabled(),
+    notificationEnabled: req.user.notificationEnabled !== false
   });
 });
 
@@ -3387,7 +3396,10 @@ app.patch("/api/me", authUser, requirePrivacyUnlocked, async (req, res) => {
     req.user.statusUpdatedAt = req.user.statusText ? new Date().toISOString() : null;
   }
   if (req.body.notificationEnabled !== undefined) {
-    const nextEnabled = Boolean(req.body.notificationEnabled);
+    const rawEnabled = req.body.notificationEnabled;
+    const nextEnabled = typeof rawEnabled === "string"
+      ? rawEnabled.trim().toLowerCase() === "true"
+      : Boolean(rawEnabled);
     req.user.notificationEnabled = nextEnabled;
     if (!nextEnabled) {
       closeNotificationStreamsForUser(req.user.id);

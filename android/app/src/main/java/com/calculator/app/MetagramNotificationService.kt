@@ -210,6 +210,10 @@ class MetagramNotificationService : Service() {
             if (eventName == "ready") {
                 val fcmEnabled = json.optBoolean("fcmEnabled", false)
                 MetagramPushTokenManager.setServerFcmEnabled(applicationContext, fcmEnabled)
+                if (!json.optBoolean("notificationEnabled", true)) {
+                    MetagramPushTokenManager.setNotificationsEnabled(applicationContext, false)
+                    return StreamOutcome.STOP_NOTIFICATIONS_DISABLED
+                }
                 if (MetagramPushTokenManager.isNativeFcmActive(applicationContext)) {
                     return StreamOutcome.STOP_NATIVE_FCM_ACTIVE
                 }

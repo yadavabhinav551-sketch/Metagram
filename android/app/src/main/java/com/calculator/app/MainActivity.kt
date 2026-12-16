@@ -2593,6 +2593,12 @@ class MainActivity : AppCompatActivity() {
             when (payload.optString("type")) {
                 "auth" -> {
                     val token = payload.optString("token").trim()
+                    if (payload.has("notificationEnabled")) {
+                        MetagramPushTokenManager.setNotificationsEnabled(
+                            applicationContext,
+                            payload.optBoolean("notificationEnabled", true)
+                        )
+                    }
                     if (token.isNotEmpty()) {
                         MetagramPushTokenManager.syncAuthToken(applicationContext, token)
                         MetagramNotificationService.syncServiceState(applicationContext)
@@ -2647,11 +2653,14 @@ class MainActivity : AppCompatActivity() {
                             MetagramAppState.isInCall = true
                             MetagramAppState.activeCallConversationId = convId.ifBlank { null }
                             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                            val enabled = payload.optBoolean(
-                                "notificationEnabled",
-                                MetagramPushTokenManager.isNotificationsEnabled(applicationContext)
+                            val shouldNotify = MetagramPushPayload.shouldShowIncomingCallNotification(
+                                notificationsEnabledSetting = MetagramPushTokenManager.isNotificationsEnabled(applicationContext),
+                                payloadAllowsNotification = payload.optBoolean("notificationEnabled", true),
+                                isAppForeground = MetagramAppState.isForeground,
+                                isCalculatorLocked = isCalculatorLocked,
+                                conversationId = convId
                             )
-                            if (enabled && (!MetagramAppState.isForeground || isCalculatorLocked) && convId.isNotBlank()) {
+                            if (shouldNotify) {
                                 val callPayload = MetagramPushPayload.fromMap(
                                     mapOf(
                                         "type" to "call_incoming",
