@@ -1338,9 +1338,7 @@ async function showAuth() {
 }
 
 async function logout() {
-  if (state.activeConversation?.id) {
-    flushAfterViewingMessages(state.activeConversation.id, { keepalive: true });
-  }
+  handleAfterViewingAppBackground();
   syncActiveConversationToAndroid("");
   clearNativeSessionBackup();
   if (state.token) {
@@ -2164,9 +2162,7 @@ async function openUnlockedChat() {
 
 function lockToCalculator() {
   if (!privacyEnabled()) return;
-  if (state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
-    flushAfterViewingMessages(state.activeConversation.id, { keepalive: true });
-  }
+  handleAfterViewingAppBackground();
   sessionStorage.removeItem("privacyToken");
   state.privacyToken = null;
   showCalculatorPrivacy();
@@ -3130,14 +3126,10 @@ function recordViewedAfterViewingMessages(conversationId = state.activeConversat
   const conversation = state.activeConversation;
   if (!conversation || conversation.id !== conversationId) return;
   if (!canMarkActiveConversationRead(conversationId)) return;
-  const others = (conversation.members || []).map((member) => member.id).filter((id) => id && id !== state.user?.id);
   for (const message of state.messages) {
-    if (!message?.id || !isAfterViewingMessage(message, conversation)) continue;
-    if (message.senderId !== state.user?.id) {
-      state.viewedAfterViewingIds.add(message.id);
-    } else if (others.length > 0 && others.every((id) => (message.readBy || []).includes(id))) {
-      state.viewedAfterViewingIds.add(message.id);
-    }
+    if (!message?.id || message.pending || message.deliveryFailed) continue;
+    if (!isAfterViewingMessage(message, conversation)) continue;
+    state.viewedAfterViewingIds.add(message.id);
   }
 }
 
@@ -3166,19 +3158,18 @@ async function flushAfterViewingMessages(
       : (state.activeConversation?.id === conversationId ? state.viewedAfterViewingIds : [])
   );
   if (conversation) {
-    const others = (conversation.members || []).map((member) => member.id).filter((id) => id && id !== state.user?.id);
     for (const message of sourceMessages) {
       if (!message?.id || message.pending || message.deliveryFailed) continue;
       if (!isAfterViewingMessage(message, conversation)) continue;
-      if (message.senderId !== state.user?.id) {
+      if (message.senderId === state.user?.id) {
         idsSet.add(message.id);
-      } else if (others.length > 0 && others.every((id) => (message.readBy || []).includes(id))) {
+      } else if (idsSet.has(message.id) || (message.readBy || []).includes(state.user?.id)) {
         idsSet.add(message.id);
       }
     }
   }
-  if (!keepalive && state.activeConversation?.id === conversationId) {
-    state.viewedAfterViewingIds.clear();
+  if (state.activeConversation?.id === conversationId) {
+    for (const id of idsSet) state.viewedAfterViewingIds.delete(id);
     state.activeViewSessionId = null;
   }
 
@@ -3209,23 +3200,34 @@ async function flushAfterViewingMessages(
   if (!messageIds.length && !viewSessionId) return;
 
   const url = `/api/conversations/${encodeURIComponent(conversationId)}/after-viewing`;
-  const payload = JSON.stringify({
+  const payloadObj = {
     ...(messageIds.length ? { messageIds } : {}),
     viewSessionId: viewSessionId || ""
-  });
-  if (keepalive && typeof fetch === "function") {
-    try {
-      fetch(url, {
-        method: "POST",
-        keepalive: true,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${state.token}`,
-          ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
-        },
-        body: payload
-      }).catch(() => {});
-    } catch {}
+  };
+  const payload = JSON.stringify(payloadObj);
+  if (keepalive) {
+    if (state.socket?.connected) {
+      try {
+        state.socket.emit("conversation:after-viewing", {
+          conversationId,
+          ...payloadObj
+        });
+      } catch {}
+    }
+    if (typeof fetch === "function") {
+      try {
+        fetch(url, {
+          method: "POST",
+          keepalive: true,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${state.token}`,
+            ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
+          },
+          body: payload
+        }).catch(() => {});
+      } catch {}
+    }
     return;
   }
 
@@ -3246,6 +3248,31 @@ async function flushAfterViewingMessages(
     }
   }
 }
+
+function handleAfterViewingAppBackground() {
+  if (state.nativeOverlayOpen || state.call.active) return;
+  const conversationId = state.activeConversation?.id;
+  if (!conversationId) return;
+  if ($("chatView")?.classList.contains("hidden") || !$("chatView")?.classList.contains("conversation-open")) return;
+  const conversation = state.activeConversation;
+  const hasAfterViewing = isAfterViewingConversation(conversation)
+    || state.messages.some((message) => Boolean(message?.afterViewing))
+    || state.viewedAfterViewingIds.size > 0;
+  if (!hasAfterViewing) return;
+  clearTimeout(state.messageReadTimer);
+  state.messageReadTimer = null;
+  const snapshot = {
+    conversation,
+    messages: [...state.messages],
+    viewSessionId: state.activeViewSessionId,
+    messageIds: [...state.viewedAfterViewingIds],
+    keepalive: true
+  };
+  state.viewedAfterViewingIds.clear();
+  state.activeViewSessionId = null;
+  flushAfterViewingMessages(conversationId, snapshot);
+}
+window.__metagramHandleAppBackground = handleAfterViewingAppBackground;
 
 async function loadMessages(conversationId, preserveScroll = false, retryingPrivacy = false) {
   const requestId = ++state.messagesRequestId;
@@ -4791,9 +4818,7 @@ function applyRealtimeMessage(message) {
     state.messages.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     cacheMessages(message.conversationId);
     renderMessages({ preserveScroll: true });
-    if (message.senderId !== state.user?.id) {
-      recordViewedAfterViewingMessages(message.conversationId);
-    }
+    recordViewedAfterViewingMessages(message.conversationId);
   } else {
     const conv = state.conversations.find((item) => item.id === message.conversationId);
     if (conv && !conv.locked && !isAfterViewingConversation(conv)) {
@@ -4952,12 +4977,17 @@ function scheduleOutboxRetry() {
 }
 
 async function deliverSingleQueuedMessage(payload) {
+  const isConversationVisibleOpen = state.activeConversation?.id === payload.conversationId
+    && state.mainTab === "chats"
+    && $("chatView").classList.contains("conversation-open")
+    && !$("chatView").classList.contains("hidden");
   const sendPayload = {
     conversationId: payload.conversationId,
     text: payload.text || "",
     media: payload.media?.url ? payload.media : null,
     replyToId: payload.replyToId || null,
-    clientMessageId: payload.clientMessageId
+    clientMessageId: payload.clientMessageId,
+    viewSessionId: isConversationVisibleOpen ? (state.activeViewSessionId || "") : ""
   };
 
   if (payload.pendingMediaId && !sendPayload.media) {
@@ -5021,7 +5051,8 @@ async function deliverSingleQueuedMessage(payload) {
         text: sendPayload.text,
         media: sendPayload.media,
         replyToId: sendPayload.replyToId,
-        clientMessageId: sendPayload.clientMessageId
+        clientMessageId: sendPayload.clientMessageId,
+        viewSessionId: sendPayload.viewSessionId
       })
     });
     state.networkOnline = true;
@@ -7236,6 +7267,9 @@ $("panicHideBtn").addEventListener("click", () => {
   }
 });
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    handleAfterViewingAppBackground();
+  }
   handlePrivacyVisibilityChange();
   if (
     document.visibilityState === "visible"
@@ -7252,10 +7286,11 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("blur", startPrivacyAwayLock);
 window.addEventListener("focus", handlePrivacyReturn);
 window.addEventListener("pagehide", () => {
+  handleAfterViewingAppBackground();
   startPrivacyAwayLock();
-  if (state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
-    flushAfterViewingMessages(state.activeConversation.id, { keepalive: true });
-  }
+});
+window.addEventListener("beforeunload", () => {
+  handleAfterViewingAppBackground();
 });
 document.addEventListener("dblclick", (event) => {
   if ($("calculatorPrivacyView").contains(event.target)) return;

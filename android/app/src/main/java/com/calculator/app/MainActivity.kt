@@ -2508,10 +2508,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         MetagramAppState.isForeground = false
-        syncAuthTokenFromWebView(webView)
+        val active = webView
+        if (!MetagramAppState.isInCall && !isCalculatorLocked && active != null && isWebViewOnProductionPage(active)) {
+            active.evaluateJavascript("window.__metagramHandleAppBackground?.();", null)
+        }
+        syncAuthTokenFromWebView(active)
         CookieManager.getInstance().flush()
         if (!MetagramAppState.isInCall) {
-            webView?.onPause()
+            active?.onPause()
         }
         super.onPause()
     }

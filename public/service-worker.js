@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v166-snapchat-after-viewing";
+const CACHE_VERSION = "calculator-pwa-v167-snapchat-sender-receiver";
 const APP_SHELL = [
   "/",
   "/offline.html",
