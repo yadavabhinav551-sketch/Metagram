@@ -2364,6 +2364,22 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+                "open_browser" -> {
+                    val targetUrl = payload.optString("url", InAppBrowserActivity.DEFAULT_HOME_URL)
+                        .ifBlank { InAppBrowserActivity.DEFAULT_HOME_URL }
+                    val theme = payload.optString("theme", if (isDarkThemeActive()) "dark" else "light")
+                    setWebNativeOverlayOpen(true)
+                    try {
+                        startActivity(
+                            Intent(this, InAppBrowserActivity::class.java).apply {
+                                putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl)
+                                putExtra(InAppBrowserActivity.EXTRA_THEME, theme)
+                            }
+                        )
+                    } catch (_: Exception) {
+                        setWebNativeOverlayOpen(false)
+                    }
+                }
             }
         } catch (_: Exception) {
         }

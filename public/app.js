@@ -2891,11 +2891,39 @@ function callStatusLabel(call) {
   return call.direction === "incoming" ? "Incoming" : "Outgoing";
 }
 
+function resolveBrowserTargetUrl(rawInput = "") {
+  const value = String(rawInput || "").trim();
+  if (!value) return "https://www.google.com";
+  if (/^https:\/\//i.test(value)) return value;
+  if (/^http:\/\//i.test(value)) return value.replace(/^http:\/\//i, "https://");
+  if (!/\s/.test(value) && /^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(value)) {
+    return `https://${value}`;
+  }
+  return `https://www.google.com/search?q=${encodeURIComponent(value)}`;
+}
+
+function openInAppBrowser(rawInput = "https://www.google.com") {
+  const targetUrl = resolveBrowserTargetUrl(rawInput);
+  try {
+    localStorage.setItem("metagramLastBrowserUrl", targetUrl);
+  } catch {}
+  const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  const launchedNative = notifyAndroidNativeBridge({
+    type: "open_browser",
+    url: targetUrl,
+    theme
+  });
+  if (!launchedNative) {
+    window.open(targetUrl, "_blank", "noopener,noreferrer");
+  }
+}
+
 function renderSectionPanel() {
   const title = {
     updates: ["Updates", "Share a status and catch up with your friends."],
     communities: ["Communities", "Your group conversations, all in one place."],
-    calls: ["Calls", "Your recent voice and video call history."]
+    calls: ["Calls", "Your recent voice and video call history."],
+    browser: ["Browser", "Browse the web directly inside the app."]
   }[state.mainTab];
   if (!title) return;
 
@@ -2905,6 +2933,41 @@ function renderSectionPanel() {
   $("sectionPanelAction").textContent = "New group";
   $("sectionPanelAction").dataset.action = "create-group";
   $("statusComposer").classList.toggle("hidden", state.mainTab !== "updates" || $("statusComposer").dataset.open !== "true");
+
+  if (state.mainTab === "browser") {
+    let savedUrl = "https://www.google.com";
+    try {
+      savedUrl = localStorage.getItem("metagramLastBrowserUrl") || "https://www.google.com";
+    } catch {}
+    const shortcuts = [
+      { name: "Google", subtitle: "google.com", icon: "G", url: "https://www.google.com" },
+      { name: "YouTube", subtitle: "youtube.com", icon: "▶", url: "https://m.youtube.com" },
+      { name: "Wikipedia", subtitle: "wikipedia.org", icon: "W", url: "https://www.wikipedia.org" },
+      { name: "Google News", subtitle: "news.google.com", icon: "N", url: "https://news.google.com" }
+    ];
+    $("sectionPanelContent").innerHTML = `
+      <section class="browser-section">
+        <div class="browser-launcher-card">
+          <form id="browserUrlForm" class="browser-search-form">
+            <input id="browserUrlInput" type="search" inputmode="url" placeholder="Search Google or type URL..." autocomplete="off" autocapitalize="none">
+            <button class="primary" type="submit">Go</button>
+          </form>
+          <button class="primary" type="button" data-browser-url="${escapeHtml(savedUrl)}">Open Chrome Browser</button>
+          <div class="browser-shortcuts-grid">
+            ${shortcuts.map((item) => `
+              <button class="browser-shortcut-btn" type="button" data-browser-url="${escapeHtml(item.url)}">
+                <span class="browser-shortcut-icon">${escapeHtml(item.icon)}</span>
+                <span>
+                  <strong>${escapeHtml(item.name)}</strong>
+                  <small>${escapeHtml(item.subtitle)}</small>
+                </span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+      </section>`;
+    return;
+  }
 
   if (state.mainTab === "updates") {
     const myStatuses = state.statuses.filter((status) => status.userId === state.user.id);
@@ -3016,7 +3079,7 @@ function renderSectionPanel() {
 }
 
 async function setMainTab(tab) {
-  if (!["chats", "updates", "communities", "calls"].includes(tab)) return;
+  if (!["chats", "updates", "communities", "calls", "browser"].includes(tab)) return;
   let flushTask = null;
   if (tab !== "chats" && state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
     const closingConversationId = state.activeConversation.id;
@@ -3064,6 +3127,12 @@ async function setMainTab(tab) {
     renderSectionPanel();
   } else if (tab === "calls") {
     await loadCallHistory();
+  } else if (tab === "browser") {
+    renderSectionPanel();
+    if (isAndroidNativeApp()) {
+      openInAppBrowser(localStorage.getItem("metagramLastBrowserUrl") || "https://www.google.com");
+    }
+    return;
   } else {
     state.conversationView = "active";
     await loadConversations();
@@ -9070,9 +9139,21 @@ $("sectionPanelContent").addEventListener("click", async (event) => {
     await startCall(type);
     return;
   }
+  const browserTarget = event.target.closest("[data-browser-url]");
+  if (browserTarget) {
+    openInAppBrowser(browserTarget.dataset.browserUrl);
+    return;
+  }
   const callHistory = event.target.closest("[data-call-conversation]");
   if (callHistory) {
     await openConversationById(callHistory.dataset.callConversation);
+  }
+});
+$("sectionPanelContent").addEventListener("submit", (event) => {
+  if (event.target?.id === "browserUrlForm") {
+    event.preventDefault();
+    const input = $("browserUrlInput");
+    openInAppBrowser(input?.value || "https://www.google.com");
   }
 });
 

@@ -77,6 +77,14 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".InAppBrowserActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:theme="@style/Theme.Metagram"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".MetagramFcmService"
             android:exported="false">

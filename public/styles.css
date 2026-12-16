@@ -2311,9 +2311,9 @@ input:focus, select:focus {
   left: 0;
   z-index: 12;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   min-height: 68px;
-  padding: 6px 8px max(6px, env(safe-area-inset-bottom));
+  padding: 6px 4px max(6px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--wa-line);
   background: var(--wa-surface);
 }
@@ -2328,8 +2328,15 @@ input:focus, select:focus {
   padding: 4px 2px;
   border-radius: var(--radius-md);
   color: var(--wa-text-muted);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
+}
+
+.bottom-nav-item span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bottom-nav-item .ui-icon {
@@ -2388,9 +2395,81 @@ input:focus, select:focus {
 
 .updates-section,
 .communities-section,
-.calls-section {
+.calls-section,
+.browser-section {
   max-width: 780px;
   margin: 0 auto 28px;
+}
+
+.browser-launcher-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+  border-radius: 16px;
+  border: 1px solid var(--wa-line);
+  background: var(--wa-surface);
+}
+
+.browser-search-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.browser-search-form input {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--wa-line);
+  background: var(--wa-bg);
+  color: var(--wa-text);
+  font-size: 14px;
+}
+
+.browser-shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.browser-shortcut-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--wa-line);
+  background: var(--wa-bg);
+  color: var(--wa-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.browser-shortcut-btn strong {
+  display: block;
+  font-size: 14px;
+}
+
+.browser-shortcut-btn small {
+  display: block;
+  color: var(--wa-text-muted);
+  font-size: 11px;
+}
+
+.browser-shortcut-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 168, 132, 0.14);
+  color: var(--wa-emerald);
+  font-weight: 700;
+  font-size: 14px;
+  flex-shrink: 0;
 }
 
 .updates-section h2,
@@ -4054,12 +4133,14 @@ input:focus, select:focus {
   }
 
   .bottom-nav-item {
-    font-size: 10px;
+    font-size: 9.5px;
+    gap: 3px;
+    padding: 4px 1px;
   }
 
   .bottom-nav-item .ui-icon {
-    width: 20px;
-    height: 20px;
+    width: 19px;
+    height: 19px;
   }
 
   .section-panel-header {
