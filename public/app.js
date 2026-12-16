@@ -39,6 +39,7 @@ const state = {
   activeConversation: null,
   activeViewSessionId: null,
   viewedAfterViewingIds: new Set(),
+  pendingAfterViewingFlushes: new Map(),
   contactDetailsConversationId: null,
   messages: [],
   messageExpirationTimer: null,
@@ -1449,6 +1450,29 @@ function connectSocket() {
       cacheMessages(message.conversationId);
       renderMessageDeliveryStatus(message);
       recordViewedAfterViewingMessages(message.conversationId);
+      return;
+    }
+    const matchingConv = state.conversations.find((item) => item.lastMessage?.id === messageId);
+    if (matchingConv) {
+      if (readBy) matchingConv.lastMessage.readBy = readBy;
+      if (readDetails) matchingConv.lastMessage.readDetails = readDetails;
+      if (deliveredTo) matchingConv.lastMessage.deliveredTo = deliveredTo;
+      if (deliveredDetails) matchingConv.lastMessage.deliveredDetails = deliveredDetails;
+      const cached = loadCachedMessages(matchingConv.id);
+      const cachedMsg = cached.find((item) => item.id === messageId);
+      if (cachedMsg) {
+        if (readBy) cachedMsg.readBy = readBy;
+        if (readDetails) cachedMsg.readDetails = readDetails;
+        if (deliveredTo) cachedMsg.deliveredTo = deliveredTo;
+        if (deliveredDetails) cachedMsg.deliveredDetails = deliveredDetails;
+        cacheMessages(matchingConv.id, cached);
+      }
+      if (isAfterViewingConversation(matchingConv) || matchingConv.lastMessage?.afterViewing) {
+        scheduleConversationRefresh();
+      } else {
+        cacheConversations();
+        renderConversations();
+      }
     }
   });
   state.socket.on("message:edited", ({ message }) => {
@@ -1479,6 +1503,28 @@ function connectSocket() {
     renderMessages();
     updateBulkActions();
     scheduleConversationRefresh();
+  });
+  state.socket.on("conversation:updated", ({ conversation }) => {
+    if (!conversation?.id) return;
+    const index = state.conversations.findIndex((item) => item.id === conversation.id);
+    if (index >= 0) {
+      state.conversations[index] = conversation;
+      state.conversations = mergeOutboxIntoConversations(state.conversations);
+      cacheConversations();
+      renderConversations();
+    } else {
+      scheduleConversationRefresh();
+    }
+    if (state.activeConversation?.id === conversation.id) {
+      state.activeConversation = conversation;
+      renderHeader();
+      renderMessages({ preserveScroll: true });
+      recordViewedAfterViewingMessages(conversation.id);
+    }
+    if (!$("contactDetailsModal").classList.contains("hidden")
+      && currentContactDetailsConversation()?.id === conversation.id) {
+      showContactDetails();
+    }
   });
   state.socket.on("conversation:cleared", ({ conversationId }) => {
     if (conversationId === state.activeConversation?.id) {
@@ -2975,10 +3021,27 @@ function renderSectionPanel() {
 
 async function setMainTab(tab) {
   if (!["chats", "updates", "communities", "calls"].includes(tab)) return;
+  let flushTask = null;
   if (tab !== "chats" && state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
-    await flushAfterViewingMessages(state.activeConversation.id);
-  }
-  if (tab !== "chats" && state.activeConversation?.locked) {
+    const closingConversationId = state.activeConversation.id;
+    recordViewedAfterViewingMessages(closingConversationId);
+    const snapshot = {
+      conversation: state.activeConversation,
+      messages: [...state.messages],
+      viewSessionId: state.activeViewSessionId,
+      messageIds: [...state.viewedAfterViewingIds]
+    };
+    clearTimeout(state.messageReadTimer);
+    state.messageReadTimer = null;
+    state.activeConversation = null;
+    state.activeViewSessionId = null;
+    state.viewedAfterViewingIds.clear();
+    state.lockedChatCode = "";
+    state.messages = [];
+    renderHeader();
+    renderMessages();
+    flushTask = flushAfterViewingMessages(closingConversationId, snapshot);
+  } else if (tab !== "chats" && state.activeConversation?.locked) {
     state.lockedChatCode = "";
     state.messages = [];
     renderMessages();
@@ -2989,6 +3052,7 @@ async function setMainTab(tab) {
   $("sectionPanel").classList.toggle("hidden", tab === "chats");
   $("chatView").classList.remove("conversation-open");
   syncActiveConversationToAndroid("");
+  if (flushTask) await flushTask;
   document.querySelectorAll("[data-main-tab]").forEach((button) => {
     const active = button.dataset.mainTab === tab;
     button.classList.toggle("active", active);
@@ -3054,13 +3118,21 @@ function createViewSessionId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function isAfterViewingMessage(message, conversation = state.activeConversation) {
+  if (!message) return false;
+  if (message.afterViewing) return true;
+  if (conversation && conversation.id === message.conversationId && isAfterViewingConversation(conversation)) return true;
+  const listed = state.conversations.find((item) => item.id === message.conversationId);
+  return isAfterViewingConversation(listed);
+}
+
 function recordViewedAfterViewingMessages(conversationId = state.activeConversation?.id) {
   const conversation = state.activeConversation;
-  if (!conversation || conversation.id !== conversationId || !isAfterViewingConversation(conversation)) return;
+  if (!conversation || conversation.id !== conversationId) return;
   if (!canMarkActiveConversationRead(conversationId)) return;
   const others = (conversation.members || []).map((member) => member.id).filter((id) => id && id !== state.user?.id);
   for (const message of state.messages) {
-    if (!message?.id) continue;
+    if (!message?.id || !isAfterViewingMessage(message, conversation)) continue;
     if (message.senderId !== state.user?.id) {
       state.viewedAfterViewingIds.add(message.id);
     } else if (others.length > 0 && others.every((id) => (message.readBy || []).includes(id))) {
@@ -3069,18 +3141,53 @@ function recordViewedAfterViewingMessages(conversationId = state.activeConversat
   }
 }
 
-async function flushAfterViewingMessages(conversationId, { keepalive = false, reloadConversations = false } = {}) {
+async function flushAfterViewingMessages(
+  conversationId,
+  {
+    keepalive = false,
+    reloadConversations = false,
+    conversation: providedConversation = null,
+    messages: providedMessages = null,
+    viewSessionId: providedViewSessionId = null,
+    messageIds: providedMessageIds = null
+  } = {}
+) {
   if (!conversationId) return;
-  const conversation = state.activeConversation?.id === conversationId
-    ? state.activeConversation
-    : state.conversations.find((item) => item.id === conversationId);
-  const viewSessionId = state.activeViewSessionId;
-  const messageIds = [...state.viewedAfterViewingIds];
-  state.viewedAfterViewingIds.clear();
-  if (!keepalive) state.activeViewSessionId = null;
+  const conversation = providedConversation
+    || (state.activeConversation?.id === conversationId
+      ? state.activeConversation
+      : state.conversations.find((item) => item.id === conversationId));
+  const viewSessionId = providedViewSessionId !== null ? providedViewSessionId : state.activeViewSessionId;
+  const sourceMessages = providedMessages
+    || (state.activeConversation?.id === conversationId ? state.messages : loadCachedMessages(conversationId));
+  const idsSet = new Set(
+    providedMessageIds !== null
+      ? providedMessageIds
+      : (state.activeConversation?.id === conversationId ? state.viewedAfterViewingIds : [])
+  );
+  if (conversation) {
+    const others = (conversation.members || []).map((member) => member.id).filter((id) => id && id !== state.user?.id);
+    for (const message of sourceMessages) {
+      if (!message?.id || message.pending || message.deliveryFailed) continue;
+      if (!isAfterViewingMessage(message, conversation)) continue;
+      if (message.senderId !== state.user?.id) {
+        idsSet.add(message.id);
+      } else if (others.length > 0 && others.every((id) => (message.readBy || []).includes(id))) {
+        idsSet.add(message.id);
+      }
+    }
+  }
+  if (!keepalive && state.activeConversation?.id === conversationId) {
+    state.viewedAfterViewingIds.clear();
+    state.activeViewSessionId = null;
+  }
 
-  if (!conversation || !isAfterViewingConversation(conversation)) return;
+  const hasAfterViewingContent = isAfterViewingConversation(conversation)
+    || sourceMessages.some((message) => Boolean(message?.afterViewing))
+    || idsSet.size > 0;
+  if (!conversation || !hasAfterViewingContent) return;
 
+  const messageIds = [...idsSet];
   if (messageIds.length) {
     const expiredSet = new Set(messageIds);
     const cached = loadCachedMessages(conversationId).filter((message) => !expiredSet.has(message.id));
@@ -3092,6 +3199,7 @@ async function flushAfterViewingMessages(conversationId, { keepalive = false, re
     const convInList = state.conversations.find((item) => item.id === conversationId);
     if (convInList?.lastMessage && expiredSet.has(convInList.lastMessage.id)) {
       convInList.lastMessage = cached.at(-1) || null;
+      convInList.unreadCount = 0;
       cacheConversations();
       renderConversations();
     }
@@ -3101,7 +3209,10 @@ async function flushAfterViewingMessages(conversationId, { keepalive = false, re
   if (!messageIds.length && !viewSessionId) return;
 
   const url = `/api/conversations/${encodeURIComponent(conversationId)}/after-viewing`;
-  const payload = JSON.stringify({ messageIds, viewSessionId });
+  const payload = JSON.stringify({
+    ...(messageIds.length ? { messageIds } : {}),
+    viewSessionId: viewSessionId || ""
+  });
   if (keepalive && typeof fetch === "function") {
     try {
       fetch(url, {
@@ -3118,11 +3229,21 @@ async function flushAfterViewingMessages(conversationId, { keepalive = false, re
     return;
   }
 
+  const flushPromise = (async () => {
+    try {
+      await api(url, { method: "POST", body: payload });
+      if (reloadConversations) await loadConversations();
+    } catch (error) {
+      console.error("Could not clear viewed disappearing messages:", error);
+    }
+  })();
+  state.pendingAfterViewingFlushes.set(conversationId, flushPromise);
   try {
-    await api(url, { method: "POST", body: payload });
-    if (reloadConversations) await loadConversations();
-  } catch (error) {
-    console.error("Could not clear viewed disappearing messages:", error);
+    await flushPromise;
+  } finally {
+    if (state.pendingAfterViewingFlushes.get(conversationId) === flushPromise) {
+      state.pendingAfterViewingFlushes.delete(conversationId);
+    }
   }
 }
 
@@ -3134,6 +3255,11 @@ async function loadMessages(conversationId, preserveScroll = false, retryingPriv
   let loadedFromServer = false;
   if (state.activeConversation?.id === conversationId && !state.activeViewSessionId) {
     state.activeViewSessionId = createViewSessionId();
+  }
+  const pendingFlush = state.pendingAfterViewingFlushes.get(conversationId);
+  if (pendingFlush) {
+    await pendingFlush.catch(() => {});
+    if (requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
   }
   if (!navigator.onLine) {
     state.networkOnline = false;
@@ -3764,8 +3890,10 @@ function renderMessages({ preserveScroll = true } = {}) {
   const previousScrollTop = messagesEl.scrollTop;
   const wasScrolledToBottom = previousScrollHeight - previousScrollTop - messagesEl.clientHeight <= 80;
   updateMessageSearchMatches();
-  const afterViewingBanner = isAfterViewingConversation(state.activeConversation)
-    ? `<div class="disappearing-banner"><span>After viewing · Viewed messages disappear when you leave this chat</span><button class="disappearing-banner-action" type="button" data-toggle-after-viewing="off">Turn off</button></div>`
+  const showAfterViewingBanner = isAfterViewingConversation(state.activeConversation)
+    || state.messages.some((message) => Boolean(message?.afterViewing));
+  const afterViewingBanner = showAfterViewingBanner
+    ? `<div class="disappearing-banner"><span>After viewing · Viewed messages disappear when you leave this chat</span>${isAfterViewingConversation(state.activeConversation) ? `<button class="disappearing-banner-action" type="button" data-toggle-after-viewing="off">Turn off</button>` : ""}</div>`
     : "";
   let previousDateKey = "";
   $("messages").innerHTML = afterViewingBanner + state.messages.map((message) => {
@@ -5129,7 +5257,17 @@ async function openConversationById(conversationId, messageId = null, knownConve
     state.lockedChatCode = "";
   }
   if (state.activeConversation?.id && state.activeConversation.id !== conversationId) {
-    flushAfterViewingMessages(state.activeConversation.id).catch(() => {});
+    const prevConversationId = state.activeConversation.id;
+    recordViewedAfterViewingMessages(prevConversationId);
+    const snapshot = {
+      conversation: state.activeConversation,
+      messages: [...state.messages],
+      viewSessionId: state.activeViewSessionId,
+      messageIds: [...state.viewedAfterViewingIds]
+    };
+    clearTimeout(state.messageReadTimer);
+    state.messageReadTimer = null;
+    flushAfterViewingMessages(prevConversationId, snapshot).catch(() => {});
   }
   state.mainTab = "chats";
   $("chatView").classList.remove("section-mode");
@@ -5151,7 +5289,10 @@ async function openConversationById(conversationId, messageId = null, knownConve
   if (state.socket?.connected) state.socket.emit("conversation:join", { conversationId });
   renderHeader();
   renderConversations();
-  state.messages = conversation.locked ? [] : mergeOutboxIntoMessages(conversationId, loadCachedMessages(conversationId));
+  const initialCached = conversation.locked || (navigator.onLine && isAfterViewingConversation(conversation))
+    ? []
+    : loadCachedMessages(conversationId);
+  state.messages = conversation.locked ? [] : mergeOutboxIntoMessages(conversationId, initialCached);
   if (!conversation.locked) rehydrateOfflineMediaPreviews(conversationId).catch(() => {});
   renderMessages({ preserveScroll: false });
   await loadMessages(conversationId);
@@ -7835,16 +7976,33 @@ document.addEventListener("click", (event) => {
 });
 $("backBtn").addEventListener("click", async () => {
   const closingConversationId = state.activeConversation?.id;
+  let flushSnapshot = null;
   if (closingConversationId) {
-    await flushAfterViewingMessages(closingConversationId, { reloadConversations: true });
+    recordViewedAfterViewingMessages(closingConversationId);
+    flushSnapshot = {
+      conversation: state.activeConversation,
+      messages: [...state.messages],
+      viewSessionId: state.activeViewSessionId,
+      messageIds: [...state.viewedAfterViewingIds],
+      reloadConversations: true
+    };
   }
-  if (state.activeConversation?.locked) {
-    state.lockedChatCode = "";
-    state.messages = [];
-    renderMessages();
-  }
+  clearTimeout(state.messageReadTimer);
+  state.messageReadTimer = null;
+  state.activeConversation = null;
+  state.activeViewSessionId = null;
+  state.viewedAfterViewingIds.clear();
+  state.lockedChatCode = "";
+  state.messages = [];
+  state.selectionMode = false;
+  state.selectedMessageIds.clear();
   $("chatView").classList.remove("conversation-open");
   syncActiveConversationToAndroid("");
+  renderHeader();
+  renderMessages();
+  if (closingConversationId && flushSnapshot) {
+    await flushAfterViewingMessages(closingConversationId, flushSnapshot);
+  }
 });
 $("chatView").addEventListener("click", (event) => {
   const tabButton = event.target.closest("[data-main-tab]");

@@ -1325,7 +1325,9 @@ function groupCanManage(group, userId) {
 const AFTER_VIEWING_TTL = -1;
 const activeChatViews = new Map();
 
-function getEffectiveDisappearingHours(user, conversationId) {
+function getEffectiveDisappearingHours(user, conversationId, conversation = null) {
+  const conv = conversation || db.conversations.find((item) => item.id === conversationId);
+  if (conv?.afterViewing === true) return AFTER_VIEWING_TTL;
   const conversationPreferences = user?.conversationPreferences?.[conversationId];
   const hasConversationTtl = conversationPreferences
     && Object.prototype.hasOwnProperty.call(conversationPreferences, "disappearingHours");
@@ -1336,8 +1338,14 @@ function getEffectiveDisappearingHours(user, conversationId) {
   return Number.isFinite(rawHours) && rawHours > 0 ? rawHours : 0;
 }
 
-function isAfterViewingEnabled(user, conversationId) {
-  return getEffectiveDisappearingHours(user, conversationId) === AFTER_VIEWING_TTL;
+function isAfterViewingEnabled(user, conversationId, conversation = null) {
+  return getEffectiveDisappearingHours(user, conversationId, conversation) === AFTER_VIEWING_TTL;
+}
+
+function isMessageAfterViewingForUser(message, user, conversation = null) {
+  if (!message) return false;
+  if (message.afterViewing === true) return true;
+  return isAfterViewingEnabled(user, message.conversationId, conversation);
 }
 
 function setActiveChatView(userId, conversationId, viewSessionId) {
@@ -1371,10 +1379,17 @@ function markMessageViewedAfterViewing(message, userId, viewSessionId) {
   return true;
 }
 
-function expireAfterViewingForUser(user, conversationId = null, activeViewSessionId = null, onlyMessageIds = null) {
+function expireAfterViewingForUser(
+  user,
+  conversationId = null,
+  activeViewSessionId = null,
+  onlyMessageIds = null,
+  options = {}
+) {
   if (!user?.id) return [];
   const cleanActiveSession = String(activeViewSessionId || "").trim().slice(0, 120);
-  const idFilter = onlyMessageIds instanceof Set ? onlyMessageIds : null;
+  const idFilter = onlyMessageIds instanceof Set && onlyMessageIds.size > 0 ? onlyMessageIds : null;
+  const leavingConversation = Boolean(options?.leavingConversation);
   const conversationCache = new Map();
   const expiredMessages = [];
 
@@ -1382,7 +1397,13 @@ function expireAfterViewingForUser(user, conversationId = null, activeViewSessio
     if (message.adminOnly) continue;
     if (conversationId && message.conversationId !== conversationId) continue;
     if ((message.deletedFor || []).includes(user.id)) continue;
-    if (!isAfterViewingEnabled(user, message.conversationId)) continue;
+
+    let conv = conversationCache.get(message.conversationId);
+    if (conv === undefined) {
+      conv = db.conversations.find((item) => item.id === message.conversationId) || null;
+      conversationCache.set(message.conversationId, conv);
+    }
+    if (!isMessageAfterViewingForUser(message, user, conv)) continue;
 
     const stateEntry = message.afterViewingState?.[user.id] || null;
     const isSameOpenSession = Boolean(
@@ -1393,23 +1414,17 @@ function expireAfterViewingForUser(user, conversationId = null, activeViewSessio
     );
     if (isSameOpenSession && !(idFilter && idFilter.has(message.id))) continue;
 
+    const others = (conv?.participants || []).filter((id) => id !== user.id);
+    const readByUser = (message.readBy || []).includes(user.id);
+    const readByAllOthers = others.length > 0 && others.every((id) => (message.readBy || []).includes(id));
+
     let eligible = false;
-    if (idFilter) {
-      if (idFilter.has(message.id)) {
-        if (message.senderId !== user.id) {
-          eligible = true;
-        } else {
-          let conv = conversationCache.get(message.conversationId);
-          if (!conv) {
-            conv = db.conversations.find((item) => item.id === message.conversationId);
-            conversationCache.set(message.conversationId, conv || null);
-          }
-          const others = (conv?.participants || []).filter((id) => id !== user.id);
-          eligible = others.length > 0 && others.every((id) => (message.readBy || []).includes(id));
-        }
-      }
+    if (idFilter && idFilter.has(message.id)) {
+      eligible = message.senderId !== user.id ? true : readByAllOthers;
     } else if (stateEntry) {
       eligible = !cleanActiveSession || stateEntry.sessionId !== cleanActiveSession;
+    } else if (leavingConversation && (!cleanActiveSession)) {
+      eligible = message.senderId !== user.id ? readByUser : readByAllOthers;
     }
 
     if (!eligible) continue;
@@ -3329,7 +3344,14 @@ app.patch("/api/me", authUser, requirePrivacyUnlocked, async (req, res) => {
       enabled,
       ttlHours: allowedHours.has(ttlHours) ? ttlHours : 0
     };
-    if (!enabled || ttlHours !== AFTER_VIEWING_TTL) {
+    if (enabled && ttlHours === AFTER_VIEWING_TTL) {
+      ensureUserCollections(req.user);
+      for (const prefs of Object.values(req.user.conversationPreferences || {})) {
+        if (prefs && prefs.disappearingHours === 0) {
+          delete prefs.disappearingHours;
+        }
+      }
+    } else if (!enabled || ttlHours !== AFTER_VIEWING_TTL) {
       for (const message of db.messages) {
         if (message.afterViewingState?.[req.user.id] && !isAfterViewingEnabled(req.user, message.conversationId)) {
           delete message.afterViewingState[req.user.id];
@@ -3710,12 +3732,18 @@ app.get("/api/conversations", authUser, requirePrivacyUnlocked, (req, res) => {
     let changed = false;
     const userConversations = db.conversations.filter((item) => item.participants.includes(req.user.id));
     for (const conv of userConversations) {
-      if (!isAfterViewingEnabled(req.user, conv.id)) continue;
       const sessionToPreserve = conv.id === activeConversationId && activeViewSessionId ? activeViewSessionId : null;
       const expired = expireAfterViewingForUser(req.user, conv.id, sessionToPreserve);
       if (expired.length) {
         changed = true;
-        for (const msg of expired) io.to("admins").emit("admin:message", msg);
+        for (const msg of expired) {
+          io.to(req.user.id).emit("message:deleted", {
+            messageId: msg.id,
+            conversationId: conv.id,
+            deletedFor: msg.deletedFor
+          });
+          io.to("admins").emit("admin:message", msg);
+        }
       }
     }
     if (!activeConversationId) clearActiveChatView(req.user.id);
@@ -3845,14 +3873,22 @@ app.get("/api/conversations/:id/messages", authUser, requirePrivacyUnlocked, asy
     const expired = expireAfterViewingForUser(req.user, conversation.id, viewSessionId);
     if (expired.length) {
       stateChanged = true;
-      for (const msg of expired) io.to("admins").emit("admin:message", msg);
+      for (const msg of expired) {
+        io.to(req.user.id).emit("message:deleted", {
+          messageId: msg.id,
+          conversationId: conversation.id,
+          deletedFor: msg.deletedFor
+        });
+        io.to("admins").emit("admin:message", msg);
+      }
     }
     setActiveChatView(req.user.id, conversation.id, viewSessionId);
   }
   const messages = visibleMessages(conversation.id, req.user.id);
-  if (viewSessionId && isAfterViewingEnabled(req.user, conversation.id)) {
+  if (viewSessionId) {
     const others = conversation.participants.filter((id) => id !== req.user.id);
     for (const message of messages) {
+      if (!isMessageAfterViewingForUser(message, req.user, conversation)) continue;
       if (message.senderId !== req.user.id) {
         if ((message.readBy || []).includes(req.user.id) && markMessageViewedAfterViewing(message, req.user.id, viewSessionId)) {
           stateChanged = true;
@@ -3924,6 +3960,7 @@ function createAndBroadcastConversationMessage({
     text: messageText,
     ...(clientMessageId ? { clientMessageId } : {}),
     media,
+    ...(isAfterViewingEnabled(senderUser, conversationId, conversation) ? { afterViewing: true } : {}),
     createdAt: now,
     deliveredTo: [],
     deliveredDetails: [],
@@ -4027,18 +4064,71 @@ app.post("/api/conversations/:id/after-viewing", authUser, requirePrivacyUnlocke
   if (!conversation) return res.status(404).json({ error: "Conversation not found." });
   const viewSessionId = String(req.body?.viewSessionId || req.get("X-View-Session") || "").trim();
   const rawMessageIds = Array.isArray(req.body?.messageIds) ? req.body.messageIds : null;
-  const messageIds = rawMessageIds
+  const parsedIds = rawMessageIds
     ? new Set(rawMessageIds.map((id) => String(id || "").trim()).filter(Boolean))
     : null;
+  const messageIds = parsedIds && parsedIds.size > 0 ? parsedIds : null;
   const keepOpen = Boolean(req.body?.keepOpen);
-  let expiredMessages = [];
-  if (isAfterViewingEnabled(req.user, conversation.id)) {
-    expiredMessages = expireAfterViewingForUser(req.user, conversation.id, null, messageIds);
+  let readStateChanged = false;
+
+  if (!keepOpen && messageIds) {
+    const now = new Date().toISOString();
+    for (const message of db.messages) {
+      if (message.conversationId !== conversation.id || message.adminOnly) continue;
+      if (!messageIds.has(message.id) || message.senderId === req.user.id) continue;
+      if ((message.deletedFor || []).includes(req.user.id)) continue;
+      if (!isMessageAfterViewingForUser(message, req.user, conversation)) continue;
+      message.deliveredTo ||= [];
+      message.deliveredDetails ||= [];
+      message.readBy ||= [];
+      message.readDetails ||= [];
+      let changedForMessage = false;
+      if (!message.deliveredTo.includes(req.user.id)) {
+        message.deliveredTo.push(req.user.id);
+        message.deliveredDetails.push({ userId: req.user.id, at: now });
+        changedForMessage = true;
+      }
+      if (!message.readBy.includes(req.user.id)) {
+        message.readBy.push(req.user.id);
+        message.readDetails.push({ userId: req.user.id, at: now });
+        changedForMessage = true;
+      }
+      if (changedForMessage) {
+        readStateChanged = true;
+        message.deliveryStatusVersion = 1;
+        const senderUser = db.users.find((user) => user.id === message.senderId);
+        if (senderUser && isMessageAfterViewingForUser(message, senderUser, conversation)) {
+          const others = (conversation.participants || []).filter((id) => id !== senderUser.id);
+          if (others.length > 0 && others.every((id) => message.readBy.includes(id))) {
+            const senderView = activeChatViews.get(senderUser.id);
+            const senderSession = (senderView && senderView.conversationId === conversation.id)
+              ? senderView.viewSessionId
+              : "__away__";
+            markMessageViewedAfterViewing(message, senderUser.id, senderSession);
+          }
+        }
+        io.to(message.senderId).emit("message:status", {
+          messageId: message.id,
+          readBy: message.readBy,
+          readDetails: message.readDetails,
+          deliveredTo: message.deliveredTo,
+          deliveredDetails: message.deliveredDetails
+        });
+      }
+    }
   }
+
+  const expiredMessages = expireAfterViewingForUser(
+    req.user,
+    conversation.id,
+    null,
+    messageIds,
+    { leavingConversation: !keepOpen }
+  );
   if (!keepOpen) {
     clearActiveChatView(req.user.id, conversation.id, viewSessionId || null);
   }
-  if (expiredMessages.length) {
+  if (expiredMessages.length || readStateChanged) {
     saveDb();
     for (const message of expiredMessages) {
       io.to(req.user.id).emit("message:deleted", {
@@ -4111,12 +4201,47 @@ app.patch("/api/conversations/:id/preferences", authUser, requirePrivacyUnlocked
     preferences.muteForever = req.body.muteForever;
     if (req.body.muteForever) preferences.muteUntil = null;
   }
+  let broadcastConversationUpdate = false;
   if (req.body.disappearingHours !== undefined) {
     preferences.disappearingHours = disappearingHours;
-    if (disappearingHours !== AFTER_VIEWING_TTL) {
+    if (disappearingHours === AFTER_VIEWING_TTL) {
+      conversation.afterViewing = true;
+      for (const participantId of conversation.participants) {
+        const participant = db.users.find((u) => u.id === participantId);
+        if (!participant) continue;
+        ensureUserCollections(participant);
+        const participantPrefs = participant.conversationPreferences[conversation.id] ||= {};
+        participantPrefs.disappearingHours = AFTER_VIEWING_TTL;
+      }
+      broadcastConversationUpdate = true;
+    } else {
+      if (conversation.afterViewing) {
+        conversation.afterViewing = false;
+        for (const participantId of conversation.participants) {
+          const participant = db.users.find((u) => u.id === participantId);
+          if (!participant) continue;
+          ensureUserCollections(participant);
+          const participantPrefs = participant.conversationPreferences?.[conversation.id];
+          if (participantPrefs?.disappearingHours === AFTER_VIEWING_TTL) {
+            if (participant.messageAutoDelete?.enabled) {
+              participantPrefs.disappearingHours = 0;
+            } else {
+              delete participantPrefs.disappearingHours;
+            }
+          }
+        }
+        if (disappearingHours === 0 && !req.user.messageAutoDelete?.enabled) {
+          delete preferences.disappearingHours;
+        }
+        broadcastConversationUpdate = true;
+      }
       for (const message of db.messages) {
-        if (message.conversationId === conversation.id && message.afterViewingState?.[req.user.id]) {
-          delete message.afterViewingState[req.user.id];
+        if (message.conversationId !== conversation.id || message.afterViewing === true) continue;
+        for (const participantId of conversation.participants) {
+          const participant = db.users.find((u) => u.id === participantId);
+          if (participant && !isAfterViewingEnabled(participant, conversation.id, conversation) && message.afterViewingState?.[participantId]) {
+            delete message.afterViewingState[participantId];
+          }
         }
       }
     }
@@ -4129,6 +4254,16 @@ app.patch("/api/conversations/:id/preferences", authUser, requirePrivacyUnlocked
     else delete req.user.contactAliases[otherUserId];
   }
   saveDb();
+  if (broadcastConversationUpdate) {
+    for (const participantId of conversation.participants) {
+      const participant = db.users.find((u) => u.id === participantId);
+      if (participant) {
+        io.to(participantId).emit("conversation:updated", {
+          conversation: hydrateConversation(conversation, participant)
+        });
+      }
+    }
+  }
   res.json({ conversation: hydrateConversation(conversation, req.user) });
 });
 
@@ -5708,11 +5843,12 @@ function markMessagesRead(conversationId, readerId, viewSessionId = "") {
       message.readDetails.push({ userId: readerId, at: now });
       messageChanged = true;
     }
-    if (readerAfterViewing && markMessageViewedAfterViewing(message, readerId, effectiveReaderSession)) {
+    if (isMessageAfterViewingForUser(message, readerUser, conversation)
+      && markMessageViewedAfterViewing(message, readerId, effectiveReaderSession)) {
       changed = true;
     }
     const senderUser = db.users.find((user) => user.id === message.senderId);
-    if (senderUser && isAfterViewingEnabled(senderUser, conversationId)) {
+    if (senderUser && isMessageAfterViewingForUser(message, senderUser, conversation)) {
       const others = (conversation?.participants || []).filter((id) => id !== senderUser.id);
       if (others.length > 0 && others.every((id) => message.readBy.includes(id))) {
         const senderView = activeChatViews.get(senderUser.id);
