@@ -54,6 +54,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewFeature
+import org.json.JSONObject
+import java.net.URI
 import java.net.URLEncoder
 
 class InAppBrowserActivity : AppCompatActivity() {
@@ -69,6 +71,10 @@ class InAppBrowserActivity : AppCompatActivity() {
     private lateinit var menuButton: TextView
     private lateinit var closeButton: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var authBanner: LinearLayout
+    private lateinit var authBannerLabel: TextView
+    private lateinit var authBannerButton: TextView
+    private lateinit var authBannerDismiss: TextView
     private lateinit var webViewContainer: FrameLayout
     private lateinit var webView: WebView
 
@@ -80,6 +86,8 @@ class InAppBrowserActivity : AppCompatActivity() {
     private var darkMode = false
     private var desktopMode = false
     private var isLoading = false
+    private var verifiedEmail = ""
+    private var authBannerDismissed = false
     private var mobileUserAgent = ""
     private var desktopUserAgent =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -105,7 +113,16 @@ class InAppBrowserActivity : AppCompatActivity() {
             else -> (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         }
 
-        val initialUrl = resolveAddressInput(intent?.getStringExtra(EXTRA_URL).orEmpty())
+        val rawEmail = intent?.getStringExtra(EXTRA_USER_EMAIL)?.trim().orEmpty()
+        verifiedEmail = if (rawEmail.matches(Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"))) rawEmail else ""
+
+        CookieManager.getInstance().flush()
+        val resolvedTarget = resolveAddressInput(intent?.getStringExtra(EXTRA_URL).orEmpty())
+        val initialUrl = applyVerifiedEmailToGoogleUrl(
+            resolvedTarget,
+            verifiedEmail,
+            hasGoogleSessionCookie()
+        )
         currentPageUrl = initialUrl
 
         buildUi()
@@ -116,6 +133,7 @@ class InAppBrowserActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
             updateNavControls()
+            updateAuthBannerVisibility()
         } else {
             loadAddress(initialUrl)
         }
@@ -293,6 +311,52 @@ class InAppBrowserActivity : AppCompatActivity() {
             progressTintList = ColorStateList.valueOf(Color.parseColor("#00A884"))
         }
 
+        authBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        authBannerLabel = TextView(this).apply {
+            textSize = 12.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        authBannerButton = TextView(this).apply {
+            text = "Sign in"
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setOnClickListener {
+                if (verifiedEmail.isNotBlank()) {
+                    loadAddress(buildGoogleAccountSignInUrl(verifiedEmail, currentPageUrl))
+                }
+            }
+        }
+        authBannerDismiss = TextView(this).apply {
+            text = "✕"
+            contentDescription = "Dismiss sign in bar"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                marginStart = dp(4)
+            }
+            setOnClickListener {
+                authBannerDismissed = true
+                authBanner.visibility = View.GONE
+            }
+        }
+        authBanner.addView(authBannerLabel)
+        authBanner.addView(authBannerButton)
+        authBanner.addView(authBannerDismiss)
+
         webViewContainer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -311,6 +375,7 @@ class InAppBrowserActivity : AppCompatActivity() {
 
         rootContainer.addView(toolbar)
         rootContainer.addView(progressBar)
+        rootContainer.addView(authBanner)
         rootContainer.addView(webViewContainer)
 
         setContentView(rootContainer)
@@ -330,9 +395,18 @@ class InAppBrowserActivity : AppCompatActivity() {
         val pillColor = if (darkMode) Color.parseColor("#202C33") else Color.parseColor("#EBEEF0")
         val textColor = if (darkMode) Color.parseColor("#E9EDEF") else Color.parseColor("#111B21")
         val mutedColor = if (darkMode) Color.parseColor("#8696A0") else Color.parseColor("#54656F")
+        val bannerBgColor = if (darkMode) Color.parseColor("#16232B") else Color.parseColor("#EBF7F4")
 
         rootContainer.setBackgroundColor(bgColor)
         toolbar.setBackgroundColor(barColor)
+        authBanner.setBackgroundColor(bannerBgColor)
+        authBannerLabel.setTextColor(textColor)
+        authBannerDismiss.setTextColor(mutedColor)
+        authBannerButton.setTextColor(Color.WHITE)
+        authBannerButton.background = GradientDrawable().apply {
+            setColor(Color.parseColor("#00A884"))
+            cornerRadius = dp(14).toFloat()
+        }
 
         val omnibox = toolbar.findViewWithTag<View>("omnibox")
         omnibox?.background = GradientDrawable().apply {
@@ -433,6 +507,8 @@ class InAppBrowserActivity : AppCompatActivity() {
                 CookieManager.getInstance().flush()
                 syncOmniboxDisplayText()
                 updateNavControls()
+                updateAuthBannerVisibility()
+                injectVerifiedGoogleAccountPrefill(view, url)
             }
 
             override fun onReceivedSslError(
@@ -614,21 +690,89 @@ class InAppBrowserActivity : AppCompatActivity() {
         forwardButton.setTextColor(if (canForward) activeColor else disabledColor)
     }
 
+    private fun hasGoogleSessionCookie(): Boolean {
+        val googleCookies = CookieManager.getInstance().getCookie("https://www.google.com").orEmpty()
+        val accountsCookies = CookieManager.getInstance().getCookie("https://accounts.google.com").orEmpty()
+        val combined = "$googleCookies;$accountsCookies"
+        return listOf("SID=", "SAPISID=", "__Secure-1PSID=", "__Secure-3PSID=").any { combined.contains(it) }
+    }
+
+    private fun updateAuthBannerVisibility() {
+        val host = runCatching { Uri.parse(currentPageUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+        val isGoogleHost = host == "google.com" || host.endsWith(".google.com")
+        val shouldShow = verifiedEmail.isNotBlank() &&
+            !authBannerDismissed &&
+            isGoogleHost &&
+            !host.startsWith("accounts.") &&
+            !hasGoogleSessionCookie()
+        if (shouldShow) {
+            authBannerLabel.text = "Google account: $verifiedEmail"
+            authBanner.visibility = View.VISIBLE
+        } else {
+            authBanner.visibility = View.GONE
+        }
+    }
+
+    private fun injectVerifiedGoogleAccountPrefill(view: WebView, url: String?) {
+        if (verifiedEmail.isBlank() || url.isNullOrBlank()) return
+        val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (host != "accounts.google.com") return
+        val quotedEmail = JSONObject.quote(verifiedEmail)
+        val script = """
+            (() => {
+              try {
+                const email = $quotedEmail;
+                const lower = email.toLowerCase();
+                const options = Array.from(document.querySelectorAll('[data-identifier], [data-email]'));
+                const match = options.find((el) => {
+                  const a = (el.getAttribute('data-identifier') || '').trim().toLowerCase();
+                  const b = (el.getAttribute('data-email') || '').trim().toLowerCase();
+                  return a === lower || b === lower;
+                });
+                if (match) {
+                  match.click();
+                  return;
+                }
+                const input = document.querySelector('input#identifierId[type="email"], input[name="identifier"][type="email"], input[type="email"]');
+                if (input && !input.value) {
+                  input.value = email;
+                  input.dispatchEvent(new Event('input', { bubbles: true }));
+                  input.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+              } catch {}
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(script, null)
+    }
+
     private fun showBrowserMenu(anchor: View) {
         val menu = PopupMenu(this, anchor)
         menu.menu.add(0, MENU_HOME, 0, "Home (Google)")
-        val desktopItem = menu.menu.add(0, MENU_DESKTOP, 1, "Desktop site")
+        if (verifiedEmail.isNotBlank()) {
+            menu.menu.add(0, MENU_SIGN_IN_EMAIL, 1, "Sign in ($verifiedEmail)")
+        }
+        val desktopItem = menu.menu.add(0, MENU_DESKTOP, 2, "Desktop site")
         desktopItem.isCheckable = true
         desktopItem.isChecked = desktopMode
-        menu.menu.add(0, MENU_SHARE, 2, "Share link")
-        menu.menu.add(0, MENU_COPY, 3, "Copy link")
-        menu.menu.add(0, MENU_EXTERNAL, 4, "Open in Chrome")
-        menu.menu.add(0, MENU_CLEAR_CACHE, 5, "Clear cache")
+        menu.menu.add(0, MENU_SHARE, 3, "Share link")
+        menu.menu.add(0, MENU_COPY, 4, "Copy link")
+        menu.menu.add(0, MENU_EXTERNAL, 5, "Open in Chrome")
+        menu.menu.add(0, MENU_CLEAR_CACHE, 6, "Clear cache")
 
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 MENU_HOME -> {
-                    loadAddress(DEFAULT_HOME_URL)
+                    loadAddress(
+                        applyVerifiedEmailToGoogleUrl(
+                            DEFAULT_HOME_URL,
+                            verifiedEmail,
+                            hasGoogleSessionCookie()
+                        )
+                    )
+                    true
+                }
+                MENU_SIGN_IN_EMAIL -> {
+                    loadAddress(buildGoogleAccountSignInUrl(verifiedEmail, currentPageUrl))
                     true
                 }
                 MENU_DESKTOP -> {
@@ -725,14 +869,16 @@ class InAppBrowserActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_URL = "extra_url"
         const val EXTRA_THEME = "extra_theme"
+        const val EXTRA_USER_EMAIL = "extra_user_email"
         const val DEFAULT_HOME_URL = "https://www.google.com"
 
         private const val MENU_HOME = 1
-        private const val MENU_DESKTOP = 2
-        private const val MENU_SHARE = 3
-        private const val MENU_COPY = 4
-        private const val MENU_EXTERNAL = 5
-        private const val MENU_CLEAR_CACHE = 6
+        private const val MENU_SIGN_IN_EMAIL = 2
+        private const val MENU_DESKTOP = 3
+        private const val MENU_SHARE = 4
+        private const val MENU_COPY = 5
+        private const val MENU_EXTERNAL = 6
+        private const val MENU_CLEAR_CACHE = 7
 
         fun resolveAddressInput(rawInput: String): String {
             val trimmed = rawInput.trim()
@@ -747,6 +893,38 @@ class InAppBrowserActivity : AppCompatActivity() {
                 return "https://$trimmed"
             }
             return "https://www.google.com/search?q=${URLEncoder.encode(trimmed, "UTF-8")}"
+        }
+
+        fun applyVerifiedEmailToGoogleUrl(
+            url: String,
+            verifiedEmail: String,
+            hasGoogleCookie: Boolean
+        ): String {
+            val cleanEmail = verifiedEmail.trim()
+            if (cleanEmail.isEmpty() || !hasGoogleCookie) return url
+            val parsed = runCatching { URI(url) }.getOrNull() ?: return url
+            val host = parsed.host?.lowercase().orEmpty()
+            if (host != "www.google.com" && host != "google.com") return url
+            val query = parsed.rawQuery.orEmpty()
+            if (query.split("&").any { it.startsWith("authuser=", ignoreCase = true) }) {
+                return url
+            }
+            val encodedEmail = URLEncoder.encode(cleanEmail, "UTF-8")
+            val separator = if (query.isEmpty()) "?" else "&"
+            return "$url${separator}authuser=$encodedEmail"
+        }
+
+        fun buildGoogleAccountSignInUrl(verifiedEmail: String, continueUrl: String = DEFAULT_HOME_URL): String {
+            val cleanEmail = verifiedEmail.trim()
+            val safeContinue = if (continueUrl.startsWith("https://", ignoreCase = true)) {
+                continueUrl
+            } else {
+                DEFAULT_HOME_URL
+            }
+            if (cleanEmail.isEmpty()) {
+                return "https://accounts.google.com/ServiceLogin?continue=${URLEncoder.encode(safeContinue, "UTF-8")}"
+            }
+            return "https://accounts.google.com/AccountChooser?Email=${URLEncoder.encode(cleanEmail, "UTF-8")}&continue=${URLEncoder.encode(safeContinue, "UTF-8")}"
         }
     }
 }

@@ -1159,6 +1159,7 @@ class MainActivity : AppCompatActivity() {
                         WindowManager.LayoutParams.MATCH_PARENT
                     )
                     setOnDismissListener {
+                        CookieManager.getInstance().flush()
                         setWebNativeOverlayOpen(false)
                         if (popupWebView == childWebView) {
                             popupWebView?.destroy()
@@ -1195,6 +1196,11 @@ class MainActivity : AppCompatActivity() {
                         return true
                     }
 
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        CookieManager.getInstance().flush()
+                    }
+
                     override fun onReceivedSslError(
                         view: WebView?,
                         handler: SslErrorHandler?,
@@ -1215,6 +1221,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     override fun onCloseWindow(window: WebView?) {
+                        CookieManager.getInstance().flush()
                         dialog.dismiss()
                     }
                 }
@@ -2368,12 +2375,21 @@ class MainActivity : AppCompatActivity() {
                     val targetUrl = payload.optString("url", InAppBrowserActivity.DEFAULT_HOME_URL)
                         .ifBlank { InAppBrowserActivity.DEFAULT_HOME_URL }
                     val theme = payload.optString("theme", if (isDarkThemeActive()) "dark" else "light")
+                    val payloadEmail = payload.optString("email", "").trim()
+                    val resolvedEmail = payloadEmail.ifBlank {
+                        runCatching {
+                            val userJson = MetagramPushTokenManager.getStoredUserJson(applicationContext).orEmpty()
+                            if (userJson.isNotBlank()) JSONObject(userJson).optString("email", "").trim() else ""
+                        }.getOrDefault("")
+                    }
+                    CookieManager.getInstance().flush()
                     setWebNativeOverlayOpen(true)
                     try {
                         startActivity(
                             Intent(this, InAppBrowserActivity::class.java).apply {
                                 putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl)
                                 putExtra(InAppBrowserActivity.EXTRA_THEME, theme)
+                                putExtra(InAppBrowserActivity.EXTRA_USER_EMAIL, resolvedEmail)
                             }
                         )
                     } catch (_: Exception) {

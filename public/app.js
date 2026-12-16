@@ -2908,10 +2908,12 @@ function openInAppBrowser(rawInput = "https://www.google.com") {
     localStorage.setItem("metagramLastBrowserUrl", targetUrl);
   } catch {}
   const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  const email = String(state.user?.email || "").trim();
   const launchedNative = notifyAndroidNativeBridge({
     type: "open_browser",
     url: targetUrl,
-    theme
+    theme,
+    email
   });
   if (!launchedNative) {
     window.open(targetUrl, "_blank", "noopener,noreferrer");

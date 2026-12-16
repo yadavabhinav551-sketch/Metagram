@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v168-inapp-browser";
+const CACHE_VERSION = "calculator-pwa-v169-browser-verified-email";
 const APP_SHELL = [
   "/",
   "/offline.html",
