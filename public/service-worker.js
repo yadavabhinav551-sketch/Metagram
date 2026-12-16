@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v170-browser-social-share";
+const CACHE_VERSION = "calculator-pwa-v171-native-google-auth";
 const APP_SHELL = [
   "/",
   "/offline.html",

@@ -752,6 +752,48 @@ function setAuthLoginMethod(method) {
   renderGoogleSignInButton("login");
 }
 
+function requestNativeGoogleAuth({ flow = "auth", emailHint = "", statusEl = null } = {}) {
+  state.googleFlow = flow;
+  if (!state.googleClientId) {
+    if (statusEl) statusEl.textContent = "Google sign-in is not configured on this server.";
+    return false;
+  }
+  const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  if (statusEl) statusEl.textContent = "Opening Google account selector...";
+  return notifyAndroidNativeBridge({
+    type: "google_auth",
+    flow,
+    clientId: state.googleClientId,
+    emailHint: String(emailHint || "").trim(),
+    theme
+  });
+}
+
+function renderNativeAndroidGoogleButton(container, { flow = "auth", label = "Continue with Google", emailHint = "", statusEl = null } = {}) {
+  if (!container) return false;
+  if (!isAndroidNativeApp()) return false;
+  container.replaceChildren();
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "native-google-auth-btn";
+  btn.innerHTML = `
+    <span class="native-google-auth-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="18" height="18">
+        <path fill="#EA4335" d="M12 5c1.6 0 3 .6 4.1 1.6l3.1-3.1C17.3 1.7 14.8 1 12 1 7.4 1 3.5 3.6 1.6 7.4l3.7 2.8C6.2 7.2 8.9 5 12 5z"/>
+        <path fill="#4285F4" d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.5h6.5c-.3 1.5-1.1 2.8-2.4 3.6l3.7 2.9c2.2-2 3.7-5 3.7-8.7z"/>
+        <path fill="#FBBC05" d="M5.3 14.8c-.2-.8-.4-1.8-.4-2.8s.2-2 .4-2.8L1.6 6.4C.6 8.1 0 10 0 12s.6 3.9 1.6 5.6l3.7-2.8z"/>
+        <path fill="#34A853" d="M12 23c3.2 0 6-1.1 8-3l-3.7-2.9c-1.1.7-2.5 1.2-4.3 1.2-3.1 0-5.8-2.1-6.7-5l-3.7 2.8C3.5 20.4 7.4 23 12 23z"/>
+      </svg>
+    </span>
+    <span>${escapeHtml(label)}</span>
+  `;
+  btn.addEventListener("click", () => {
+    requestNativeGoogleAuth({ flow, emailHint, statusEl });
+  });
+  container.appendChild(btn);
+  return true;
+}
+
 function renderGoogleSignInButton(mode = ($("signupTab")?.classList.contains("active") ? "signup" : "login")) {
   state.googleFlow = "auth";
   const button = $("googleSignInButton");
@@ -760,6 +802,12 @@ function renderGoogleSignInButton(mode = ($("signupTab")?.classList.contains("ac
   if (!state.googleClientId) {
     unavailable.textContent = "Google sign-in is not configured yet. Set GOOGLE_CLIENT_ID on the server.";
     unavailable.classList.remove("hidden");
+    return;
+  }
+  if (isAndroidNativeApp()) {
+    unavailable.classList.add("hidden");
+    const label = mode === "signup" ? "Sign up with Google" : "Continue with Google";
+    renderNativeAndroidGoogleButton(button, { flow: "auth", label, statusEl: $("authError") });
     return;
   }
   if (!window.google?.accounts?.id) {
@@ -855,6 +903,15 @@ function renderFirstLoginGoogleVerifyButton() {
     $("firstLoginEmailVerificationStatus").textContent = "Google email verification is not configured on this server.";
     return;
   }
+  if (isAndroidNativeApp()) {
+    renderNativeAndroidGoogleButton(button, {
+      flow: "pending-verification",
+      label: "Continue with Google",
+      emailHint: state.user?.email || "",
+      statusEl: $("firstLoginEmailVerificationStatus")
+    });
+    return;
+  }
   if (!window.google?.accounts?.id) {
     $("firstLoginEmailVerificationStatus").textContent = "Google sign-in is loading. Try again in a moment.";
     return;
@@ -897,6 +954,15 @@ function renderPasswordResetGoogleButton() {
     $("passwordRecoveryHint").textContent = "Google password recovery is not configured on this server.";
     return;
   }
+  if (isAndroidNativeApp()) {
+    renderNativeAndroidGoogleButton(button, {
+      flow: "password-reset",
+      label: "Continue with Google",
+      emailHint: state.user?.email || "",
+      statusEl: $("passwordChangeMessage")
+    });
+    return;
+  }
   if (!window.google?.accounts?.id) {
     $("passwordRecoveryHint").textContent = "Google sign-in is loading. Try again in a moment.";
     return;
@@ -924,6 +990,15 @@ function renderAccountChangeGoogleButton() {
   state.googleFlow = "profile-account-change";
   if (!state.googleClientId) {
     $("accountFieldMessage").textContent = "Google verification is not configured on this server.";
+    return;
+  }
+  if (isAndroidNativeApp()) {
+    renderNativeAndroidGoogleButton(button, {
+      flow: "profile-account-change",
+      label: "Continue with Google",
+      emailHint: state.user?.email || "",
+      statusEl: $("accountFieldMessage")
+    });
     return;
   }
   if (!window.google?.accounts?.id) {
@@ -966,6 +1041,7 @@ window.addEventListener("resize", () => {
   }
 });
 googleIdentityScript?.addEventListener("error", () => {
+  if (isAndroidNativeApp()) return;
   $("googleSignInUnavailable").textContent = "Google sign-in could not load. Check your internet connection and try again.";
   $("googleSignInUnavailable").classList.remove("hidden");
   if (!$("accountFieldModal").classList.contains("hidden")) {
@@ -6957,6 +7033,33 @@ window.__metagramHandleCallAction = handleNativeCallAction;
 window.__metagramSetNativeOverlayOpen = (open) => {
   state.nativeOverlayOpen = Boolean(open);
   if (!state.nativeOverlayOpen) clearPrivacyAwayLock();
+};
+window.__metagramHandleNativeGoogleCredential = (payload) => {
+  if (!payload || typeof payload !== "object") return false;
+  const flow = payload.flow || state.googleFlow || "auth";
+  if (payload.cancelled) {
+    if (flow === "pending-verification") {
+      $("firstLoginEmailVerificationStatus").textContent = "Google verification was cancelled. Tap again to continue.";
+    } else if (flow === "password-reset") {
+      $("passwordChangeMessage").textContent = "Google verification was cancelled.";
+    } else if (flow === "profile-account-change") {
+      $("accountFieldMessage").textContent = "Google verification was cancelled.";
+    } else {
+      $("authError").textContent = "";
+    }
+    return true;
+  }
+  if (payload.error || !payload.credential) {
+    const msg = payload.error || "Google verification failed. Please try again.";
+    if (flow === "pending-verification") $("firstLoginEmailVerificationStatus").textContent = msg;
+    else if (flow === "password-reset") $("passwordChangeMessage").textContent = msg;
+    else if (flow === "profile-account-change") $("accountFieldMessage").textContent = msg;
+    else $("authError").textContent = msg;
+    return true;
+  }
+  state.googleFlow = flow;
+  handleGoogleCredential({ credential: payload.credential });
+  return true;
 };
 window.__metagramOpenDeepLink = async (rawUrl) => {
   const action = captureLaunchActionFromUrl(rawUrl);

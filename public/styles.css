@@ -1687,6 +1687,32 @@ input:focus, select:focus {
   overflow: hidden;
 }
 
+.native-google-auth-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: min(100%, 340px);
+  min-height: 44px;
+  padding: 10px 16px;
+  border: 1px solid var(--wa-line);
+  border-radius: 10px;
+  background: var(--wa-panel);
+  color: var(--wa-text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.native-google-auth-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
 .auth-google-intro,
 .auth-google-unavailable {
   margin: 0;

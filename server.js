@@ -23,6 +23,8 @@ const __dirname = path.dirname(__filename);
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || "change-this-secret-before-production";
 const GOOGLE_CLIENT_ID = String(process.env.GOOGLE_CLIENT_ID || "").trim();
+const GOOGLE_ANDROID_CLIENT_ID = String(process.env.GOOGLE_ANDROID_CLIENT_ID || "").trim();
+const GOOGLE_PROJECT_PREFIX = GOOGLE_CLIENT_ID.includes("-") ? GOOGLE_CLIENT_ID.split("-")[0] : "";
 const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
 const ADMIN_ENTRY = "/vault-6388391842";
 const IS_RENDER = Boolean(process.env.RENDER || process.env.RENDER_EXTERNAL_HOSTNAME || process.env.RENDER_SERVICE_ID);
@@ -1073,11 +1075,16 @@ async function verifyGoogleIdToken(idToken, { maxAgeSeconds = null } = {}) {
   );
   const now = Math.floor(Date.now() / 1000);
   const validIssuer = ["accounts.google.com", "https://accounts.google.com"].includes(claims.iss);
+  const azp = typeof claims.azp === "string" ? claims.azp.trim() : "";
+  const validAzp = !azp
+    || azp === GOOGLE_CLIENT_ID
+    || (GOOGLE_ANDROID_CLIENT_ID && azp === GOOGLE_ANDROID_CLIENT_ID)
+    || (Boolean(GOOGLE_PROJECT_PREFIX) && azp.startsWith(`${GOOGLE_PROJECT_PREFIX}-`) && azp.endsWith(".apps.googleusercontent.com"));
   if (
     !signatureIsValid
     || !validIssuer
     || claims.aud !== GOOGLE_CLIENT_ID
-    || (claims.azp && claims.azp !== GOOGLE_CLIENT_ID)
+    || !validAzp
     || !Number.isFinite(claims.exp)
     || claims.exp <= now
     || !Number.isFinite(claims.iat)
