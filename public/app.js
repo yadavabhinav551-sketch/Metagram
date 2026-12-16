@@ -3041,7 +3041,7 @@ function renderSectionPanel() {
       savedUrl = localStorage.getItem("metagramLastBrowserUrl") || "https://www.google.com";
     } catch {}
     const shortcuts = [
-      { name: "Snapchat", subtitle: "web.snapchat.com", icon: "👻", url: "https://web.snapchat.com" },
+      { name: "Snapchat", subtitle: "accounts.snapchat.com", icon: "👻", url: "https://accounts.snapchat.com/v2/login" },
       { name: "Instagram", subtitle: "instagram.com", icon: "📸", url: "https://www.instagram.com" },
       { name: "Google", subtitle: "google.com", icon: "G", url: "https://www.google.com" },
       { name: "YouTube", subtitle: "youtube.com", icon: "▶", url: "https://m.youtube.com" },

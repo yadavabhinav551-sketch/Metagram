@@ -93,6 +93,7 @@ class InAppBrowserAddressTest {
 
     @Test
     fun usesDesktopUaForSnapchatWebOnly() {
+        assertEquals("https://accounts.snapchat.com/v2/login", InAppBrowserActivity.SNAPCHAT_URL)
         assertEquals(true, InAppBrowserActivity.shouldUseDesktopUaForHost("web.snapchat.com"))
         assertEquals(false, InAppBrowserActivity.shouldUseDesktopUaForHost("www.instagram.com"))
         assertEquals(false, InAppBrowserActivity.shouldUseDesktopUaForHost("www.google.com"))

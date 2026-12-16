@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v173-google-auth-fix";
+const CACHE_VERSION = "calculator-pwa-v174-snapchat-login-url";
 const APP_SHELL = [
   "/",
   "/offline.html",

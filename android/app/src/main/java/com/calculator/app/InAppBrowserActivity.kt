@@ -1576,7 +1576,7 @@ class InAppBrowserActivity : AppCompatActivity() {
         const val EXTRA_SHARED_SOURCE_URL = "extra_shared_source_url"
 
         const val DEFAULT_HOME_URL = "https://www.google.com"
-        const val SNAPCHAT_URL = "https://web.snapchat.com"
+        const val SNAPCHAT_URL = "https://accounts.snapchat.com/v2/login"
         const val INSTAGRAM_URL = "https://www.instagram.com"
         const val YOUTUBE_URL = "https://m.youtube.com"
 
