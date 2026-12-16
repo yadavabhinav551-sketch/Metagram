@@ -3872,6 +3872,133 @@ app.get("/api/conversations/:id/messages", authUser, requirePrivacyUnlocked, asy
   res.json({ messages });
 });
 
+function createAndBroadcastConversationMessage({
+  senderUser,
+  conversationId,
+  text = "",
+  media = null,
+  replyToId = null,
+  clientMessageId
+}) {
+  const messageText = typeof text === "string" ? text.trim() : "";
+  if (!senderUser || senderUser.deleted || senderUser.blocked || senderUser.suspended) {
+    return { ok: false, status: 403, error: "Your account cannot send messages.", retryable: false };
+  }
+  const conversation = db.conversations.find(
+    (item) => item.id === conversationId && item.participants.includes(senderUser.id)
+  );
+  if (!conversation) {
+    return { ok: false, status: 404, error: "Conversation not found.", retryable: false };
+  }
+  if (!messageText && !media) {
+    return { ok: false, status: 400, error: "Message cannot be empty.", retryable: false };
+  }
+  if (clientMessageId !== undefined && (
+    typeof clientMessageId !== "string"
+    || clientMessageId.length > 128
+    || !/^[a-zA-Z0-9_-]+$/.test(clientMessageId)
+  )) {
+    return { ok: false, status: 400, error: "Invalid message delivery ID.", retryable: false };
+  }
+  if (!conversation.groupId && blockedBetween(senderUser.id, otherParticipant(conversation, senderUser.id))) {
+    return { ok: false, status: 403, error: "This conversation cannot receive messages.", retryable: false };
+  }
+  if (clientMessageId) {
+    const duplicate = db.messages.find(
+      (item) => item.conversationId === conversationId
+        && item.senderId === senderUser.id
+        && item.clientMessageId === clientMessageId
+    );
+    if (duplicate) {
+      return { ok: true, message: duplicate, deduplicated: true };
+    }
+  }
+  const repliedMessage = replyToId
+    ? db.messages.find((item) => item.id === replyToId && item.conversationId === conversation.id)
+    : null;
+  const now = new Date().toISOString();
+  const message = {
+    id: crypto.randomUUID(),
+    conversationId,
+    senderId: senderUser.id,
+    text: messageText,
+    ...(clientMessageId ? { clientMessageId } : {}),
+    media,
+    createdAt: now,
+    deliveredTo: [],
+    deliveredDetails: [],
+    deliveryStatusVersion: 1,
+    readBy: [senderUser.id],
+    readDetails: [{ userId: senderUser.id, at: now }],
+    replyTo: messageReplySnapshot(repliedMessage),
+    reactions: {},
+    deletedFor: [],
+    isDeletedBySender: false,
+    isDeletedByReceiver: false
+  };
+  db.messages.push(message);
+  saveDb();
+  io.to([conversationId, ...conversation.participants]).emit("message:new", message);
+  io.to("admins").emit("admin:message", message);
+
+  const pushPayload = {
+    title: `New message from ${senderUser.displayName || senderUser.userId}`,
+    body: message.text || message.media?.originalName || "You have a new message",
+    icon: "/icons/icon-192.png",
+    tag: conversationId,
+    data: {
+      conversationId,
+      messageId: message.id
+    }
+  };
+  const recipientIds = conversation.participants.filter((id) => {
+    if (id === senderUser.id) return false;
+    const recipient = db.users.find((user) => user.id === id);
+    return !isConversationMutedForUser(recipient, conversationId);
+  });
+  Promise.allSettled(recipientIds.map((recipientId) => sendPushNotification(recipientId, pushPayload)));
+  const group = conversation.groupId ? db.groups.find((item) => item.id === conversation.groupId) : null;
+  const senderLabel = senderUser.displayName || senderUser.userId || "User";
+  sendFcmEventToUsers(
+    recipientIds,
+    {
+      type: group ? "group" : "message",
+      conversationId,
+      messageId: message.id,
+      senderId: senderUser.id,
+      senderName: senderLabel,
+      groupName: group?.name || "",
+      title: group ? `${senderLabel} · ${group.name}` : senderLabel,
+      body: message.text || message.media?.originalName || "You have a new message",
+      timestamp: String(Date.now())
+    },
+    { conversationId, collapseKey: `msg_${conversationId}` }
+  ).catch(() => {});
+
+  return { ok: true, message };
+}
+
+app.post("/api/conversations/:id/messages", authUser, requirePrivacyUnlocked, (req, res) => {
+  const {
+    text = "",
+    media = null,
+    replyToId = null,
+    clientMessageId
+  } = req.body || {};
+  const result = createAndBroadcastConversationMessage({
+    senderUser: req.user,
+    conversationId: req.params.id,
+    text,
+    media,
+    replyToId,
+    clientMessageId
+  });
+  if (!result.ok) {
+    return res.status(result.status || 400).json({ error: result.error, retryable: false });
+  }
+  res.json({ ok: true, message: result.message });
+});
+
 app.post("/api/conversations/:id/read", authUser, requirePrivacyUnlocked, async (req, res) => {
   const conversation = db.conversations.find((item) => item.id === req.params.id && item.participants.includes(req.user.id));
   if (!conversation) return res.status(404).json({ error: "Conversation not found." });
@@ -5690,7 +5817,6 @@ io.on("connection", (socket) => {
 
   socket.on("message:send", (payload = {}, acknowledge) => {
     const respond = typeof acknowledge === "function" ? acknowledge : () => {};
-    const reject = (error) => respond({ ok: false, error, retryable: false });
     const {
       conversationId,
       text = "",
@@ -5698,103 +5824,19 @@ io.on("connection", (socket) => {
       replyToId = null,
       clientMessageId
     } = payload || {};
-    const messageText = typeof text === "string" ? text.trim() : "";
-    if (socket.user?.deleted || socket.user?.blocked || socket.user?.suspended) {
-      reject("Your account cannot send messages.");
-      return;
-    }
-    const conversation = db.conversations.find((item) => item.id === conversationId && item.participants.includes(socket.user?.id));
-    if (!conversation) {
-      reject("Conversation not found.");
-      return;
-    }
-    if (!messageText && !media) {
-      reject("Message cannot be empty.");
-      return;
-    }
-    if (clientMessageId !== undefined && (
-      typeof clientMessageId !== "string"
-      || clientMessageId.length > 128
-      || !/^[a-zA-Z0-9_-]+$/.test(clientMessageId)
-    )) {
-      reject("Invalid message delivery ID.");
-      return;
-    }
-    if (!conversation.groupId && blockedBetween(socket.user.id, otherParticipant(conversation, socket.user.id))) {
-      reject("This conversation cannot receive messages.");
-      return;
-    }
-    if (clientMessageId) {
-      const duplicate = db.messages.find((item) => item.conversationId === conversationId
-        && item.senderId === socket.user.id
-        && item.clientMessageId === clientMessageId);
-      if (duplicate) {
-        respond({ ok: true, message: duplicate });
-        return;
-      }
-    }
-    const repliedMessage = replyToId
-      ? db.messages.find((item) => item.id === replyToId && item.conversationId === conversation.id)
-      : null;
-    const now = new Date().toISOString();
-    const message = {
-      id: crypto.randomUUID(),
+    const result = createAndBroadcastConversationMessage({
+      senderUser: socket.user,
       conversationId,
-      senderId: socket.user.id,
-      text: messageText,
-      ...(clientMessageId ? { clientMessageId } : {}),
+      text,
       media,
-      createdAt: now,
-      deliveredTo: [],
-      deliveredDetails: [],
-      deliveryStatusVersion: 1,
-      readBy: [socket.user.id],
-      readDetails: [{ userId: socket.user.id, at: now }],
-      replyTo: messageReplySnapshot(repliedMessage),
-      reactions: {},
-      deletedFor: [],
-      isDeletedBySender: false,
-      isDeletedByReceiver: false
-    };
-    db.messages.push(message);
-    saveDb();
-    io.to([conversationId, ...conversation.participants]).emit("message:new", message);
-    io.to("admins").emit("admin:message", message);
-    respond({ ok: true, message });
-
-    const pushPayload = {
-      title: `New message from ${socket.user.displayName || socket.user.userId}`,
-      body: message.text || message.media?.originalName || "You have a new message",
-      icon: "/icons/icon-192.png",
-      tag: conversationId,
-      data: {
-        conversationId,
-        messageId: message.id
-      }
-    };
-    const recipientIds = conversation.participants.filter((id) => {
-      if (id === socket.user.id) return false;
-      const recipient = db.users.find((user) => user.id === id);
-      return !isConversationMutedForUser(recipient, conversationId);
+      replyToId,
+      clientMessageId
     });
-    Promise.allSettled(recipientIds.map((recipientId) => sendPushNotification(recipientId, pushPayload)));
-    const group = conversation.groupId ? db.groups.find((item) => item.id === conversation.groupId) : null;
-    const senderLabel = socket.user.displayName || socket.user.userId || "User";
-    sendFcmEventToUsers(
-      recipientIds,
-      {
-        type: group ? "group" : "message",
-        conversationId,
-        messageId: message.id,
-        senderId: socket.user.id,
-        senderName: senderLabel,
-        groupName: group?.name || "",
-        title: group ? `${senderLabel} · ${group.name}` : senderLabel,
-        body: message.text || message.media?.originalName || "You have a new message",
-        timestamp: String(Date.now())
-      },
-      { conversationId, collapseKey: `msg_${conversationId}` }
-    ).catch(() => {});
+    if (!result.ok) {
+      respond({ ok: false, error: result.error, retryable: false });
+      return;
+    }
+    respond({ ok: true, message: result.message });
   });
 
   socket.on("message:react", ({ messageId, emoji }) => {

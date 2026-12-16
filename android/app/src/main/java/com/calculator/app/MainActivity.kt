@@ -369,6 +369,11 @@ class MainActivity : AppCompatActivity() {
         downloadHelper.register()
 
         networkMonitor = MetagramNetworkMonitor(this) { online ->
+            webView?.settings?.cacheMode = if (online) {
+                WebSettings.LOAD_DEFAULT
+            } else {
+                WebSettings.LOAD_CACHE_ELSE_NETWORK
+            }
             if (online && hasMainFrameError) {
                 if (errorOverlay.visibility == View.VISIBLE || !isCalculatorLocked || pendingUnlockCode != null) {
                     retryCurrentPage()
@@ -376,6 +381,12 @@ class MainActivity : AppCompatActivity() {
                     hasMainFrameError = false
                     webView?.loadUrl(currentUrl)
                 }
+            } else if (hasInitialLoadFinished && !hasMainFrameError && isWebViewOnProductionPage(webView)) {
+                val onlineFlag = if (online) "true" else "false"
+                webView?.evaluateJavascript(
+                    "if (typeof window.__metagramNetworkConnectivityChanged === 'function') { window.__metagramNetworkConnectivityChanged($onlineFlag); }",
+                    null
+                )
             }
         }
         networkMonitor.start()
@@ -432,7 +443,7 @@ class MainActivity : AppCompatActivity() {
             webView?.loadUrl(currentUrl)
             scheduleSplashWatchdogs()
             if (!networkMonitor.isOnline()) {
-                mainHandler.postDelayed(offlineCheckRunnable, 1200L)
+                mainHandler.postDelayed(offlineCheckRunnable, 4500L)
             }
         }
         updateBackNavigationState()
@@ -744,7 +755,11 @@ class MainActivity : AppCompatActivity() {
         settings.allowUniversalAccessFromFileURLs = false
         settings.setGeolocationEnabled(false)
         settings.mediaPlaybackRequiresUserGesture = false
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.cacheMode = if (networkMonitor.isOnline()) {
+            WebSettings.LOAD_DEFAULT
+        } else {
+            WebSettings.LOAD_CACHE_ELSE_NETWORK
+        }
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.setSupportMultipleWindows(true)
         settings.javaScriptCanOpenWindowsAutomatically = true
@@ -1969,7 +1984,7 @@ class MainActivity : AppCompatActivity() {
             dispatchUnlockAttemptToWebView(code)
             return
         }
-        if (!networkMonitor.isOnline()) {
+        if (!networkMonitor.isOnline() && (hasMainFrameError || active == null)) {
             showErrorOverlay(
                 title = getString(R.string.error_offline_title),
                 message = getString(R.string.error_offline_message)

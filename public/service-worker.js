@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v164-auth-scroll-fix";
+const CACHE_VERSION = "calculator-pwa-v165-offline-chat";
 const APP_SHELL = [
   "/",
   "/offline.html",
@@ -24,7 +24,9 @@ const APP_SHELL = [
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_VERSION)
-      .then((cache) => cache.addAll(APP_SHELL))
+      .then((cache) => Promise.all(
+        APP_SHELL.map((url) => cache.add(url).catch(() => null))
+      ))
       .then(() => self.skipWaiting())
   );
 });
@@ -92,18 +94,25 @@ function isStaticAsset(request) {
 
 async function networkFirst(request, fallbackUrl) {
   const cache = await caches.open(CACHE_VERSION);
+  const cached = (await cache.match(request, { ignoreSearch: true }))
+    || await caches.match(fallbackUrl, { ignoreSearch: true });
   try {
-    const response = await fetch(request);
-    if (response.status >= 500) {
-      return (await cache.match(request, { ignoreSearch: true }))
-        || await caches.match(fallbackUrl, { ignoreSearch: true })
-        || response;
+    let response;
+    if (cached) {
+      response = await Promise.race([
+        fetch(request),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("SW network timeout")), 3500))
+      ]);
+    } else {
+      response = await fetch(request);
+    }
+    if (!response || response.status >= 500) {
+      return cached || response;
     }
     cache.put(request, response.clone());
     return response;
   } catch {
-    return (await cache.match(request, { ignoreSearch: true }))
-      || await caches.match(fallbackUrl, { ignoreSearch: true });
+    return cached;
   }
 }
 

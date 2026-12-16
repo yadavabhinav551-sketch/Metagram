@@ -93,7 +93,12 @@ const state = {
   privacyAwayStartedAt: Number(localStorage.getItem("privacyAwayStartedAt") || 0),
   calculatorAdvancedMode: false,
   outboxInFlight: new Set(),
+  outboxFlushing: false,
+  outboxFlushPromise: null,
+  outboxNeedsReflush: false,
   outboxRetryTimer: null,
+  outboxRetryAttempt: 0,
+  networkOnline: navigator.onLine !== false,
   messageReadTimer: null,
   conversationRefreshTimer: null,
   conversationsRequestId: 0,
@@ -109,7 +114,8 @@ const state = {
   ],
   offlineOutbox: (() => {
     try {
-      return JSON.parse(localStorage.getItem("offlineOutbox") || "[]");
+      const parsed = JSON.parse(localStorage.getItem("offlineOutbox") || "[]");
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
@@ -567,12 +573,17 @@ function loadCachedUser() {
   return readJson(cacheKey("cachedUser"));
 }
 
-function cacheConversations() {
-  writeJson(cacheKey("cachedConversations"), state.conversations);
+function conversationsCacheSuffix(view = state.conversationView) {
+  return view === "archived" ? "cachedConversations:archived" : "cachedConversations";
 }
 
-function loadCachedConversations() {
-  return readJson(cacheKey("cachedConversations"), []);
+function cacheConversations(view = state.conversationView) {
+  if (view === "starred" || view === "status") return;
+  writeJson(cacheKey(conversationsCacheSuffix(view)), state.conversations);
+}
+
+function loadCachedConversations(view = state.conversationView) {
+  return readJson(cacheKey(conversationsCacheSuffix(view)), []);
 }
 
 function cacheMessages(conversationId, messages = state.messages) {
@@ -1302,6 +1313,7 @@ function showChat() {
   syncMessageAutoDeleteSettings();
   clearPrivacyAwayLock();
   syncAndroidSystemBars();
+  updateNetworkStatusBanner();
   if (state.user?.notificationEnabled !== false && !isAndroidNativeApp()) {
     requestNotificationPermission();
     if ("Notification" in window && Notification.permission === "granted") {
@@ -1333,15 +1345,30 @@ async function logout() {
   if (state.token) {
     localStorage.removeItem(cacheKey("cachedUser"));
     localStorage.removeItem(cacheKey("cachedConversations"));
+    localStorage.removeItem(cacheKey("cachedConversations:archived"));
     if (state.user?.id) {
       localStorage.removeItem(cacheKey(`offlinePrivacyCode:${state.user.id}`));
     }
   }
+  const previousUserId = state.user?.id;
   localStorage.removeItem("chatToken");
   sessionStorage.removeItem("privacyToken");
   sessionStorage.removeItem("adminUserMode");
   sessionStorage.removeItem("adminReturnUrl");
-  localStorage.removeItem("offlineOutbox");
+  clearTimeout(state.outboxRetryTimer);
+  state.outboxRetryTimer = null;
+  state.outboxInFlight.clear();
+  if (previousUserId) {
+    const removed = state.offlineOutbox.filter((item) => !item.senderId || item.senderId === previousUserId);
+    for (const item of removed) {
+      if (item.pendingMediaId) deleteOfflineMediaRecord(item.pendingMediaId).catch(() => {});
+    }
+    state.offlineOutbox = state.offlineOutbox.filter((item) => item.senderId && item.senderId !== previousUserId);
+    saveOfflineOutbox();
+  } else {
+    localStorage.removeItem("offlineOutbox");
+    state.offlineOutbox = [];
+  }
   state.token = null;
   state.privacyToken = null;
   state.emailVerificationToken = "";
@@ -1351,13 +1378,14 @@ async function logout() {
   state.pendingVerificationPrivacyToken = "";
   state.googleFlow = null;
   state.user = null;
-  state.offlineOutbox = [];
+  updateNetworkStatusBanner();
   await showAuth();
   syncAndroidSystemBars();
 }
 
 function connectSocket() {
   if (!state.token || (privacyEnabled() && !state.privacyToken) || typeof io !== "function") return;
+  if (state.socket?.connected) return;
   state.socket?.disconnect();
   let hasConnectedOnce = false;
   state.socket = io({
@@ -1367,14 +1395,24 @@ function connectSocket() {
     reconnectionDelayMax: 4000
   });
   state.socket.on("connect", () => {
+    state.networkOnline = true;
+    state.outboxRetryAttempt = 0;
     if (state.activeConversation?.id) {
       state.socket.emit("conversation:join", { conversationId: state.activeConversation.id });
     }
-    flushOfflineOutbox();
+    updateNetworkStatusBanner();
+    flushOfflineOutbox().catch(() => {});
     if (hasConnectedOnce) {
       scheduleConversationRefresh();
     }
     hasConnectedOnce = true;
+  });
+  state.socket.on("disconnect", () => {
+    state.networkOnline = navigator.onLine !== false;
+    updateNetworkStatusBanner();
+  });
+  state.socket.on("connect_error", () => {
+    updateNetworkStatusBanner();
   });
   state.socket.on("app:update", async ({ updateNotify } = {}) => {
     await checkRequiredUpdate(updateNotify);
@@ -1595,6 +1633,17 @@ async function bootstrap() {
   state.audioStream?.getTracks().forEach((track) => track.stop());
   state.audioStream = null;
   state.recorder = null;
+  if (!navigator.onLine && state.user) {
+    state.networkOnline = false;
+    if (privacyEnabled() && (privacyAwayExpired() || !state.privacyToken)) {
+      showCalculatorPrivacy();
+      return;
+    }
+    showChat();
+    await loadConversations().catch(() => {});
+    await consumePendingLaunchAction();
+    return;
+  }
   try {
     const meData = await api("/api/me");
     if (meData.token) {
@@ -1617,6 +1666,7 @@ async function bootstrap() {
     connectSocket();
     await loadConversations();
     await loadPendingShare();
+    await flushOfflineOutbox().catch(() => {});
     ensureTopbarControlsVisible();
     await consumePendingLaunchAction();
   } catch (error) {
@@ -1636,18 +1686,25 @@ async function bootstrap() {
       return;
     }
     state.user = cachedUser;
+    if (error.offline) {
+      state.networkOnline = false;
+    }
     if (privacyEnabled() && (privacyAwayExpired() || !state.privacyToken)) {
       showCalculatorPrivacy();
       return;
     }
     showChat();
     await loadConversations().catch(() => {});
+    if (navigator.onLine && state.offlineOutbox.length) {
+      flushOfflineOutbox().catch(() => {});
+    }
     await consumePendingLaunchAction();
   }
 }
 
 async function checkRequiredUpdate(updateNotify = null) {
   try {
+    if (!updateNotify && navigator.onLine === false) return true;
     const config = updateNotify ? { updateNotify } : await api("/api/app-config");
     if (config.googleClientId !== undefined) {
       state.googleClientId = config.googleClientId;
@@ -2047,7 +2104,13 @@ async function openUnlockedChat() {
     await new Promise((resolve) => setTimeout(resolve, 160));
   }
   showChat();
-  if (navigator.onLine) connectSocket();
+  if (navigator.onLine) {
+    if (privacyEnabled() && !state.privacyToken) {
+      await refreshPrivacyTokenFromCachedPin().catch(() => false);
+    }
+    connectSocket();
+    flushOfflineOutbox().catch(() => {});
+  }
   await loadConversations().catch(() => {});
   await loadPendingShare().catch(() => {});
   await consumePendingLaunchAction();
@@ -2606,11 +2669,18 @@ async function promptForLockPin(action) {
   });
 }
 
-async function loadConversations() {
+async function loadConversations(retryingPrivacy = false) {
   const requestId = ++state.conversationsRequestId;
   state.conversationsAbortController?.abort();
   const abortController = typeof AbortController === "function" ? new AbortController() : null;
   state.conversationsAbortController = abortController;
+  if (!navigator.onLine) {
+    state.networkOnline = false;
+    state.conversations = mergeOutboxIntoConversations(loadCachedConversations());
+    renderConversations();
+    updateNetworkStatusBanner();
+    return;
+  }
   try {
     const params = new URLSearchParams();
     if (state.conversationView === "archived") params.set("archived", "1");
@@ -2624,14 +2694,30 @@ async function loadConversations() {
     const query = params.toString() ? `?${params.toString()}` : "";
     const { conversations } = await api(`/api/conversations${query}`, abortController ? { signal: abortController.signal } : {});
     if (requestId !== state.conversationsRequestId) return;
-    state.conversations = conversations;
+    state.networkOnline = true;
+    state.conversations = mergeOutboxIntoConversations(conversations);
     cacheConversations();
     renderConversations();
+    updateNetworkStatusBanner();
   } catch (error) {
     if (error.aborted || requestId !== state.conversationsRequestId) return;
+    if (error.status === 423 && privacyEnabled()) {
+      if (!retryingPrivacy && navigator.onLine && await refreshPrivacyTokenFromCachedPin().catch(() => false)) {
+        return loadConversations(true);
+      }
+      if (!navigator.onLine) {
+        state.networkOnline = false;
+        state.conversations = mergeOutboxIntoConversations(loadCachedConversations());
+        renderConversations();
+        updateNetworkStatusBanner();
+        return;
+      }
+    }
     if (!error.offline && error.status !== 503) throw error;
-    state.conversations = loadCachedConversations();
+    if (error.offline) state.networkOnline = false;
+    state.conversations = mergeOutboxIntoConversations(loadCachedConversations());
     renderConversations();
+    updateNetworkStatusBanner();
   }
 }
 
@@ -3040,7 +3126,7 @@ async function flushAfterViewingMessages(conversationId, { keepalive = false, re
   }
 }
 
-async function loadMessages(conversationId, preserveScroll = false) {
+async function loadMessages(conversationId, preserveScroll = false, retryingPrivacy = false) {
   const requestId = ++state.messagesRequestId;
   state.messagesAbortController?.abort();
   const abortController = typeof AbortController === "function" ? new AbortController() : null;
@@ -3049,28 +3135,49 @@ async function loadMessages(conversationId, preserveScroll = false) {
   if (state.activeConversation?.id === conversationId && !state.activeViewSessionId) {
     state.activeViewSessionId = createViewSessionId();
   }
-  try {
-    const lockCode = state.activeConversation?.id === conversationId && state.activeConversation.locked
-      ? state.lockedChatCode
-      : "";
-    const viewSessionQuery = state.activeConversation?.id === conversationId && state.activeViewSessionId
-      ? `?viewSessionId=${encodeURIComponent(state.activeViewSessionId)}`
-      : "";
-    const { messages } = await api(`/api/conversations/${conversationId}/messages${viewSessionQuery}`, {
-      headers: lockCode ? { "X-Lock-Pin": lockCode } : {},
-      ...(abortController ? { signal: abortController.signal } : {})
-    });
-    if (requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
-    state.messages = messages;
-    cacheMessages(conversationId);
-    loadedFromServer = true;
-  } catch (error) {
-    if (error.aborted || requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
-    if (!error.offline && error.status !== 503) throw error;
-    state.messages = loadCachedMessages(conversationId);
+  if (!navigator.onLine) {
+    state.networkOnline = false;
+    state.messages = mergeOutboxIntoMessages(conversationId, loadCachedMessages(conversationId));
+  } else {
+    try {
+      const lockCode = state.activeConversation?.id === conversationId && state.activeConversation.locked
+        ? state.lockedChatCode
+        : "";
+      const viewSessionQuery = state.activeConversation?.id === conversationId && state.activeViewSessionId
+        ? `?viewSessionId=${encodeURIComponent(state.activeViewSessionId)}`
+        : "";
+      const { messages } = await api(`/api/conversations/${conversationId}/messages${viewSessionQuery}`, {
+        headers: lockCode ? { "X-Lock-Pin": lockCode } : {},
+        ...(abortController ? { signal: abortController.signal } : {})
+      });
+      if (requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
+      state.networkOnline = true;
+      state.messages = mergeOutboxIntoMessages(conversationId, messages);
+      cacheMessages(conversationId);
+      loadedFromServer = true;
+    } catch (error) {
+      if (error.aborted || requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
+      if (error.status === 423 && privacyEnabled()) {
+        if (!retryingPrivacy && navigator.onLine && await refreshPrivacyTokenFromCachedPin().catch(() => false)) {
+          return loadMessages(conversationId, preserveScroll, true);
+        }
+        if (!navigator.onLine) {
+          state.networkOnline = false;
+          state.messages = mergeOutboxIntoMessages(conversationId, loadCachedMessages(conversationId));
+        } else {
+          throw error;
+        }
+      } else {
+        if (!error.offline && error.status !== 503) throw error;
+        if (error.offline) state.networkOnline = false;
+        state.messages = mergeOutboxIntoMessages(conversationId, loadCachedMessages(conversationId));
+      }
+    }
   }
   if (requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
+  rehydrateOfflineMediaPreviews(conversationId).catch(() => {});
   renderMessages({ preserveScroll });
+  updateNetworkStatusBanner();
   const canMarkRead = loadedFromServer && canMarkActiveConversationRead(conversationId);
   const hasUnreadMessages = state.messages.some((message) => (
     message.senderId !== state.user.id && !(message.readBy || []).includes(state.user.id)
@@ -3233,13 +3340,23 @@ function renderConversations() {
     const other = getOtherMember(conversation);
     const status = conversation.group ? `${conversation.members.length} members` : formatPresenceStatus(other?.id);
     const profileStatus = !conversation.group ? statusLine(other) : "";
-    const last = conversation.locked ? "Locked chat" : (conversation.lastMessage?.media ? `[${conversation.lastMessage.media.kind}]` : conversation.lastMessage?.text || "No messages yet");
+    const last = conversation.locked
+      ? "Locked chat"
+      : (conversation.lastMessage?.media
+        ? `[${conversation.lastMessage.media.kind || "file"}]${conversation.lastMessage.media.originalName ? ` ${conversation.lastMessage.media.originalName}` : ""}`
+        : conversation.lastMessage?.text || "No messages yet");
+    const lastIsPending = Boolean(conversation.lastMessage?.pending);
+    const secondaryLine = conversation.locked
+      ? `${profileStatus ? `${profileStatus} · ` : ""}Locked chat`
+      : (lastIsPending
+        ? `<span class="conversation-pending-tag">Queued · ${escapeHtml(last)}</span>`
+        : escapeHtml(profileStatus || last));
     return `
       <button class="conversation ${state.activeConversation?.id === conversation.id ? "active" : ""}" data-id="${conversation.id}" type="button">
         <span class="avatar">${avatarMarkup(other, title)}</span>
         <span class="conversation-main">
           <strong>${conversation.pinned ? "Pinned " : ""}${escapeHtml(title)}${conversation.favorite ? `<span class="conversation-favorite" aria-label="Favourite"> ★</span>` : ""}</strong>
-          <small>${escapeHtml(conversation.locked ? `${profileStatus ? `${profileStatus} · ` : ""}Locked chat` : profileStatus || last)}</small>
+          <small>${secondaryLine}</small>
         </span>
         ${conversation.unreadCount ? `<span class="unread-badge">${conversation.unreadCount}</span>` : ""}
         <span class="status-dot ${status === "Online" ? "online" : ""}" title="${status}"></span>
@@ -3666,7 +3783,7 @@ function renderMessages({ preserveScroll = true } = {}) {
     const starred = (state.user.starredMessageIds || []).includes(message.id);
     return `
       ${dateDivider}
-      <article class="message ${own ? "own" : ""} ${selected ? "selected" : ""} ${searchHit ? "search-hit" : ""} ${currentHit ? "current-hit" : ""}" data-message="${message.id}">
+      <article class="message ${own ? "own" : ""} ${message.pending ? "pending" : ""} ${selected ? "selected" : ""} ${searchHit ? "search-hit" : ""} ${currentHit ? "current-hit" : ""}" data-message="${message.id}">
         ${state.selectionMode ? `<label class="message-select"><input type="checkbox" data-select-message="${message.id}" ${selected ? "checked" : ""}> Select</label>` : ""}
         ${renderReplyPreview(message.replyTo)}
         ${renderMedia(message.media)}
@@ -3676,9 +3793,7 @@ function renderMessages({ preserveScroll = true } = {}) {
           <time>${new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
           ${message.editedAt ? `<span class="edited-label">edited</span>` : ""}
           ${starred ? `<span class="star-label">saved</span>` : ""}
-          ${own ? (message.deliveryFailed
-            ? `<span class="delivery-failed">Not sent</span>`
-            : `<span class="ticks ${ticks === "blue" ? "blue" : ""}">${ticks === "single" ? "&check;" : "&check;&check;"}</span>`) : ""}
+          ${own ? renderOutgoingStatusMarkup(message, ticks) : ""}
         </footer>
         ${state.reactionPickerMessageId === message.id ? renderReactionPicker(message) : ""}
       </article>`;
@@ -3696,23 +3811,24 @@ function renderMessages({ preserveScroll = true } = {}) {
   updateBulkActions();
 }
 
+function renderOutgoingStatusMarkup(message, ticks = tickLabel(message)) {
+  if (message.deliveryFailed) {
+    const retryId = escapeHtml(message.clientMessageId || message.id);
+    return `<span class="delivery-failed">Not sent</span><button class="delivery-retry-btn" type="button" data-retry-message="${retryId}">Retry</button>`;
+  }
+  if (message.pending) {
+    return `<span class="pending-indicator" title="Waiting for network..."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg></span>`;
+  }
+  return `<span class="ticks ${ticks === "blue" ? "blue" : ""}">${ticks === "single" ? "&check;" : "&check;&check;"}</span>`;
+}
+
 function renderMessageDeliveryStatus(message) {
   const article = $("messages").querySelector(`[data-message="${CSS.escape(message.id)}"]`);
   const footer = article?.querySelector("footer");
   if (!footer) return;
-  let status = footer.querySelector(".ticks, .delivery-failed");
-  if (!status) {
-    status = document.createElement("span");
-    footer.append(status);
-  }
-  if (message.deliveryFailed) {
-    status.className = "delivery-failed";
-    status.textContent = "Not sent";
-    return;
-  }
-  const ticks = tickLabel(message);
-  status.className = `ticks ${ticks === "blue" ? "blue" : ""}`;
-  status.innerHTML = ticks === "single" ? "&check;" : "&check;&check;";
+  article.classList.toggle("pending", Boolean(message.pending));
+  footer.querySelectorAll(".ticks, .delivery-failed, .delivery-retry-btn, .pending-indicator").forEach((el) => el.remove());
+  footer.insertAdjacentHTML("beforeend", renderOutgoingStatusMarkup(message, tickLabel(message)));
 }
 
 function updateBulkActions() {
@@ -3762,17 +3878,30 @@ function renderReactionButtons(message) {
 
 function canEditMessage(message) {
   return message.senderId === state.user.id
+    && !message.pending
+    && !message.deliveryFailed
     && !message.media
     && Date.now() - new Date(message.createdAt).getTime() <= 15 * 60 * 1000;
 }
 
 function canDeleteMessageForEveryone(message) {
   return message.senderId === state.user.id
+    && !message.pending
+    && !message.deliveryFailed
     && Date.now() - new Date(message.createdAt).getTime() <= 5 * 60 * 1000;
 }
 
 function renderReactionPicker(message) {
   const showDeleteOptions = state.deleteOptionsMessageId === message.id;
+  if (message.pending || message.deliveryFailed) {
+    return `
+      <div class="reaction-picker message-action-popover" role="menu" aria-label="Message actions">
+        ${message.deliveryFailed ? `<button class="message-action-button" data-retry-message="${escapeHtml(message.clientMessageId || message.id)}" type="button">Retry</button>` : ""}
+        <button class="message-action-button" data-action-reply="${message.id}" type="button">Reply</button>
+        <button class="message-action-button danger" data-delete-for-me="${message.id}" type="button">Remove</button>
+      </div>
+    `;
+  }
   return `
     <div class="reaction-picker message-action-popover" role="menu" aria-label="Message actions">
       ${renderReactionButtons(message)}
@@ -4118,12 +4247,21 @@ async function shareMessageOutside(messageId) {
 
 function renderMedia(media) {
   if (!media) return "";
+  const previewUrl = media.url || (media.pendingMediaId ? offlineMediaPreviewUrls.get(media.pendingMediaId) : "") || "";
   const meta = media.size ? `<small>${escapeHtml(formatFileSize(media.size))}</small>` : "";
+  if (!previewUrl) {
+    return `
+      <div class="media-card">
+        <span>${escapeHtml(media.originalName || "Queued attachment (waiting for network)")}</span>
+        ${meta}
+      </div>
+    `;
+  }
   if (media.kind === "image") {
     return `
       <div class="media-card image-card">
-        <img class="message-image" src="${media.url}" alt="${escapeHtml(media.originalName)}">
-        <a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName || "Image")}</a>
+        <img class="message-image" src="${previewUrl}" alt="${escapeHtml(media.originalName)}">
+        ${media.url ? `<a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName || "Image")}</a>` : `<small>${escapeHtml(media.originalName || "Image")}</small>`}
         ${meta}
       </div>
     `;
@@ -4132,8 +4270,8 @@ function renderMedia(media) {
     const mimeType = escapeHtml(mediaSourceMimeType(media, "audio"));
     return `
       <div class="media-card">
-        <audio controls preload="metadata"><source src="${media.url}" type="${mimeType}"></audio>
-        <a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName)}</a>
+        <audio controls preload="metadata"><source src="${previewUrl}" type="${mimeType}"></audio>
+        ${media.url ? `<a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName)}</a>` : `<small>${escapeHtml(media.originalName || "Audio")}</small>`}
         ${meta}
       </div>
     `;
@@ -4142,11 +4280,14 @@ function renderMedia(media) {
     const mimeType = escapeHtml(mediaSourceMimeType(media, "video"));
     return `
       <div class="media-card">
-        <video class="message-video" controls preload="metadata"><source src="${media.url}" type="${mimeType}"></video>
-        <a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName)}</a>
+        <video class="message-video" controls preload="metadata"><source src="${previewUrl}" type="${mimeType}"></video>
+        ${media.url ? `<a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName)}</a>` : `<small>${escapeHtml(media.originalName || "Video")}</small>`}
         ${meta}
       </div>
     `;
+  }
+  if (!media.url) {
+    return `<div class="media-card"><span>${escapeHtml(media.originalName || "Queued file")}</span>${meta}</div>`;
   }
   return `<a class="document-link" href="${media.url}" target="_blank" rel="noopener">${escapeHtml(media.originalName)}</a>`;
 }
@@ -4261,6 +4402,201 @@ function tickLabel(message) {
 
 function saveOfflineOutbox() {
   localStorage.setItem("offlineOutbox", JSON.stringify(state.offlineOutbox));
+  updateNetworkStatusBanner();
+}
+
+const offlineMediaPreviewUrls = new Map();
+
+function inferOfflineMediaKind(file) {
+  const mime = String(file?.type || "").toLowerCase();
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("audio/")) return "audio";
+  if (mime.startsWith("video/")) return "video";
+  return "file";
+}
+
+function openOfflineMediaDb() {
+  if (typeof indexedDB === "undefined") return Promise.reject(new Error("IndexedDB unavailable"));
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("metagramOfflineMedia", 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("files")) {
+        db.createObjectStore("files", { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+  });
+}
+
+async function saveOfflineMediaRecord(id, file) {
+  const db = await openOfflineMediaDb();
+  const record = {
+    id,
+    blob: file,
+    name: file.name || "attachment",
+    type: file.type || "application/octet-stream",
+    size: Number(file.size || 0),
+    kind: inferOfflineMediaKind(file)
+  };
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction("files", "readwrite");
+    tx.objectStore("files").put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+  if (typeof URL?.createObjectURL === "function") {
+    offlineMediaPreviewUrls.set(id, URL.createObjectURL(file));
+  }
+  return record;
+}
+
+async function getOfflineMediaRecord(id) {
+  if (!id) return null;
+  try {
+    const db = await openOfflineMediaDb();
+    const record = await new Promise((resolve, reject) => {
+      const tx = db.transaction("files", "readonly");
+      const req = tx.objectStore("files").get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+async function deleteOfflineMediaRecord(id) {
+  if (!id) return;
+  const preview = offlineMediaPreviewUrls.get(id);
+  if (preview) {
+    try { URL.revokeObjectURL(preview); } catch {}
+    offlineMediaPreviewUrls.delete(id);
+  }
+  try {
+    const db = await openOfflineMediaDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction("files", "readwrite");
+      tx.objectStore("files").delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+  }
+}
+
+async function rehydrateOfflineMediaPreviews(conversationId) {
+  const pendingItems = getPendingOutboxItemsForUser(conversationId).filter((item) => item.pendingMediaId);
+  if (!pendingItems.length || typeof URL?.createObjectURL !== "function") return;
+  let updated = false;
+  for (const item of pendingItems) {
+    if (!offlineMediaPreviewUrls.has(item.pendingMediaId)) {
+      const record = await getOfflineMediaRecord(item.pendingMediaId);
+      if (record?.blob) {
+        offlineMediaPreviewUrls.set(item.pendingMediaId, URL.createObjectURL(record.blob));
+        updated = true;
+      }
+    }
+  }
+  if (updated && state.activeConversation?.id === conversationId) {
+    renderMessages({ preserveScroll: true });
+  }
+}
+
+function getPendingOutboxItemsForUser(conversationId = null) {
+  const userId = state.user?.id;
+  return state.offlineOutbox.filter((item) => (
+    (!item.senderId || !userId || item.senderId === userId)
+    && (!conversationId || item.conversationId === conversationId)
+  ));
+}
+
+function outboxItemToLocalMessage(item) {
+  const senderId = item.senderId || state.user?.id;
+  return {
+    id: item.localId || `pending-${item.clientMessageId}`,
+    clientMessageId: item.clientMessageId,
+    conversationId: item.conversationId,
+    senderId,
+    text: String(item.text || "").trim(),
+    media: item.media || null,
+    createdAt: item.queuedAt || new Date().toISOString(),
+    deliveredTo: [],
+    readBy: senderId ? [senderId] : [],
+    replyTo: item.replyToSnapshot || null,
+    reactions: {},
+    deletedFor: [],
+    pending: true
+  };
+}
+
+function mergeOutboxIntoMessages(conversationId, messages = []) {
+  const base = Array.isArray(messages) ? messages.slice() : [];
+  const pendingItems = getPendingOutboxItemsForUser(conversationId);
+  if (!pendingItems.length) return base;
+  const knownClientIds = new Set(base.map((msg) => msg.clientMessageId).filter(Boolean));
+  for (const item of pendingItems) {
+    if (item.clientMessageId && knownClientIds.has(item.clientMessageId)) continue;
+    base.push(outboxItemToLocalMessage(item));
+    if (item.clientMessageId) knownClientIds.add(item.clientMessageId);
+  }
+  base.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  return base;
+}
+
+function mergeOutboxIntoConversations(conversations = []) {
+  const list = Array.isArray(conversations) ? conversations.map((c) => ({ ...c })) : [];
+  const pendingItems = getPendingOutboxItemsForUser();
+  if (!pendingItems.length) return list;
+  const byConversation = new Map();
+  for (const item of pendingItems) {
+    const arr = byConversation.get(item.conversationId) || [];
+    arr.push(item);
+    byConversation.set(item.conversationId, arr);
+  }
+  for (const conv of list) {
+    if (conv.locked) continue;
+    const queued = byConversation.get(conv.id);
+    if (!queued?.length) continue;
+    const latestQueued = outboxItemToLocalMessage(queued[queued.length - 1]);
+    const existingTime = new Date(conv.lastMessage?.createdAt || 0).getTime();
+    const queuedTime = new Date(latestQueued.createdAt || 0).getTime();
+    if (!conv.lastMessage || (conv.lastMessage.clientMessageId !== latestQueued.clientMessageId && queuedTime >= existingTime)) {
+      conv.lastMessage = latestQueued;
+    }
+  }
+  return list;
+}
+
+function updateNetworkStatusBanner() {
+  const pendingCount = state.user ? getPendingOutboxItemsForUser().length : 0;
+  const isOffline = state.networkOnline === false || navigator.onLine === false;
+  const banners = [$("sidebarNetworkBanner"), $("chatNetworkBanner")].filter(Boolean);
+  for (const banner of banners) {
+    if (!state.user || (!isOffline && pendingCount === 0)) {
+      banner.classList.add("hidden");
+      banner.classList.remove("offline", "syncing");
+      banner.textContent = "";
+      continue;
+    }
+    banner.classList.remove("hidden", "offline", "syncing");
+    if (isOffline) {
+      banner.classList.add("offline");
+      banner.textContent = pendingCount > 0
+        ? `Offline · ${pendingCount} message${pendingCount === 1 ? "" : "s"} queued, will send automatically when online`
+        : "Offline mode · Viewing saved chats. New messages will send when net returns.";
+    } else {
+      banner.classList.add("syncing");
+      banner.textContent = state.outboxFlushing
+        ? `Sending ${pendingCount} queued message${pendingCount === 1 ? "" : "s"}...`
+        : `Back online · Syncing ${pendingCount} queued message${pendingCount === 1 ? "" : "s"}...`;
+    }
+  }
 }
 
 function canMarkActiveConversationRead(conversationId) {
@@ -4330,6 +4666,19 @@ function applyRealtimeMessage(message) {
     if (message.senderId !== state.user?.id) {
       recordViewedAfterViewingMessages(message.conversationId);
     }
+  } else {
+    const conv = state.conversations.find((item) => item.id === message.conversationId);
+    if (conv && !conv.locked && !isAfterViewingConversation(conv)) {
+      const cached = loadCachedMessages(message.conversationId);
+      const idx = cached.findIndex((item) => (
+        item.id === message.id
+        || (message.clientMessageId && item.clientMessageId === message.clientMessageId)
+      ));
+      if (idx < 0) cached.push(message);
+      else cached[idx] = message;
+      cached.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+      cacheMessages(message.conversationId, cached);
+    }
   }
 
   const conversation = state.conversations.find((item) => item.id === message.conversationId);
@@ -4359,25 +4708,31 @@ function updateCachedConversationPreview(conversationId, message) {
   renderConversations();
 }
 
-function addLocalOutgoingMessage({ conversationId, text, media, replyToId, clientMessageId }) {
+function buildReplySnapshot(replyToId) {
+  if (!replyToId) return null;
   const replyTo = state.messages.find((message) => message.id === replyToId);
+  if (!replyTo) return null;
+  return {
+    id: replyTo.id,
+    senderId: replyTo.senderId,
+    senderName: senderName(replyTo.senderId),
+    text: replyTo.text || "",
+    mediaName: replyTo.media?.originalName || ""
+  };
+}
+
+function addLocalOutgoingMessage({ conversationId, text, media, replyToId, replyToSnapshot, clientMessageId, localId, queuedAt }) {
   const message = {
-    id: `pending-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    id: localId || `pending-${clientMessageId}`,
     clientMessageId,
     conversationId,
     senderId: state.user.id,
     text: String(text || "").trim(),
     media: media || null,
-    createdAt: new Date().toISOString(),
+    createdAt: queuedAt || new Date().toISOString(),
     deliveredTo: [],
     readBy: [state.user.id],
-    replyTo: replyTo ? {
-      id: replyTo.id,
-      senderId: replyTo.senderId,
-      senderName: senderName(replyTo.senderId),
-      text: replyTo.text || "",
-      mediaName: replyTo.media?.originalName || ""
-    } : null,
+    replyTo: replyToSnapshot || buildReplySnapshot(replyToId),
     reactions: {},
     deletedFor: [],
     pending: true
@@ -4390,19 +4745,31 @@ function addLocalOutgoingMessage({ conversationId, text, media, replyToId, clien
 }
 
 function queueMessageForDelivery(payload, { optimistic = true } = {}) {
+  const clientMessageId = payload.clientMessageId
+    || window.crypto?.randomUUID?.()
+    || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const queuedAt = payload.queuedAt || new Date().toISOString();
+  const replyToSnapshot = payload.replyToSnapshot || buildReplySnapshot(payload.replyToId);
+  const localId = payload.localId || `pending-${clientMessageId}`;
   const queuedMessage = {
     ...payload,
-    clientMessageId: payload.clientMessageId
-      || window.crypto?.randomUUID?.()
-      || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    clientMessageId,
+    localId,
+    senderId: state.user?.id || payload.senderId || "",
+    replyToSnapshot,
+    queuedAt
   };
-  if (!String(queuedMessage.text || "").trim() && !queuedMessage.media) return;
-  state.offlineOutbox.push({ ...queuedMessage, queuedAt: new Date().toISOString() });
+  if (!String(queuedMessage.text || "").trim() && !queuedMessage.media && !queuedMessage.pendingMediaId) return;
+  state.offlineOutbox.push(queuedMessage);
   saveOfflineOutbox();
   if (optimistic && state.activeConversation?.id === queuedMessage.conversationId) {
     addLocalOutgoingMessage(queuedMessage);
   }
-  sendQueuedMessage(queuedMessage);
+  if (navigator.onLine !== false && state.networkOnline !== false) {
+    flushOfflineOutbox().catch(() => {});
+  } else {
+    updateNetworkStatusBanner();
+  }
 }
 
 function removeFromOfflineOutbox(clientMessageId) {
@@ -4411,7 +4778,7 @@ function removeFromOfflineOutbox(clientMessageId) {
 }
 
 function markOutgoingMessageFailed(clientMessageId) {
-  const message = state.messages.find((item) => item.clientMessageId === clientMessageId);
+  const message = state.messages.find((item) => item.clientMessageId === clientMessageId || item.id === clientMessageId);
   if (!message) return;
   message.pending = false;
   message.deliveryFailed = true;
@@ -4419,41 +4786,125 @@ function markOutgoingMessageFailed(clientMessageId) {
   renderMessages({ preserveScroll: true });
 }
 
+function retryFailedMessage(idOrClientMessageId) {
+  const msg = state.messages.find((item) => item.clientMessageId === idOrClientMessageId || item.id === idOrClientMessageId);
+  if (!msg) return;
+  const newClientId = window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  msg.clientMessageId = newClientId;
+  msg.deliveryFailed = false;
+  msg.pending = true;
+  cacheMessages(msg.conversationId);
+  renderMessages({ preserveScroll: true });
+  queueMessageForDelivery({
+    conversationId: msg.conversationId,
+    text: msg.text || "",
+    media: msg.media?.url ? msg.media : (msg.media?.pendingMediaId ? msg.media : null),
+    pendingMediaId: msg.media?.pendingMediaId || null,
+    replyToId: msg.replyTo?.id || null,
+    replyToSnapshot: msg.replyTo || null,
+    clientMessageId: newClientId,
+    localId: msg.id
+  }, { optimistic: false });
+}
+
 function scheduleOutboxRetry() {
   if (state.outboxRetryTimer) return;
+  if (navigator.onLine === false) {
+    updateNetworkStatusBanner();
+    return;
+  }
+  const delay = Math.min(15000, 1500 * Math.pow(1.6, Math.min(state.outboxRetryAttempt, 5)));
+  state.outboxRetryAttempt += 1;
   state.outboxRetryTimer = setTimeout(() => {
     state.outboxRetryTimer = null;
     flushOfflineOutbox().catch((error) => {
       console.error("Could not retry queued messages:", error);
     });
-  }, 1500);
+  }, delay);
 }
 
-function sendQueuedMessage(payload) {
-  const socket = state.socket;
-  const clientMessageId = payload.clientMessageId;
-  if (!socket?.connected || !clientMessageId || state.outboxInFlight.has(clientMessageId)) return;
-  state.outboxInFlight.add(clientMessageId);
-  socket.timeout(10000).emit("message:send", payload, (timeoutError, result) => {
-    state.outboxInFlight.delete(clientMessageId);
-    if (state.socket !== socket) {
-      if (state.socket?.connected) scheduleOutboxRetry();
-      return;
+async function deliverSingleQueuedMessage(payload) {
+  const sendPayload = {
+    conversationId: payload.conversationId,
+    text: payload.text || "",
+    media: payload.media?.url ? payload.media : null,
+    replyToId: payload.replyToId || null,
+    clientMessageId: payload.clientMessageId
+  };
+
+  if (payload.pendingMediaId && !sendPayload.media) {
+    const record = await getOfflineMediaRecord(payload.pendingMediaId);
+    if (!record?.blob) {
+      return { ok: false, retryable: false, error: "Offline attachment is no longer available." };
     }
-    if (timeoutError || !result?.ok) {
-      if (!timeoutError && result?.retryable === false) {
-        removeFromOfflineOutbox(clientMessageId);
-        markOutgoingMessageFailed(clientMessageId);
-        showAppMessage("Message not sent", result.error || "Please check the chat and try again.")
-          .catch((error) => console.error("Could not display message delivery error:", error));
-        return;
+    const form = new FormData();
+    form.append("file", record.blob, record.name || "attachment");
+    try {
+      const uploadResponse = await fetch("/api/upload", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${state.token}`,
+          ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
+        },
+        body: form
+      });
+      const uploadData = await uploadResponse.json().catch(() => ({}));
+      if (!uploadResponse.ok) {
+        return {
+          ok: false,
+          retryable: uploadResponse.status >= 500 || uploadResponse.status === 429,
+          error: uploadData.error || "Upload failed."
+        };
       }
-      scheduleOutboxRetry();
-      return;
+      sendPayload.media = uploadData.media;
+      payload.media = uploadData.media;
+      delete payload.pendingMediaId;
+      saveOfflineOutbox();
+      deleteOfflineMediaRecord(record.id).catch(() => {});
+    } catch (error) {
+      return { ok: false, retryable: true, offline: true, error: error.message || "Network unavailable" };
     }
-    removeFromOfflineOutbox(clientMessageId);
-    if (result.message) applyRealtimeMessage(result.message);
-  });
+  }
+
+  const socket = state.socket;
+  if (socket?.connected) {
+    const socketResult = await new Promise((resolve) => {
+      socket.timeout(8000).emit("message:send", sendPayload, (timeoutError, result) => {
+        if (timeoutError) {
+          resolve({ ok: false, retryable: true, timedOut: true });
+          return;
+        }
+        resolve(result || { ok: false, retryable: true });
+      });
+    });
+    if (socketResult?.ok || socketResult?.retryable === false) {
+      return socketResult;
+    }
+  }
+
+  if (navigator.onLine === false) {
+    return { ok: false, retryable: true, offline: true };
+  }
+
+  try {
+    const restResult = await api(`/api/conversations/${encodeURIComponent(sendPayload.conversationId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        text: sendPayload.text,
+        media: sendPayload.media,
+        replyToId: sendPayload.replyToId,
+        clientMessageId: sendPayload.clientMessageId
+      })
+    });
+    state.networkOnline = true;
+    return { ok: true, message: restResult.message };
+  } catch (error) {
+    if (error.offline || error.status >= 500 || error.status === 429 || error.status === 423) {
+      if (error.offline) state.networkOnline = false;
+      return { ok: false, retryable: true, error: error.message, status: error.status };
+    }
+    return { ok: false, retryable: false, error: error.message || "Message could not be sent." };
+  }
 }
 
 function sendTextMessage(conversationId, text, replyToId = null) {
@@ -4462,14 +4913,86 @@ function sendTextMessage(conversationId, text, replyToId = null) {
   queueMessageForDelivery({ conversationId, text: normalizedText, replyToId });
 }
 
-async function flushOfflineOutbox() {
-  if (!state.offlineOutbox.length || !state.socket?.connected) return;
-  if (privacyEnabled() && !state.privacyToken && !(await refreshPrivacyTokenFromCachedPin())) return;
-  for (const payload of state.offlineOutbox) {
-    payload.clientMessageId ||= window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    sendQueuedMessage(payload);
+async function flushOfflineOutbox({ force = false } = {}) {
+  if (!state.token || !state.user) return;
+  const pending = getPendingOutboxItemsForUser();
+  if (!pending.length) {
+    updateNetworkStatusBanner();
+    return;
   }
-  saveOfflineOutbox();
+  if (!force && navigator.onLine === false) {
+    state.networkOnline = false;
+    updateNetworkStatusBanner();
+    return;
+  }
+  if (state.outboxFlushing) {
+    state.outboxNeedsReflush = true;
+    return state.outboxFlushPromise;
+  }
+  state.outboxFlushing = true;
+  clearTimeout(state.outboxRetryTimer);
+  state.outboxRetryTimer = null;
+  updateNetworkStatusBanner();
+
+  state.outboxFlushPromise = (async () => {
+    try {
+      if (privacyEnabled() && !state.privacyToken) {
+        const refreshed = await refreshPrivacyTokenFromCachedPin();
+        if (!refreshed) {
+          if (navigator.onLine !== false) scheduleOutboxRetry();
+          return;
+        }
+      }
+      if (!state.socket?.connected && navigator.onLine !== false) {
+        connectSocket();
+      }
+      for (const payload of getPendingOutboxItemsForUser()) {
+        if (!state.token || !state.user) break;
+        payload.clientMessageId ||= window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        if (state.outboxInFlight.has(payload.clientMessageId)) continue;
+        state.outboxInFlight.add(payload.clientMessageId);
+        let result;
+        try {
+          result = await deliverSingleQueuedMessage(payload);
+        } finally {
+          state.outboxInFlight.delete(payload.clientMessageId);
+        }
+
+        if (result?.ok) {
+          state.outboxRetryAttempt = 0;
+          removeFromOfflineOutbox(payload.clientMessageId);
+          if (result.message) applyRealtimeMessage(result.message);
+          continue;
+        }
+
+        if (result?.retryable === false) {
+          removeFromOfflineOutbox(payload.clientMessageId);
+          markOutgoingMessageFailed(payload.clientMessageId);
+          if (payload.pendingMediaId) deleteOfflineMediaRecord(payload.pendingMediaId).catch(() => {});
+          showAppMessage("Message not sent", result.error || "Please check the chat and try again.")
+            .catch((error) => console.error("Could not display message delivery error:", error));
+          continue;
+        }
+
+        if (result?.status === 423 && privacyEnabled()) {
+          state.privacyToken = null;
+          sessionStorage.removeItem("privacyToken");
+          await refreshPrivacyTokenFromCachedPin();
+        }
+        scheduleOutboxRetry();
+        break;
+      }
+    } finally {
+      state.outboxFlushing = false;
+      state.outboxFlushPromise = null;
+      updateNetworkStatusBanner();
+      if (state.outboxNeedsReflush) {
+        state.outboxNeedsReflush = false;
+        flushOfflineOutbox().catch(() => {});
+      }
+    }
+  })();
+  return state.outboxFlushPromise;
 }
 
 function notifyNewMessage(message) {
@@ -4591,6 +5114,10 @@ async function openConversationById(conversationId, messageId = null, knownConve
         body: JSON.stringify({ code })
       });
     } catch (error) {
+      if (error.offline) {
+        await showAppMessage("Offline", "Connect to the internet to unlock a locked chat.");
+        return;
+      }
       if (error.status === 403) {
         await showAppMessage("Incorrect PIN", "That PIN did not match. The chat is still locked.");
         return;
@@ -4624,7 +5151,8 @@ async function openConversationById(conversationId, messageId = null, knownConve
   if (state.socket?.connected) state.socket.emit("conversation:join", { conversationId });
   renderHeader();
   renderConversations();
-  state.messages = conversation.locked ? [] : loadCachedMessages(conversationId);
+  state.messages = conversation.locked ? [] : mergeOutboxIntoMessages(conversationId, loadCachedMessages(conversationId));
+  if (!conversation.locked) rehydrateOfflineMediaPreviews(conversationId).catch(() => {});
   renderMessages({ preserveScroll: false });
   await loadMessages(conversationId);
   if (messageId) {
@@ -4967,27 +5495,87 @@ async function recoverHiddenChatSecret() {
 
 async function sendMediaFile(file) {
   if (state.activeConversation?.blockedByMe || state.activeConversation?.blockedMe) throw new Error("Unblock this user before sending media.");
-  const form = new FormData();
-  form.append("file", file);
-  const response = await fetch("/api/upload", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${state.token}`,
-      ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
-    },
-    body: form
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Upload failed.");
-  queueMessageForDelivery({
-    conversationId: state.activeConversation.id,
-    media: data.media,
-    replyToId: state.replyToMessageId
-  });
-  clearReplyComposer();
+  const conversationId = state.activeConversation.id;
+  const replyToId = state.replyToMessageId;
+  const queueOfflineMedia = async () => {
+    const clientMessageId = window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const pendingMediaId = clientMessageId;
+    const record = await saveOfflineMediaRecord(pendingMediaId, file);
+    queueMessageForDelivery({
+      conversationId,
+      pendingMediaId,
+      clientMessageId,
+      media: {
+        kind: record.kind,
+        originalName: record.name,
+        mimeType: record.type,
+        size: record.size,
+        pendingMediaId,
+        pendingUpload: true
+      },
+      replyToId
+    });
+    clearReplyComposer();
+  };
+  if (navigator.onLine === false) {
+    await queueOfflineMedia();
+    return;
+  }
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const response = await fetch("/api/upload", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${state.token}`,
+        ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
+      },
+      body: form
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      if (response.status >= 500) {
+        await queueOfflineMedia();
+        return;
+      }
+      throw new Error(data.error || "Upload failed.");
+    }
+    queueMessageForDelivery({
+      conversationId,
+      media: data.media,
+      replyToId
+    });
+    clearReplyComposer();
+  } catch (error) {
+    if (error.name === "TypeError" || navigator.onLine === false) {
+      await queueOfflineMedia();
+      return;
+    }
+    throw error;
+  }
 }
 
 async function uploadMediaToConversation(file, conversationId, text = "") {
+  if (navigator.onLine === false) {
+    const clientMessageId = window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const record = await saveOfflineMediaRecord(clientMessageId, file);
+    const pendingMedia = {
+      kind: record.kind,
+      originalName: record.name,
+      mimeType: record.type,
+      size: record.size,
+      pendingMediaId: clientMessageId,
+      pendingUpload: true
+    };
+    queueMessageForDelivery({
+      conversationId,
+      pendingMediaId: clientMessageId,
+      clientMessageId,
+      media: pendingMedia,
+      text
+    });
+    return pendingMedia;
+  }
   const form = new FormData();
   form.append("file", file);
   const response = await fetch("/api/upload", {
@@ -8608,24 +9196,49 @@ $("messages").addEventListener("click", async (event) => {
     renderMessages({ preserveScroll: true });
     return;
   }
-  const deleteEveryoneButton = event.target.closest("[data-delete-everyone]");
-  if (deleteEveryoneButton) {
-    if (!await showAppConfirm("Delete this message for everyone?", "Delete message")) return;
-    await api(`/api/messages/${deleteEveryoneButton.dataset.deleteEveryone}/delete-everyone`, { method: "POST" });
-    state.messages = state.messages.filter((message) => message.id !== deleteEveryoneButton.dataset.deleteEveryone);
-    state.selectedMessageIds.delete(deleteEveryoneButton.dataset.deleteEveryone);
+  const retryButton = event.target.closest("[data-retry-message]");
+  if (retryButton) {
     state.reactionPickerMessageId = null;
     state.deleteOptionsMessageId = null;
+    retryFailedMessage(retryButton.dataset.retryMessage);
+    return;
+  }
+  const deleteEveryoneButton = event.target.closest("[data-delete-everyone]");
+  if (deleteEveryoneButton) {
+    const id = deleteEveryoneButton.dataset.deleteEveryone;
+    if (!await showAppConfirm("Delete this message for everyone?", "Delete message")) return;
+    await api(`/api/messages/${id}/delete-everyone`, { method: "POST" });
+    state.messages = state.messages.filter((message) => message.id !== id);
+    state.selectedMessageIds.delete(id);
+    state.reactionPickerMessageId = null;
+    state.deleteOptionsMessageId = null;
+    cacheMessages(state.activeConversation?.id);
     renderMessages();
     await loadConversations();
     return;
   }
   const button = event.target.closest("[data-delete-for-me]");
   if (!button) return;
-  await api(`/api/messages/${button.dataset.deleteForMe}/delete-for-me`, { method: "POST" });
-  state.messages = state.messages.filter((message) => message.id !== button.dataset.deleteForMe);
+  const id = button.dataset.deleteForMe;
+  const targetMessage = state.messages.find((message) => message.id === id);
+  if (targetMessage?.pending || targetMessage?.deliveryFailed || String(id).startsWith("pending-")) {
+    if (targetMessage?.clientMessageId) removeFromOfflineOutbox(targetMessage.clientMessageId);
+    if (targetMessage?.media?.pendingMediaId) deleteOfflineMediaRecord(targetMessage.media.pendingMediaId).catch(() => {});
+    state.messages = state.messages.filter((message) => message.id !== id);
+    state.reactionPickerMessageId = null;
+    state.deleteOptionsMessageId = null;
+    cacheMessages(state.activeConversation?.id);
+    renderMessages();
+    state.conversations = mergeOutboxIntoConversations(state.conversations);
+    cacheConversations();
+    renderConversations();
+    return;
+  }
+  await api(`/api/messages/${id}/delete-for-me`, { method: "POST" });
+  state.messages = state.messages.filter((message) => message.id !== id);
   state.reactionPickerMessageId = null;
   state.deleteOptionsMessageId = null;
+  cacheMessages(state.activeConversation?.id);
   renderMessages();
 });
 
@@ -8738,12 +9351,49 @@ window.addEventListener("appinstalled", () => {
   ensureTopbarControlsVisible();
 });
 
-window.addEventListener("online", async () => {
+async function handleNetworkOnline({ force = false } = {}) {
+  state.networkOnline = true;
+  updateNetworkStatusBanner();
   if (!state.token || !state.user) return;
-  if (privacyEnabled() && !state.privacyToken) await refreshPrivacyTokenFromCachedPin();
+  if (privacyEnabled() && !state.privacyToken) {
+    await refreshPrivacyTokenFromCachedPin().catch(() => false);
+  }
   connectSocket();
-  await flushOfflineOutbox();
+  await flushOfflineOutbox({ force }).catch(() => {});
   await loadConversations().catch(() => {});
+  if (state.activeConversation?.id) {
+    await loadMessages(state.activeConversation.id, true).catch(() => {});
+  }
+}
+
+function handleNetworkOffline() {
+  state.networkOnline = false;
+  clearTimeout(state.outboxRetryTimer);
+  state.outboxRetryTimer = null;
+  updateNetworkStatusBanner();
+}
+
+window.__metagramNetworkConnectivityChanged = (online) => {
+  if (online) handleNetworkOnline({ force: true }).catch(() => {});
+  else handleNetworkOffline();
+};
+
+window.addEventListener("online", () => {
+  handleNetworkOnline({ force: true }).catch(() => {});
+});
+
+window.addEventListener("offline", handleNetworkOffline);
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && navigator.onLine !== false && getPendingOutboxItemsForUser().length) {
+    handleNetworkOnline().catch(() => {});
+  }
+});
+
+window.addEventListener("focus", () => {
+  if (navigator.onLine !== false && getPendingOutboxItemsForUser().length) {
+    handleNetworkOnline().catch(() => {});
+  }
 });
 
 renderEmojiPicker();

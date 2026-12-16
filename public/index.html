@@ -63,12 +63,12 @@
     <link rel="manifest" href="/manifest.json">
     <link rel="icon" href="/icons/calculator-192.png" type="image/png">
     <link rel="apple-touch-icon" href="/icons/ios-calculator-icon.png">
-    <link rel="preload" href="/styles.css?v=v164-auth-scroll-fix" as="style">
-    <link rel="stylesheet" href="/styles.css?v=v164-auth-scroll-fix">
+    <link rel="preload" href="/styles.css?v=v165-offline-chat" as="style">
+    <link rel="stylesheet" href="/styles.css?v=v165-offline-chat">
     <script>document.documentElement.classList.add("styles-ready");</script>
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script src="/socket.io/socket.io.js" defer></script>
-    <script src="/app.js?v=v164-auth-scroll-fix" defer></script>
+    <script src="/app.js?v=v165-offline-chat" defer></script>
   </head>
   <body class="app-booting">
     <main class="app-shell">
@@ -299,6 +299,7 @@
             <button id="archivedChatsBtn" type="button">Archived</button>
             <button id="starredViewBtn" type="button">Starred</button>
           </div>
+          <div id="sidebarNetworkBanner" class="network-status-banner hidden" role="status" aria-live="polite"></div>
           <div id="searchResults" class="search-results"></div>
           <div id="conversationList" class="conversation-list"></div>
           <button id="newChatFab" class="new-chat-fab" type="button" aria-label="New chat" title="New chat">
@@ -352,6 +353,7 @@
             <button id="chatSelectMenuBtn" type="button" role="menuitem">Select messages</button>
             <button id="chatClearMenuBtn" type="button" role="menuitem">Clear chat</button>
           </div>
+          <div id="chatNetworkBanner" class="network-status-banner hidden" role="status" aria-live="polite"></div>
           <div id="messageSearchBar" class="message-search-bar hidden">
             <input id="messageSearchInput" placeholder="Search in this chat">
             <input id="messageSearchDate" type="date">
