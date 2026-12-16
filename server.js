@@ -1080,6 +1080,7 @@ async function verifyGoogleIdToken(idToken, { maxAgeSeconds = null } = {}) {
     || azp === GOOGLE_CLIENT_ID
     || (GOOGLE_ANDROID_CLIENT_ID && azp === GOOGLE_ANDROID_CLIENT_ID)
     || (Boolean(GOOGLE_PROJECT_PREFIX) && azp.startsWith(`${GOOGLE_PROJECT_PREFIX}-`) && azp.endsWith(".apps.googleusercontent.com"));
+  const emailVerified = claims.email_verified === true || claims.email_verified === "true";
   if (
     !signatureIsValid
     || !validIssuer
@@ -1088,13 +1089,22 @@ async function verifyGoogleIdToken(idToken, { maxAgeSeconds = null } = {}) {
     || !Number.isFinite(claims.exp)
     || claims.exp <= now
     || !Number.isFinite(claims.iat)
-    || claims.iat > now + 60
+    || claims.iat > now + 300
     || (maxAgeSeconds !== null && now - claims.iat > maxAgeSeconds)
-    || claims.email_verified !== true
+    || !emailVerified
     || typeof claims.email !== "string"
     || typeof claims.sub !== "string"
     || !claims.sub
   ) {
+    console.warn("verifyGoogleIdToken rejected token", {
+      signatureIsValid,
+      iss: claims.iss,
+      audMatch: claims.aud === GOOGLE_CLIENT_ID,
+      validAzp,
+      expDelta: Number.isFinite(claims.exp) ? claims.exp - now : null,
+      iatDelta: Number.isFinite(claims.iat) ? now - claims.iat : null,
+      emailVerified: claims.email_verified
+    });
     throw new Error("Google account verification failed.");
   }
   return {
@@ -2312,6 +2322,54 @@ app.post("/api/auth/email/login/verify", (req, res) => {
 
 app.post("/api/signup", async (req, res) => {
   res.status(410).json({ error: "Use email verification or Google sign-up to create an account." });
+});
+
+const googleCctRelays = new Map();
+const GOOGLE_CCT_RELAY_TTL_MS = 2 * 60 * 1000;
+
+function pruneGoogleCctRelays(now = Date.now()) {
+  for (const [key, entry] of googleCctRelays) {
+    if (!entry || now >= entry.expiresAt) {
+      googleCctRelays.delete(key);
+    }
+  }
+}
+
+app.post("/api/auth/google/cct-relay", (req, res) => {
+  const stateKey = String(req.body?.state || "").trim();
+  const flow = String(req.body?.flow || "auth").trim() || "auth";
+  const credential = String(req.body?.credential || "").trim();
+  if (!stateKey || stateKey.length < 16 || stateKey.length > 128 || !credential || credential.length > 12000) {
+    return res.status(400).json({ error: "Invalid Google auth relay payload." });
+  }
+  const now = Date.now();
+  pruneGoogleCctRelays(now);
+  if (googleCctRelays.size >= 500) {
+    const oldestKey = googleCctRelays.keys().next().value;
+    if (oldestKey) googleCctRelays.delete(oldestKey);
+  }
+  googleCctRelays.set(stateKey, {
+    flow,
+    credential,
+    expiresAt: now + GOOGLE_CCT_RELAY_TTL_MS
+  });
+  res.json({ ok: true });
+});
+
+app.get("/api/auth/google/cct-relay", (req, res) => {
+  const stateKey = String(req.query?.state || "").trim();
+  if (!stateKey || stateKey.length < 16 || stateKey.length > 128) {
+    return res.status(400).json({ error: "Invalid state." });
+  }
+  const now = Date.now();
+  pruneGoogleCctRelays(now);
+  const entry = googleCctRelays.get(stateKey);
+  if (!entry || now >= entry.expiresAt) {
+    googleCctRelays.delete(stateKey);
+    return res.json({ pending: true });
+  }
+  googleCctRelays.delete(stateKey);
+  res.json({ ok: true, flow: entry.flow, credential: entry.credential });
 });
 
 app.post("/api/auth/google", async (req, res) => {

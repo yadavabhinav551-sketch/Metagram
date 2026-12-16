@@ -81,6 +81,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -151,7 +154,12 @@ class MainActivity : AppCompatActivity() {
     private var pendingBrowserSharePayload: JSONObject? = null
     private var pendingGoogleAuthFlow: String? = null
     private var pendingGoogleAuthState: String? = null
+    private var pendingGoogleAuthViaCustomTab = false
+    private var isFlushingGoogleAuthResult = false
     private var pendingGoogleAuthResultPayload: JSONObject? = null
+    private val customTabRelayCheckRunnable = Runnable {
+        checkCustomTabGoogleAuthRelayOrCancel()
+    }
 
     private val callSyncReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -473,8 +481,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         val launchCallAction = intent?.getStringExtra(MetagramNotificationHelper.EXTRA_CALL_ACTION).orEmpty()
+        val isGoogleAuthCallbackOnCreate = isGoogleAuthCallbackIntent(intent)
         val hasPrivacyLock = MetagramPushTokenManager.hasPrivacyLockEnabledInCachedUser(applicationContext)
-        if (launchCallAction.isNotBlank() && !hasPrivacyLock) {
+        if ((launchCallAction.isNotBlank() || isGoogleAuthCallbackOnCreate) && !hasPrivacyLock) {
             isCalculatorLocked = false
             MetagramAppState.isCalculatorLocked = false
             calculatorOverlay.visibility = View.GONE
@@ -2261,14 +2270,17 @@ class MainActivity : AppCompatActivity() {
     private fun dispatchGoogleAuthResultToWebView(payload: JSONObject) {
         pendingGoogleAuthResultPayload = payload
         if (hasInitialLoadFinished && !isCalculatorLocked) {
+            webView?.onResume()
             flushPendingGoogleAuthResult()
         }
     }
 
     private fun flushPendingGoogleAuthResult() {
         val payload = pendingGoogleAuthResultPayload ?: return
+        if (isFlushingGoogleAuthResult) return
         val active = webView ?: return
         if (!hasInitialLoadFinished || isCalculatorLocked || !isWebViewOnProductionPage(active)) return
+        isFlushingGoogleAuthResult = true
         val quoted = JSONObject.quote(payload.toString())
         active.evaluateJavascript(
             """
@@ -2282,17 +2294,25 @@ class MainActivity : AppCompatActivity() {
                 })();
             """.trimIndent()
         ) { result ->
+            isFlushingGoogleAuthResult = false
             if (result != null && result.contains("ok")) {
                 pendingGoogleAuthResultPayload = null
             }
         }
     }
 
-    private fun handleGoogleAuthCallbackIntent(intent: Intent?): Boolean {
+    private fun isGoogleAuthCallbackIntent(intent: Intent?): Boolean {
         val uri = intent?.data ?: return false
-        if (uri.scheme?.lowercase() != "calculatorlock" || uri.host?.lowercase() != "google-auth") {
+        return uri.scheme?.lowercase() == "calculatorlock" && uri.host?.lowercase() == "google-auth"
+    }
+
+    private fun handleGoogleAuthCallbackIntent(intent: Intent?): Boolean {
+        if (!isGoogleAuthCallbackIntent(intent)) {
             return false
         }
+        val uri = intent?.data ?: return false
+        mainHandler.removeCallbacks(customTabRelayCheckRunnable)
+        pendingGoogleAuthViaCustomTab = false
         val stateParam = uri.getQueryParameter("state").orEmpty()
         val expectedState = pendingGoogleAuthState.orEmpty()
         val flow = uri.getQueryParameter("flow").orEmpty().ifBlank { pendingGoogleAuthFlow.orEmpty() }.ifBlank { "auth" }
@@ -2301,10 +2321,12 @@ class MainActivity : AppCompatActivity() {
         setWebNativeOverlayOpen(false)
 
         if (expectedState.isNotBlank() && stateParam != expectedState) {
+            Log.w(TAG, "Ignoring Google auth callback due to state mismatch")
             return true
         }
         val cancelled = uri.getQueryParameter("cancelled") == "1"
         val credential = uri.getQueryParameter("credential").orEmpty().trim()
+        Log.i(TAG, "Received Google auth callback intent (flow=$flow, cancelled=$cancelled, hasCredential=${credential.isNotBlank()})")
         val payload = JSONObject().apply {
             put("flow", flow)
             if (cancelled) {
@@ -2334,6 +2356,9 @@ class MainActivity : AppCompatActivity() {
             )
             return
         }
+        mainHandler.removeCallbacks(customTabRelayCheckRunnable)
+        pendingGoogleAuthViaCustomTab = false
+        pendingGoogleAuthResultPayload = null
         val stateNonce = UUID.randomUUID().toString()
         pendingGoogleAuthFlow = flow
         pendingGoogleAuthState = stateNonce
@@ -2356,39 +2381,54 @@ class MainActivity : AppCompatActivity() {
                         if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                             val token = runCatching { GoogleIdTokenCredential.createFrom(cred.data).idToken }.getOrDefault("")
                             if (token.isNotBlank()) {
-                                pendingGoogleAuthState = null
-                                pendingGoogleAuthFlow = null
-                                setWebNativeOverlayOpen(false)
-                                dispatchGoogleAuthResultToWebView(
-                                    JSONObject().apply {
-                                        put("flow", flow)
-                                        put("credential", token)
-                                    }
-                                )
+                                Log.i(TAG, "CredentialManager returned Google ID token (flow=$flow)")
+                                runOnUiThread {
+                                    pendingGoogleAuthState = null
+                                    pendingGoogleAuthFlow = null
+                                    pendingGoogleAuthViaCustomTab = false
+                                    setWebNativeOverlayOpen(false)
+                                    dispatchGoogleAuthResultToWebView(
+                                        JSONObject().apply {
+                                            put("flow", flow)
+                                            put("credential", token)
+                                        }
+                                    )
+                                }
                                 return
                             }
                         }
-                        launchChromeCustomTabGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
+                        Log.w(TAG, "CredentialManager returned unexpected credential type=${cred.type}; falling back to Chrome Custom Tab")
+                        runOnUiThread {
+                            launchChromeCustomTabGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
+                        }
                     }
 
                     override fun onError(e: GetCredentialException) {
                         if (e is GetCredentialCancellationException) {
-                            pendingGoogleAuthState = null
-                            pendingGoogleAuthFlow = null
-                            setWebNativeOverlayOpen(false)
-                            dispatchGoogleAuthResultToWebView(
-                                JSONObject().apply {
-                                    put("flow", flow)
-                                    put("cancelled", true)
-                                }
-                            )
+                            Log.i(TAG, "CredentialManager cancelled by user (flow=$flow)")
+                            runOnUiThread {
+                                pendingGoogleAuthState = null
+                                pendingGoogleAuthFlow = null
+                                pendingGoogleAuthViaCustomTab = false
+                                setWebNativeOverlayOpen(false)
+                                dispatchGoogleAuthResultToWebView(
+                                    JSONObject().apply {
+                                        put("flow", flow)
+                                        put("cancelled", true)
+                                    }
+                                )
+                            }
                             return
                         }
-                        launchChromeCustomTabGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
+                        Log.w(TAG, "CredentialManager failed (${e.javaClass.simpleName}: ${e.message}); falling back to Chrome Custom Tab")
+                        runOnUiThread {
+                            launchChromeCustomTabGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
+                        }
                     }
                 }
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "CredentialManager exception (${e.message}); falling back to Chrome Custom Tab")
             launchChromeCustomTabGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
         }
     }
@@ -2426,9 +2466,11 @@ class MainActivity : AppCompatActivity() {
         if (!chromePkg.isNullOrBlank()) {
             customTabsIntent.intent.setPackage(chromePkg)
         }
+        pendingGoogleAuthViaCustomTab = true
         try {
             customTabsIntent.launchUrl(this, authUri)
         } catch (_: Exception) {
+            pendingGoogleAuthViaCustomTab = false
             pendingGoogleAuthState = null
             pendingGoogleAuthFlow = null
             setWebNativeOverlayOpen(false)
@@ -2438,6 +2480,65 @@ class MainActivity : AppCompatActivity() {
                     put("error", "Could not open Google account verification. Please ensure Chrome is enabled.")
                 }
             )
+        }
+    }
+
+    private fun scheduleCustomTabGoogleAuthRelayCheckIfNeeded() {
+        mainHandler.removeCallbacks(customTabRelayCheckRunnable)
+        if (pendingGoogleAuthViaCustomTab && !pendingGoogleAuthState.isNullOrBlank() && pendingGoogleAuthResultPayload == null) {
+            mainHandler.postDelayed(customTabRelayCheckRunnable, 350L)
+        }
+    }
+
+    private fun checkCustomTabGoogleAuthRelayOrCancel() {
+        if (!pendingGoogleAuthViaCustomTab || pendingGoogleAuthResultPayload != null) return
+        val stateNonce = pendingGoogleAuthState?.trim().orEmpty()
+        val flow = pendingGoogleAuthFlow?.trim().orEmpty().ifBlank { "auth" }
+        if (stateNonce.isBlank()) return
+        backgroundExecutor.execute {
+            var relayedCredential = ""
+            var relayedFlow = flow
+            try {
+                val url = URL("${MetagramUrlPolicy.PRODUCTION_ORIGIN}/api/auth/google/cct-relay?state=${URLEncoder.encode(stateNonce, "UTF-8")}")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val json = JSONObject(body)
+                    if (json.optBoolean("ok", false)) {
+                        relayedCredential = json.optString("credential", "").trim()
+                        relayedFlow = json.optString("flow", flow).trim().ifBlank { flow }
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (pendingGoogleAuthState != stateNonce || !pendingGoogleAuthViaCustomTab) return@runOnUiThread
+                pendingGoogleAuthViaCustomTab = false
+                pendingGoogleAuthState = null
+                pendingGoogleAuthFlow = null
+                setWebNativeOverlayOpen(false)
+                if (relayedCredential.isNotBlank()) {
+                    dispatchGoogleAuthResultToWebView(
+                        JSONObject().apply {
+                            put("flow", relayedFlow)
+                            put("credential", relayedCredential)
+                        }
+                    )
+                } else {
+                    dispatchGoogleAuthResultToWebView(
+                        JSONObject().apply {
+                            put("flow", relayedFlow)
+                            put("cancelled", true)
+                        }
+                    )
+                }
+            }
         }
     }
 
@@ -2858,6 +2959,9 @@ class MainActivity : AppCompatActivity() {
             syncSystemBarsWithWebTheme(webView)
         }
         syncAuthTokenFromWebView(webView)
+        flushPendingBrowserShare()
+        flushPendingGoogleAuthResult()
+        scheduleCustomTabGoogleAuthRelayCheckIfNeeded()
         MetagramNotificationService.syncServiceState(applicationContext)
     }
 

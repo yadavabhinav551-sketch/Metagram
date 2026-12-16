@@ -107,18 +107,46 @@
         const cancelUrl = `calculatorlock://google-auth?cancelled=1&flow=${encodeURIComponent(flow)}&state=${encodeURIComponent(nonce)}`;
         cancelLink.href = cancelUrl;
 
+        function relayCredentialToServer(credential) {
+          if (!nonce || !credential) return;
+          const payload = JSON.stringify({ state: nonce, flow, credential });
+          try {
+            if (navigator.sendBeacon) {
+              const sent = navigator.sendBeacon(
+                "/api/auth/google/cct-relay",
+                new Blob([payload], { type: "application/json" })
+              );
+              if (sent) return;
+            }
+          } catch {}
+          fetch("/api/auth/google/cct-relay", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: payload,
+            keepalive: true
+          }).catch(() => {});
+        }
+
         function handleCredential(response) {
           const credential = String(response?.credential || "").trim();
           if (!credential) {
             statusText.textContent = "Google verification failed. Please try again.";
             return;
           }
+          relayCredentialToServer(credential);
           const returnUrl = `calculatorlock://google-auth?credential=${encodeURIComponent(credential)}&flow=${encodeURIComponent(flow)}&state=${encodeURIComponent(nonce)}`;
           statusText.textContent = "Verified! Returning to app...";
           googleBtnHost.classList.add("hidden");
           returnAppBtn.href = returnUrl;
           returnAppBtn.classList.remove("hidden");
-          window.location.replace(returnUrl);
+          try {
+            window.location.href = returnUrl;
+          } catch {}
+          setTimeout(() => {
+            if (document.visibilityState === "visible") {
+              statusText.textContent = "Google account verified! Tap 'Return to App' below to continue.";
+            }
+          }, 700);
         }
 
         async function initGoogle() {

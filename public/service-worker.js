@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v171-native-google-auth";
+const CACHE_VERSION = "calculator-pwa-v172-google-auth-fix";
 const APP_SHELL = [
   "/",
   "/offline.html",

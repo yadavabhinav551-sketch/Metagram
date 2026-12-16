@@ -7,6 +7,9 @@ const state = {
   googleOnboardingUserIdChecked: "",
   googleOnboardingAvailabilityRequest: 0,
   googleFlow: null,
+  nativeGoogleAuthActive: false,
+  lastNativeGoogleCredential: "",
+  lastNativeGoogleCredentialAt: 0,
   signupMode: "google_and_otp",
   emailOtpEnabled: true,
   animations: { enabled: true, ambient: true, surfaces: true, accents: true, interactions: true },
@@ -758,15 +761,26 @@ function requestNativeGoogleAuth({ flow = "auth", emailHint = "", statusEl = nul
     if (statusEl) statusEl.textContent = "Google sign-in is not configured on this server.";
     return false;
   }
+  state.nativeGoogleAuthActive = true;
   const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
-  if (statusEl) statusEl.textContent = "Opening Google account selector...";
-  return notifyAndroidNativeBridge({
+  if (flow === "auth") {
+    $("authError").textContent = "";
+    $("authSuccess").textContent = "Opening Google account selector...";
+    $("authSuccess").classList.remove("hidden");
+  } else if (statusEl) {
+    statusEl.textContent = "Opening Google account selector...";
+  }
+  const sent = notifyAndroidNativeBridge({
     type: "google_auth",
     flow,
     clientId: state.googleClientId,
     emailHint: String(emailHint || "").trim(),
     theme
   });
+  if (!sent) {
+    state.nativeGoogleAuthActive = false;
+  }
+  return sent;
 }
 
 function renderNativeAndroidGoogleButton(container, { flow = "auth", label = "Continue with Google", emailHint = "", statusEl = null } = {}) {
@@ -1748,6 +1762,9 @@ async function bootstrap() {
   const canContinue = await checkRequiredUpdate();
   if (!canContinue) return;
   if (!state.token) {
+    if (state.nativeGoogleAuthActive || !$("authView").classList.contains("hidden")) {
+      return;
+    }
     showCalculatorPrivacy();
     return;
   }
@@ -7037,6 +7054,10 @@ window.__metagramSetNativeOverlayOpen = (open) => {
 window.__metagramHandleNativeGoogleCredential = (payload) => {
   if (!payload || typeof payload !== "object") return false;
   const flow = payload.flow || state.googleFlow || "auth";
+  state.nativeGoogleAuthActive = false;
+  if (flow === "auth") {
+    $("authSuccess")?.classList.add("hidden");
+  }
   if (payload.cancelled) {
     if (flow === "pending-verification") {
       $("firstLoginEmailVerificationStatus").textContent = "Google verification was cancelled. Tap again to continue.";
@@ -7057,7 +7078,23 @@ window.__metagramHandleNativeGoogleCredential = (payload) => {
     else $("authError").textContent = msg;
     return true;
   }
+  const now = Date.now();
+  if (
+    payload.credential === state.lastNativeGoogleCredential
+    && now - state.lastNativeGoogleCredentialAt < 4000
+  ) {
+    return true;
+  }
+  state.lastNativeGoogleCredential = payload.credential;
+  state.lastNativeGoogleCredentialAt = now;
   state.googleFlow = flow;
+  if (flow === "auth" && $("authView").classList.contains("hidden")) {
+    Promise.resolve(showAuth()).then(() => {
+      state.googleFlow = "auth";
+      handleGoogleCredential({ credential: payload.credential });
+    });
+    return true;
+  }
   handleGoogleCredential({ credential: payload.credential });
   return true;
 };
