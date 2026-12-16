@@ -79,6 +79,7 @@ const state = {
   selectionMode: false,
   selectedMessageIds: new Set(),
   pendingShare: null,
+  queuedBrowserSharePayload: null,
   shareRecipients: new Map(),
   hiddenConversations: [],
   searchRequestId: 0,
@@ -2942,6 +2943,8 @@ function renderSectionPanel() {
       savedUrl = localStorage.getItem("metagramLastBrowserUrl") || "https://www.google.com";
     } catch {}
     const shortcuts = [
+      { name: "Snapchat", subtitle: "web.snapchat.com", icon: "👻", url: "https://web.snapchat.com" },
+      { name: "Instagram", subtitle: "instagram.com", icon: "📸", url: "https://www.instagram.com" },
       { name: "Google", subtitle: "google.com", icon: "G", url: "https://www.google.com" },
       { name: "YouTube", subtitle: "youtube.com", icon: "▶", url: "https://m.youtube.com" },
       { name: "Wikipedia", subtitle: "wikipedia.org", icon: "W", url: "https://www.wikipedia.org" },
@@ -3162,15 +3165,17 @@ function showPendingShareError() {
 
 async function loadPendingShare() {
   const shareId = getPendingShareId();
-  if (!shareId) return;
-  try {
-    const { sharedItem } = await api(`/api/shared/${encodeURIComponent(shareId)}`);
-    state.pendingShare = sharedItem;
-    history.replaceState({}, "", location.pathname);
-    showShareModal();
-  } catch (error) {
-    $("authError").textContent = error.message;
+  if (shareId) {
+    try {
+      const { sharedItem } = await api(`/api/shared/${encodeURIComponent(shareId)}`);
+      state.pendingShare = sharedItem;
+      history.replaceState({}, "", location.pathname);
+      showShareModal();
+    } catch (error) {
+      $("authError").textContent = error.message;
+    }
   }
+  await flushPendingBrowserShare();
 }
 
 function isAfterViewingConversation(conversation) {
@@ -4518,6 +4523,16 @@ function renderMedia(media) {
   return `<a class="document-link" href="${media.url}" target="_blank" rel="noopener">${escapeHtml(media.originalName)}</a>`;
 }
 
+function clearPendingShareState() {
+  const previewUrl = state.pendingShare?.previewUrl;
+  if (previewUrl) {
+    try {
+      URL.revokeObjectURL(previewUrl);
+    } catch {}
+  }
+  state.pendingShare = null;
+}
+
 function showShareModal() {
   if (!state.pendingShare) return;
   state.shareRecipients.clear();
@@ -4526,24 +4541,62 @@ function showShareModal() {
   $("sharePreview").innerHTML = renderSharePreview();
   $("shareModal").classList.remove("hidden");
   renderShareRecipients();
+  if (!state.conversations.length && state.token) {
+    loadConversations().then(() => {
+      if (!$("shareModal").classList.contains("hidden") && !$("shareSearchInput").value.trim()) {
+        renderShareRecipients();
+      }
+    }).catch(() => {});
+  }
 }
 
 function renderSharePreview() {
   const item = state.pendingShare;
   const text = item.text ? `<p>${escapeHtml(item.text)}</p>` : "";
-  const files = (item.media || []).map((media) => `
-    <div class="share-file">
-      <strong>${escapeHtml(media.originalName || "Shared file")}</strong>
-      <span>${escapeHtml(media.kind || "file")}${media.size ? ` · ${formatFileSize(media.size)}` : ""}</span>
-    </div>
-  `).join("");
-  return `${text}${files || (!text ? "<p>No preview available.</p>" : "")}`;
+  const localCards = (item.localFiles || []).map((entry) => {
+    const mediaTag = entry.kind === "video" && item.previewUrl
+      ? `<video class="share-preview-media" src="${item.previewUrl}" controls playsinline muted preload="metadata"></video>`
+      : entry.kind === "image" && item.previewUrl
+        ? `<img class="share-preview-media" src="${item.previewUrl}" alt="${escapeHtml(entry.originalName || "Shared image")}">`
+        : "";
+    return `
+      <div class="share-file">
+        ${mediaTag}
+        <strong>${escapeHtml(entry.originalName || "Shared media")}</strong>
+        <span>${escapeHtml(entry.kind || "file")}${entry.size ? ` · ${formatFileSize(entry.size)}` : ""}</span>
+      </div>
+    `;
+  }).join("");
+  const files = (item.media || []).map((media) => {
+    const mediaTag = media.kind === "video" && media.url
+      ? `<video class="share-preview-media" src="${media.url}" controls playsinline muted preload="metadata"></video>`
+      : media.kind === "image" && media.url
+        ? `<img class="share-preview-media" src="${media.url}" alt="${escapeHtml(media.originalName || "Shared image")}">`
+        : "";
+    return `
+      <div class="share-file">
+        ${mediaTag}
+        <strong>${escapeHtml(media.originalName || "Shared file")}</strong>
+        <span>${escapeHtml(media.kind || "file")}${media.size ? ` · ${formatFileSize(media.size)}` : ""}</span>
+      </div>
+    `;
+  }).join("");
+  const allFiles = `${localCards}${files}`;
+  return `${text}${allFiles || (!text ? "<p>No preview available.</p>" : "")}`;
 }
 
 function renderShareRecipients(extraUsers = []) {
   const rows = [];
   for (const conversation of state.conversations) {
-    if (conversation.groupId) continue;
+    if (conversation.groupId) {
+      rows.push({
+        key: `conv:${conversation.id}`,
+        label: conversation.title || "Group",
+        sub: "Group chat",
+        value: { conversationId: conversation.id }
+      });
+      continue;
+    }
     const other = getOtherMember(conversation);
     if (!other) continue;
     rows.push({
@@ -4590,26 +4643,71 @@ async function sendPendingShare() {
     return;
   }
   $("sendShareBtn").disabled = true;
+  $("shareMessage").textContent = state.pendingShare.localFiles?.length ? "Uploading media..." : "";
   try {
+    const resolvedMedia = [...(state.pendingShare.media || [])];
+    const offlineFallbackFiles = [];
+
+    for (const entry of state.pendingShare.localFiles || []) {
+      if (navigator.onLine === false) {
+        offlineFallbackFiles.push(entry.file);
+        continue;
+      }
+      try {
+        const form = new FormData();
+        form.append("file", entry.file);
+        const uploadResponse = await fetch("/api/upload", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${state.token}`,
+            ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
+          },
+          body: form
+        });
+        const uploadData = await uploadResponse.json().catch(() => ({}));
+        if (!uploadResponse.ok || !uploadData.media) {
+          throw new Error(uploadData.error || "Upload failed.");
+        }
+        resolvedMedia.push(uploadData.media);
+      } catch (uploadError) {
+        if (navigator.onLine === false || uploadError.name === "TypeError") {
+          offlineFallbackFiles.push(entry.file);
+        } else {
+          throw uploadError;
+        }
+      }
+    }
+
+    let firstConversationId = null;
     for (const recipient of recipients) {
       let conversationId = recipient.conversationId;
       if (!conversationId) {
         const { conversation } = await api("/api/conversations", { method: "POST", body: JSON.stringify({ userId: recipient.userId }) });
         conversationId = conversation.id;
       }
+      if (!firstConversationId) firstConversationId = conversationId;
       if (state.pendingShare.text) {
         queueMessageForDelivery({ conversationId, text: state.pendingShare.text }, { optimistic: false });
       }
-      for (const media of state.pendingShare.media || []) {
+      for (const media of resolvedMedia) {
         queueMessageForDelivery({ conversationId, media }, { optimistic: false });
+      }
+      for (const file of offlineFallbackFiles) {
+        await uploadMediaToConversation(file, conversationId);
       }
     }
     if (state.pendingShare.id) {
       await api(`/api/shared/${encodeURIComponent(state.pendingShare.id)}`, { method: "DELETE" });
     }
-    state.pendingShare = null;
+    clearPendingShareState();
     $("shareModal").classList.add("hidden");
     await loadConversations();
+    if (firstConversationId) {
+      if (state.mainTab !== "chats") {
+        await setMainTab("chats");
+      }
+      await openConversationById(firstConversationId);
+    }
   } catch (error) {
     $("shareMessage").textContent = error.message;
   } finally {
@@ -6868,6 +6966,62 @@ window.__metagramOpenDeepLink = async (rawUrl) => {
   }
   await consumePendingLaunchAction();
 };
+async function processBrowserMediaSharePayload(payload) {
+  if (!payload || typeof payload !== "object") return;
+  try {
+    clearPendingShareState();
+    if (payload.mediaFetchUrl) {
+      const response = await fetch(payload.mediaFetchUrl, { cache: "no-store" });
+      if (!response.ok) throw new Error("Could not read shared browser media.");
+      const blob = await response.blob();
+      const mimeType = payload.mimeType || blob.type || (payload.kind === "video" ? "video/mp4" : "image/jpeg");
+      const fileName = payload.fileName || (payload.kind === "video" ? "shared_video.mp4" : "shared_photo.jpg");
+      const file = new File([blob], fileName, { type: mimeType });
+      const kind = payload.kind || (mimeType.startsWith("video/") ? "video" : "image");
+      const previewUrl = URL.createObjectURL(file);
+      state.pendingShare = {
+        id: null,
+        text: "",
+        previewUrl,
+        localFiles: [{
+          file,
+          kind,
+          originalName: file.name,
+          mimeType: file.type || mimeType,
+          size: file.size
+        }],
+        media: []
+      };
+      showShareModal();
+      return;
+    }
+    if (payload.text) {
+      state.pendingShare = {
+        id: null,
+        text: String(payload.text),
+        media: []
+      };
+      showShareModal();
+    }
+  } catch (error) {
+    await showAppMessage("Share failed", error?.message || "Could not prepare browser media for Chat.");
+  }
+}
+async function flushPendingBrowserShare() {
+  if (!state.queuedBrowserSharePayload || !state.user || !state.token) return;
+  const payload = state.queuedBrowserSharePayload;
+  state.queuedBrowserSharePayload = null;
+  await processBrowserMediaSharePayload(payload);
+}
+window.__metagramReceiveBrowserMediaShare = (payload) => {
+  if (!payload || typeof payload !== "object") return false;
+  if (!state.user || !state.token) {
+    state.queuedBrowserSharePayload = payload;
+    return true;
+  }
+  processBrowserMediaSharePayload(payload).catch(() => {});
+  return true;
+};
 window.__metagramHandleAndroidBack = () => {
   if (activeCustomSelect) {
     closeCustomSelect(false);
@@ -8685,6 +8839,7 @@ $("shareSearchInput").addEventListener("input", async () => {
 });
 $("sendShareBtn").addEventListener("click", () => sendPendingShare());
 $("closeShareBtn").addEventListener("click", () => {
+  clearPendingShareState();
   $("shareModal").classList.add("hidden");
 });
 $("voiceBtn").addEventListener("click", () => {

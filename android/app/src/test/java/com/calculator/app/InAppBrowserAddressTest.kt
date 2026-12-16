@@ -90,4 +90,27 @@ class InAppBrowserAddressTest {
             InAppBrowserActivity.buildGoogleAccountSignInUrl("", "http://insecure.example.com")
         )
     }
+
+    @Test
+    fun usesDesktopUaForSnapchatWebOnly() {
+        assertEquals(true, InAppBrowserActivity.shouldUseDesktopUaForHost("web.snapchat.com"))
+        assertEquals(false, InAppBrowserActivity.shouldUseDesktopUaForHost("www.instagram.com"))
+        assertEquals(false, InAppBrowserActivity.shouldUseDesktopUaForHost("www.google.com"))
+    }
+
+    @Test
+    fun infersMediaKindAndExtensionCorrectly() {
+        assertEquals(
+            Triple("video", "mp4", "video/mp4"),
+            InAppBrowserActivity.inferMediaKindAndExtension("video/mp4; charset=utf-8", "https://cdn.example.com/clip", "video")
+        )
+        assertEquals(
+            Triple("image", "webp", "image/webp"),
+            InAppBrowserActivity.inferMediaKindAndExtension("image/*", "https://cdn.example.com/photo.webp?size=large", "image")
+        )
+        assertEquals(
+            Triple("video", "webm", "video/webm"),
+            InAppBrowserActivity.inferMediaKindAndExtension("", "https://cdn.example.com/reel.webm", "image")
+        )
+    }
 }

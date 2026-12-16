@@ -1,6 +1,8 @@
 package com.calculator.app
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -23,14 +25,17 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -40,6 +45,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
@@ -54,11 +60,27 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class InAppBrowserActivity : AppCompatActivity() {
+
+    private data class BrowserMediaCandidate(
+        val kind: String,
+        val url: String,
+        val mimeType: String,
+        val label: String,
+        val posterUrl: String = ""
+    )
 
     private lateinit var rootContainer: LinearLayout
     private lateinit var toolbar: LinearLayout
@@ -75,6 +97,9 @@ class InAppBrowserActivity : AppCompatActivity() {
     private lateinit var authBannerLabel: TextView
     private lateinit var authBannerButton: TextView
     private lateinit var authBannerDismiss: TextView
+    private lateinit var quickBarContainer: LinearLayout
+    private lateinit var shareToChatButton: TextView
+    private val quickChipButtons = mutableListOf<TextView>()
     private lateinit var webViewContainer: FrameLayout
     private lateinit var webView: WebView
 
@@ -92,6 +117,11 @@ class InAppBrowserActivity : AppCompatActivity() {
     private var desktopUserAgent =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private var currentPageUrl = DEFAULT_HOME_URL
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var isPreparingShare = false
+    private val mediaExecutor = Executors.newSingleThreadExecutor()
+    private val pendingBlobRequests = ConcurrentHashMap<String, BrowserMediaCandidate>()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -357,6 +387,89 @@ class InAppBrowserActivity : AppCompatActivity() {
         authBanner.addView(authBannerButton)
         authBanner.addView(authBannerDismiss)
 
+        quickBarContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val quickLinksScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+        }
+        val quickLinksRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        fun makeQuickChip(label: String, targetUrl: String, accentHex: String? = null): TextView {
+            val dotPrefix = if (accentHex != null) "● " else ""
+            val fullText = "$dotPrefix$label"
+            val chip = TextView(this).apply {
+                text = if (accentHex != null) {
+                    android.text.SpannableString(fullText).apply {
+                        setSpan(
+                            android.text.style.ForegroundColorSpan(Color.parseColor(accentHex)),
+                            0,
+                            1,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                    }
+                } else {
+                    label
+                }
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setSingleLine(true)
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginEnd = dp(6)
+                }
+                setOnClickListener {
+                    val resolved = if (targetUrl == DEFAULT_HOME_URL) {
+                        applyVerifiedEmailToGoogleUrl(
+                            DEFAULT_HOME_URL,
+                            verifiedEmail,
+                            hasGoogleSessionCookie()
+                        )
+                    } else {
+                        targetUrl
+                    }
+                    loadAddress(resolved)
+                }
+            }
+            quickChipButtons.add(chip)
+            return chip
+        }
+
+        quickLinksRow.addView(makeQuickChip("Snapchat", SNAPCHAT_URL, "#FFB800"))
+        quickLinksRow.addView(makeQuickChip("Instagram", INSTAGRAM_URL, "#E1306C"))
+        quickLinksRow.addView(makeQuickChip("Google", DEFAULT_HOME_URL, "#4285F4"))
+        quickLinksRow.addView(makeQuickChip("YouTube", YOUTUBE_URL, "#FF0000"))
+        quickLinksScroll.addView(quickLinksRow)
+
+        shareToChatButton = TextView(this).apply {
+            text = "↗ Share to Chat"
+            contentDescription = "Share image or video to chat"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setSingleLine(true)
+            setPadding(dp(11), dp(5), dp(11), dp(5))
+            setOnClickListener { openMediaSharePicker() }
+        }
+
+        quickBarContainer.addView(quickLinksScroll)
+        quickBarContainer.addView(shareToChatButton)
+
         webViewContainer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -376,6 +489,7 @@ class InAppBrowserActivity : AppCompatActivity() {
         rootContainer.addView(toolbar)
         rootContainer.addView(progressBar)
         rootContainer.addView(authBanner)
+        rootContainer.addView(quickBarContainer)
         rootContainer.addView(webViewContainer)
 
         setContentView(rootContainer)
@@ -399,6 +513,7 @@ class InAppBrowserActivity : AppCompatActivity() {
 
         rootContainer.setBackgroundColor(bgColor)
         toolbar.setBackgroundColor(barColor)
+        quickBarContainer.setBackgroundColor(barColor)
         authBanner.setBackgroundColor(bannerBgColor)
         authBannerLabel.setTextColor(textColor)
         authBannerDismiss.setTextColor(mutedColor)
@@ -406,6 +521,19 @@ class InAppBrowserActivity : AppCompatActivity() {
         authBannerButton.background = GradientDrawable().apply {
             setColor(Color.parseColor("#00A884"))
             cornerRadius = dp(14).toFloat()
+        }
+
+        quickChipButtons.forEach { chip ->
+            chip.setTextColor(textColor)
+            chip.background = GradientDrawable().apply {
+                setColor(pillColor)
+                cornerRadius = dp(16).toFloat()
+            }
+        }
+        shareToChatButton.setTextColor(Color.WHITE)
+        shareToChatButton.background = GradientDrawable().apply {
+            setColor(Color.parseColor("#00A884"))
+            cornerRadius = dp(16).toFloat()
         }
 
         val omnibox = toolbar.findViewWithTag<View>("omnibox")
@@ -431,7 +559,7 @@ class InAppBrowserActivity : AppCompatActivity() {
         controller.isAppearanceLightNavigationBars = !darkMode
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun configureWebView() {
         val settings = webView.settings
         settings.javaScriptEnabled = true
@@ -451,7 +579,7 @@ class InAppBrowserActivity : AppCompatActivity() {
 
         val defaultUa = settings.userAgentString.orEmpty()
         mobileUserAgent = defaultUa.replace("; wv)", ")").replace(" wv ", " ")
-        settings.userAgentString = mobileUserAgent
+        applyUserAgentForUrl(currentPageUrl)
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
             WebSettingsCompat.setSafeBrowsingEnabled(settings, true)
@@ -460,19 +588,84 @@ class InAppBrowserActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
+        webView.addJavascriptInterface(
+            object {
+                @JavascriptInterface
+                fun onBlobMediaData(requestId: String, dataUrl: String?, mimeType: String?) {
+                    val candidate = pendingBlobRequests.remove(requestId) ?: return
+                    if (dataUrl.isNullOrBlank() || !dataUrl.startsWith("data:")) {
+                        runOnUiThread {
+                            if (candidate.posterUrl.startsWith("http")) {
+                                startSharingMediaCandidate(
+                                    BrowserMediaCandidate(
+                                        kind = "image",
+                                        url = candidate.posterUrl,
+                                        mimeType = "image/jpeg",
+                                        label = "Video thumbnail"
+                                    )
+                                )
+                            } else {
+                                isPreparingShare = false
+                                promptLinkFallback("This stream cannot be downloaded directly. Share page link to Chat instead?")
+                            }
+                        }
+                        return
+                    }
+                    mediaExecutor.execute {
+                        decodeDataUrlAndReturnMedia(dataUrl, mimeType ?: candidate.mimeType, candidate.kind)
+                    }
+                }
+            },
+            "__MetagramBrowserMedia"
+        )
+
+        webView.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                lastTouchX = event.x
+                lastTouchY = event.y
+            }
+            false
+        }
+
+        webView.setOnLongClickListener {
+            handleWebViewLongPress()
+        }
+
         webView.webViewClient = object : WebViewClientCompat() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url ?: return false
                 val scheme = uri.scheme?.lowercase().orEmpty()
                 if (scheme == "https") {
+                    applyUserAgentForUrl(uri.toString())
                     return false
                 }
                 if (scheme == "http") {
                     val upgraded = uri.buildUpon().scheme("https").build().toString()
+                    applyUserAgentForUrl(upgraded)
                     view.loadUrl(upgraded)
                     return true
                 }
+                if (scheme == "intent") {
+                    val fallbackUrl = runCatching {
+                        val parsedIntent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                        parsedIntent.getStringExtra("browser_fallback_url")
+                    }.getOrNull()
+                    if (!fallbackUrl.isNullOrBlank() &&
+                        (fallbackUrl.startsWith("https://") || fallbackUrl.startsWith("http://"))
+                    ) {
+                        val safeFallback = if (fallbackUrl.startsWith("http://")) {
+                            fallbackUrl.replaceFirst("http://", "https://")
+                        } else {
+                            fallbackUrl
+                        }
+                        loadAddress(safeFallback)
+                    }
+                    return true
+                }
                 if (scheme in setOf("file", "javascript", "vbscript", "content")) {
+                    return true
+                }
+                if (request.isRedirect && scheme in setOf("instagram", "snapchat", "snssdk1233")) {
                     return true
                 }
                 try {
@@ -663,10 +856,498 @@ class InAppBrowserActivity : AppCompatActivity() {
         loadAddress(target)
     }
 
+    private fun applyUserAgentForUrl(url: String) {
+        if (!::webView.isInitialized || mobileUserAgent.isEmpty()) return
+        val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        val wantDesktop = desktopMode || shouldUseDesktopUaForHost(host)
+        val targetUa = if (wantDesktop) desktopUserAgent else mobileUserAgent
+        if (webView.settings.userAgentString != targetUa) {
+            webView.settings.userAgentString = targetUa
+        }
+    }
+
     private fun loadAddress(url: String) {
-        currentPageUrl = url
+        val normalized = applyVerifiedEmailToGoogleUrl(
+            url,
+            verifiedEmail,
+            hasGoogleSessionCookie()
+        )
+        currentPageUrl = normalized
+        applyUserAgentForUrl(normalized)
         syncOmniboxDisplayText()
-        webView.loadUrl(url)
+        webView.loadUrl(normalized)
+    }
+
+    private fun handleWebViewLongPress(): Boolean {
+        val hit = webView.hitTestResult
+        val hitType = hit.type
+        val hitExtra = hit.extra?.trim().orEmpty()
+        if ((hitType == WebView.HitTestResult.IMAGE_TYPE || hitType == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) &&
+            (hitExtra.startsWith("http://") || hitExtra.startsWith("https://") || hitExtra.startsWith("data:image/"))
+        ) {
+            showSingleMediaActionDialog(
+                BrowserMediaCandidate(
+                    kind = "image",
+                    url = hitExtra,
+                    mimeType = "image/*",
+                    label = "Photo"
+                )
+            )
+            return true
+        }
+
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val cssX = (lastTouchX / density).toInt()
+        val cssY = (lastTouchY / density).toInt()
+        val script = """
+            (() => {
+              try {
+                const els = document.elementsFromPoint($cssX, $cssY) || [];
+                for (const el of els) {
+                  const tag = (el.tagName || '').toUpperCase();
+                  if (tag === 'VIDEO') {
+                    const src = el.currentSrc || el.src || el.querySelector('source')?.src || '';
+                    const poster = el.poster || '';
+                    if (src || poster) {
+                      return JSON.stringify({ kind: 'video', url: src || poster, mimeType: src ? 'video/*' : 'image/jpeg', posterUrl: poster, label: 'Video' });
+                    }
+                  }
+                  if (tag === 'IMG') {
+                    const src = el.currentSrc || el.src || '';
+                    if (src) {
+                      return JSON.stringify({ kind: 'image', url: src, mimeType: 'image/*', posterUrl: '', label: 'Photo' });
+                    }
+                  }
+                  const innerVideo = el.querySelector && el.querySelector('video');
+                  if (innerVideo) {
+                    const r = innerVideo.getBoundingClientRect();
+                    if ($cssX >= r.left && $cssX <= r.right && $cssY >= r.top && $cssY <= r.bottom) {
+                      const src = innerVideo.currentSrc || innerVideo.src || innerVideo.querySelector('source')?.src || '';
+                      const poster = innerVideo.poster || '';
+                      if (src || poster) {
+                        return JSON.stringify({ kind: 'video', url: src || poster, mimeType: src ? 'video/*' : 'image/jpeg', posterUrl: poster, label: 'Video' });
+                      }
+                    }
+                  }
+                  const innerImg = el.querySelector && el.querySelector('img');
+                  if (innerImg) {
+                    const r = innerImg.getBoundingClientRect();
+                    if ($cssX >= r.left && $cssX <= r.right && $cssY >= r.top && $cssY <= r.bottom) {
+                      const src = innerImg.currentSrc || innerImg.src || '';
+                      if (src) {
+                        return JSON.stringify({ kind: 'image', url: src, mimeType: 'image/*', posterUrl: '', label: 'Photo' });
+                      }
+                    }
+                  }
+                }
+              } catch {}
+              return '';
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script) { rawResult ->
+            val unquoted = parseJsStringResult(rawResult)
+            if (unquoted.isBlank()) return@evaluateJavascript
+            val json = runCatching { JSONObject(unquoted) }.getOrNull() ?: return@evaluateJavascript
+            val mediaUrl = json.optString("url").trim()
+            if (mediaUrl.isBlank()) return@evaluateJavascript
+            showSingleMediaActionDialog(
+                BrowserMediaCandidate(
+                    kind = json.optString("kind", "image"),
+                    url = mediaUrl,
+                    mimeType = json.optString("mimeType", "image/*"),
+                    label = json.optString("label", "Media"),
+                    posterUrl = json.optString("posterUrl", "")
+                )
+            )
+        }
+        return false
+    }
+
+    private fun showSingleMediaActionDialog(candidate: BrowserMediaCandidate) {
+        val kindLabel = if (candidate.kind == "video") "video" else "photo"
+        val items = mutableListOf("Share $kindLabel to Chat")
+        val canCopyUrl = candidate.url.startsWith("http://") || candidate.url.startsWith("https://")
+        if (canCopyUrl) items.add("Copy $kindLabel link")
+
+        AlertDialog.Builder(this)
+            .setTitle("Share from Browser")
+            .setItems(items.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> startSharingMediaCandidate(candidate)
+                    1 -> if (canCopyUrl) {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Media URL", candidate.url))
+                        Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openMediaSharePicker() {
+        if (isPreparingShare) {
+            Toast.makeText(this, "Preparing media...", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val script = """
+            (() => {
+              const out = [];
+              const seen = new Set();
+              const vw = window.innerWidth || 360;
+              const vh = window.innerHeight || 640;
+              const add = (kind, url, mimeType, label, posterUrl, score) => {
+                const clean = String(url || '').trim();
+                if (!clean || clean.startsWith('javascript:') || seen.has(clean)) return;
+                seen.add(clean);
+                out.push({ kind, url: clean, mimeType, label, posterUrl: posterUrl || '', score });
+              };
+              const inViewScore = (rect) => {
+                if (!rect || rect.width < 40 || rect.height < 40) return -1;
+                const overlapX = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+                const overlapY = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+                const visibleArea = overlapX * overlapY;
+                return visibleArea > 0 ? visibleArea : (rect.width * rect.height) * 0.1;
+              };
+              const videos = Array.from(document.querySelectorAll('video'));
+              videos.forEach((v, idx) => {
+                const src = v.currentSrc || v.src || v.querySelector('source')?.src || '';
+                const poster = v.poster || '';
+                const rect = v.getBoundingClientRect();
+                const score = inViewScore(rect) + (v.paused ? 50000 : 250000);
+                if (src) {
+                  const status = v.paused ? 'Video' : 'Playing video';
+                  add('video', src, 'video/*', `${'$'}{status} ${'$'}{idx + 1}`, poster, score);
+                } else if (poster) {
+                  add('image', poster, 'image/jpeg', `Video thumbnail ${'$'}{idx + 1}`, '', score * 0.5);
+                }
+              });
+              const pickBestImgUrl = (img) => {
+                const srcset = (img.getAttribute('srcset') || '').trim();
+                if (srcset) {
+                  const parts = srcset.split(',').map((s) => s.trim().split(/\s+/)).filter((p) => p[0]);
+                  if (parts.length) return parts[parts.length - 1][0];
+                }
+                return img.currentSrc || img.src || '';
+              };
+              const imgs = Array.from(document.querySelectorAll('img'));
+              imgs.forEach((img) => {
+                const rect = img.getBoundingClientRect();
+                const nw = img.naturalWidth || 0;
+                const nh = img.naturalHeight || 0;
+                if ((nw > 0 && nw < 100) || (nh > 0 && nh < 100)) return;
+                if (rect.width < 80 || rect.height < 80) return;
+                const url = pickBestImgUrl(img);
+                const alt = (img.alt || '').trim().slice(0, 28);
+                const dims = nw && nh ? ` (${'$'}{nw}×${'$'}{nh})` : '';
+                const label = alt ? `Photo: ${'$'}{alt}${'$'}{dims}` : `Photo${'$'}{dims}`;
+                add('image', url, 'image/*', label, '', inViewScore(rect));
+              });
+              const ogVideo = document.querySelector('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"]')?.content;
+              if (ogVideo) add('video', ogVideo, 'video/mp4', 'Page video', '', 1000);
+              const ogImg = document.querySelector('meta[property="og:image"], meta[property="og:image:secure_url"]')?.content;
+              if (ogImg) add('image', ogImg, 'image/jpeg', 'Page preview image', '', 500);
+              out.sort((a, b) => b.score - a.score);
+              return JSON.stringify(out.slice(0, 10));
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script) { rawResult ->
+            val unquoted = parseJsStringResult(rawResult)
+            val candidates = mutableListOf<BrowserMediaCandidate>()
+            if (unquoted.isNotBlank()) {
+                val arr = runCatching { JSONArray(unquoted) }.getOrNull()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val url = obj.optString("url").trim()
+                        if (url.isNotBlank()) {
+                            candidates.add(
+                                BrowserMediaCandidate(
+                                    kind = obj.optString("kind", "image"),
+                                    url = url,
+                                    mimeType = obj.optString("mimeType", "image/*"),
+                                    label = obj.optString("label", "Media ${i + 1}"),
+                                    posterUrl = obj.optString("posterUrl", "")
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            presentMediaChoices(candidates)
+        }
+    }
+
+    private fun presentMediaChoices(candidates: List<BrowserMediaCandidate>) {
+        if (candidates.isEmpty()) {
+            promptLinkFallback("No downloadable photo or video was detected on this screen. Share the current page link to Chat?")
+            return
+        }
+        val labels = candidates.map { item ->
+            val icon = if (item.kind == "video") "🎬" else "🖼"
+            "$icon ${item.label}"
+        }.toMutableList()
+        labels.add("🔗 Share current page link")
+
+        AlertDialog.Builder(this)
+            .setTitle("Share to Chat")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which < candidates.size) {
+                    startSharingMediaCandidate(candidates[which])
+                } else {
+                    returnSharedLinkToChat()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptLinkFallback(message: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Share to Chat")
+            .setMessage(message)
+            .setPositiveButton("Share Link") { _, _ -> returnSharedLinkToChat() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun returnSharedLinkToChat() {
+        val title = webView.title?.trim().orEmpty()
+        val text = if (title.isNotBlank() && title != currentPageUrl) {
+            "$title\n$currentPageUrl"
+        } else {
+            currentPageUrl
+        }
+        setResult(
+            Activity.RESULT_OK,
+            Intent().apply {
+                putExtra(EXTRA_SHARED_TEXT, text)
+                putExtra(EXTRA_SHARED_SOURCE_URL, currentPageUrl)
+            }
+        )
+        finish()
+    }
+
+    private fun startSharingMediaCandidate(candidate: BrowserMediaCandidate) {
+        isPreparingShare = true
+        Toast.makeText(this, "Preparing ${if (candidate.kind == "video") "video" else "photo"} for Chat...", Toast.LENGTH_SHORT).show()
+        val url = candidate.url.trim()
+        if (url.startsWith("data:", ignoreCase = true)) {
+            mediaExecutor.execute {
+                decodeDataUrlAndReturnMedia(url, candidate.mimeType, candidate.kind)
+            }
+            return
+        }
+        if (url.startsWith("blob:", ignoreCase = true)) {
+            val requestId = UUID.randomUUID().toString()
+            pendingBlobRequests[requestId] = candidate
+            val quotedId = JSONObject.quote(requestId)
+            val quotedUrl = JSONObject.quote(url)
+            val fetchBlobScript = """
+                (async () => {
+                  try {
+                    const res = await fetch($quotedUrl);
+                    const blob = await res.blob();
+                    if (blob.size > 25 * 1024 * 1024) {
+                      window.__MetagramBrowserMedia?.onBlobMediaData($quotedId, '', '');
+                      return;
+                    }
+                    const reader = new FileReader();
+                    reader.onloadend = () => {
+                      window.__MetagramBrowserMedia?.onBlobMediaData($quotedId, String(reader.result || ''), blob.type || '');
+                    };
+                    reader.onerror = () => {
+                      window.__MetagramBrowserMedia?.onBlobMediaData($quotedId, '', '');
+                    };
+                    reader.readAsDataURL(blob);
+                  } catch {
+                    window.__MetagramBrowserMedia?.onBlobMediaData($quotedId, '', '');
+                  }
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(fetchBlobScript, null)
+            return
+        }
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            val ua = webView.settings.userAgentString ?: mobileUserAgent
+            val referer = currentPageUrl
+            mediaExecutor.execute {
+                downloadAndReturnMedia(url, ua, referer, candidate)
+            }
+            return
+        }
+        isPreparingShare = false
+        promptLinkFallback("Unsupported media format. Share the page link to Chat instead?")
+    }
+
+    private fun downloadAndReturnMedia(
+        rawUrl: String,
+        userAgent: String,
+        referer: String,
+        candidate: BrowserMediaCandidate
+    ) {
+        try {
+            var current = if (rawUrl.startsWith("http://")) rawUrl.replaceFirst("http://", "https://") else rawUrl
+            var connection: HttpURLConnection? = null
+            var redirects = 0
+            while (redirects < 5) {
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", userAgent)
+                    if (referer.startsWith("http")) setRequestProperty("Referer", referer)
+                    val cookies = CookieManager.getInstance().getCookie(current)
+                    if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")?.trim().orEmpty()
+                    conn.disconnect()
+                    if (location.isBlank()) throw IllegalStateException("Empty redirect")
+                    current = URL(URL(current), location).toString()
+                    if (current.startsWith("http://")) {
+                        current = current.replaceFirst("http://", "https://")
+                    }
+                    redirects++
+                    continue
+                }
+                connection = conn
+                break
+            }
+
+            val conn = connection ?: throw IllegalStateException("Connection failed")
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                throw IllegalStateException("HTTP ${conn.responseCode}")
+            }
+
+            val headerMime = conn.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+            val (kind, ext, resolvedMime) = inferMediaKindAndExtension(
+                contentType = headerMime.ifBlank { candidate.mimeType },
+                url = current,
+                fallbackKind = candidate.kind
+            )
+            if (!resolvedMime.startsWith("image/") && !resolvedMime.startsWith("video/")) {
+                conn.disconnect()
+                throw IllegalStateException("Not an image or video ($resolvedMime)")
+            }
+
+            val dir = prepareSharedMediaCacheDir()
+            val fileName = deriveMediaFileName(current, ext, kind)
+            val outFile = File(dir, "${UUID.randomUUID()}_$fileName")
+            val maxBytes = 100L * 1024L * 1024L
+            var totalBytes = 0L
+            conn.inputStream.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        totalBytes += read
+                        if (totalBytes > maxBytes) {
+                            throw IllegalStateException("Media exceeds 100 MB limit")
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+            conn.disconnect()
+            if (totalBytes == 0L) {
+                outFile.delete()
+                throw IllegalStateException("Empty file")
+            }
+            deliverSharedMediaResult(outFile, fileName, resolvedMime, kind)
+        } catch (_: Exception) {
+            runOnUiThread {
+                isPreparingShare = false
+                if (candidate.posterUrl.startsWith("http") && candidate.posterUrl != rawUrl) {
+                    startSharingMediaCandidate(
+                        BrowserMediaCandidate(
+                            kind = "image",
+                            url = candidate.posterUrl,
+                            mimeType = "image/jpeg",
+                            label = "Video thumbnail"
+                        )
+                    )
+                } else {
+                    promptLinkFallback("Could not download this media directly. Share page link to Chat instead?")
+                }
+            }
+        }
+    }
+
+    private fun decodeDataUrlAndReturnMedia(dataUrl: String, fallbackMime: String, fallbackKind: String) {
+        try {
+            val commaIdx = dataUrl.indexOf(',')
+            if (commaIdx <= 5) throw IllegalArgumentException("Invalid data URL")
+            val header = dataUrl.substring(5, commaIdx)
+            val mime = header.substringBefore(';').trim().lowercase().ifBlank { fallbackMime }
+            val isBase64 = header.contains(";base64", ignoreCase = true)
+            val payload = dataUrl.substring(commaIdx + 1)
+            val bytes = if (isBase64) Base64.decode(payload, Base64.DEFAULT) else payload.toByteArray()
+            if (bytes.isEmpty()) throw IllegalStateException("Empty media")
+            val (kind, ext, resolvedMime) = inferMediaKindAndExtension(mime, "", fallbackKind)
+            val dir = prepareSharedMediaCacheDir()
+            val fileName = "${kind}_${System.currentTimeMillis()}.$ext"
+            val outFile = File(dir, "${UUID.randomUUID()}_$fileName")
+            FileOutputStream(outFile).use { it.write(bytes) }
+            deliverSharedMediaResult(outFile, fileName, resolvedMime, kind)
+        } catch (_: Exception) {
+            runOnUiThread {
+                isPreparingShare = false
+                promptLinkFallback("Could not read this media directly. Share page link to Chat instead?")
+            }
+        }
+    }
+
+    private fun prepareSharedMediaCacheDir(): File {
+        val dir = File(cacheDir, "shared_browser_media")
+        if (!dir.exists()) dir.mkdirs()
+        val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+        dir.listFiles()?.forEach { file ->
+            if (file.lastModified() < cutoff) {
+                file.delete()
+            }
+        }
+        return dir
+    }
+
+    private fun deriveMediaFileName(url: String, ext: String, kind: String): String {
+        val guessed = URLUtil.guessFileName(url, null, null)
+            .substringBefore('?')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val hasValidExt = guessed.contains('.') && guessed.substringAfterLast('.').length in 2..5
+        return if (hasValidExt && guessed != "downloadfile.bin") {
+            guessed
+        } else {
+            "${kind}_${System.currentTimeMillis()}.$ext"
+        }
+    }
+
+    private fun deliverSharedMediaResult(file: File, fileName: String, mimeType: String, kind: String) {
+        runOnUiThread {
+            isPreparingShare = false
+            setResult(
+                Activity.RESULT_OK,
+                Intent().apply {
+                    putExtra(EXTRA_SHARED_MEDIA_PATH, file.absolutePath)
+                    putExtra(EXTRA_SHARED_MEDIA_NAME, fileName)
+                    putExtra(EXTRA_SHARED_MEDIA_MIME, mimeType)
+                    putExtra(EXTRA_SHARED_MEDIA_KIND, kind)
+                    putExtra(EXTRA_SHARED_SOURCE_URL, currentPageUrl)
+                }
+            )
+            finish()
+        }
+    }
+
+    private fun parseJsStringResult(raw: String?): String {
+        if (raw.isNullOrBlank() || raw == "null") return ""
+        return runCatching {
+            JSONObject("{\"v\":$raw}").optString("v", "")
+        }.getOrDefault("")
     }
 
     private fun syncOmniboxDisplayText() {
@@ -747,20 +1428,35 @@ class InAppBrowserActivity : AppCompatActivity() {
 
     private fun showBrowserMenu(anchor: View) {
         val menu = PopupMenu(this, anchor)
-        menu.menu.add(0, MENU_HOME, 0, "Home (Google)")
+        menu.menu.add(0, MENU_SHARE_TO_CHAT, 0, "Share photo / video to Chat")
+        menu.menu.add(0, MENU_SNAPCHAT, 1, "Open Snapchat")
+        menu.menu.add(0, MENU_INSTAGRAM, 2, "Open Instagram")
+        menu.menu.add(0, MENU_HOME, 3, "Home (Google)")
         if (verifiedEmail.isNotBlank()) {
-            menu.menu.add(0, MENU_SIGN_IN_EMAIL, 1, "Sign in ($verifiedEmail)")
+            menu.menu.add(0, MENU_SIGN_IN_EMAIL, 4, "Sign in ($verifiedEmail)")
         }
-        val desktopItem = menu.menu.add(0, MENU_DESKTOP, 2, "Desktop site")
+        val desktopItem = menu.menu.add(0, MENU_DESKTOP, 5, "Desktop site")
         desktopItem.isCheckable = true
         desktopItem.isChecked = desktopMode
-        menu.menu.add(0, MENU_SHARE, 3, "Share link")
-        menu.menu.add(0, MENU_COPY, 4, "Copy link")
-        menu.menu.add(0, MENU_EXTERNAL, 5, "Open in Chrome")
-        menu.menu.add(0, MENU_CLEAR_CACHE, 6, "Clear cache")
+        menu.menu.add(0, MENU_SHARE, 6, "Share link externally")
+        menu.menu.add(0, MENU_COPY, 7, "Copy link")
+        menu.menu.add(0, MENU_EXTERNAL, 8, "Open in Chrome")
+        menu.menu.add(0, MENU_CLEAR_CACHE, 9, "Clear cache")
 
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
+                MENU_SHARE_TO_CHAT -> {
+                    openMediaSharePicker()
+                    true
+                }
+                MENU_SNAPCHAT -> {
+                    loadAddress(SNAPCHAT_URL)
+                    true
+                }
+                MENU_INSTAGRAM -> {
+                    loadAddress(INSTAGRAM_URL)
+                    true
+                }
                 MENU_HOME -> {
                     loadAddress(
                         applyVerifiedEmailToGoogleUrl(
@@ -777,7 +1473,7 @@ class InAppBrowserActivity : AppCompatActivity() {
                 }
                 MENU_DESKTOP -> {
                     desktopMode = !desktopMode
-                    webView.settings.userAgentString = if (desktopMode) desktopUserAgent else mobileUserAgent
+                    applyUserAgentForUrl(currentPageUrl)
                     webView.reload()
                     true
                 }
@@ -859,6 +1555,8 @@ class InAppBrowserActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingBlobRequests.clear()
+        mediaExecutor.shutdownNow()
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         webView.stopLoading()
@@ -870,7 +1568,17 @@ class InAppBrowserActivity : AppCompatActivity() {
         const val EXTRA_URL = "extra_url"
         const val EXTRA_THEME = "extra_theme"
         const val EXTRA_USER_EMAIL = "extra_user_email"
+        const val EXTRA_SHARED_MEDIA_PATH = "extra_shared_media_path"
+        const val EXTRA_SHARED_MEDIA_NAME = "extra_shared_media_name"
+        const val EXTRA_SHARED_MEDIA_MIME = "extra_shared_media_mime"
+        const val EXTRA_SHARED_MEDIA_KIND = "extra_shared_media_kind"
+        const val EXTRA_SHARED_TEXT = "extra_shared_text"
+        const val EXTRA_SHARED_SOURCE_URL = "extra_shared_source_url"
+
         const val DEFAULT_HOME_URL = "https://www.google.com"
+        const val SNAPCHAT_URL = "https://web.snapchat.com"
+        const val INSTAGRAM_URL = "https://www.instagram.com"
+        const val YOUTUBE_URL = "https://m.youtube.com"
 
         private const val MENU_HOME = 1
         private const val MENU_SIGN_IN_EMAIL = 2
@@ -879,6 +1587,60 @@ class InAppBrowserActivity : AppCompatActivity() {
         private const val MENU_COPY = 5
         private const val MENU_EXTERNAL = 6
         private const val MENU_CLEAR_CACHE = 7
+        private const val MENU_SNAPCHAT = 8
+        private const val MENU_INSTAGRAM = 9
+        private const val MENU_SHARE_TO_CHAT = 10
+
+        fun shouldUseDesktopUaForHost(host: String): Boolean {
+            val clean = host.trim().lowercase()
+            return clean == "web.snapchat.com" || clean.endsWith(".web.snapchat.com")
+        }
+
+        fun inferMediaKindAndExtension(
+            contentType: String,
+            url: String,
+            fallbackKind: String = "image"
+        ): Triple<String, String, String> {
+            val cleanMime = contentType.substringBefore(';').trim().lowercase()
+            val cleanUrl = url.substringBefore('?').substringBefore('#').lowercase()
+            val urlExt = cleanUrl.substringAfterLast('.', "")
+            if (cleanMime.startsWith("video/")) {
+                val ext = when {
+                    cleanMime == "video/mp4" -> "mp4"
+                    cleanMime == "video/webm" -> "webm"
+                    cleanMime == "video/quicktime" -> "mov"
+                    cleanMime == "video/x-m4v" -> "m4v"
+                    cleanMime == "video/x-matroska" -> "mkv"
+                    urlExt in setOf("mp4", "webm", "mov", "m4v", "mkv") -> urlExt
+                    else -> "mp4"
+                }
+                return Triple("video", ext, if (cleanMime == "video/*") "video/$ext" else cleanMime)
+            }
+            if (cleanMime.startsWith("image/")) {
+                val ext = when {
+                    cleanMime == "image/jpeg" || cleanMime == "image/jpg" -> "jpg"
+                    cleanMime == "image/png" -> "png"
+                    cleanMime == "image/webp" -> "webp"
+                    cleanMime == "image/gif" -> "gif"
+                    cleanMime == "image/svg+xml" -> "svg"
+                    urlExt in setOf("jpg", "jpeg", "png", "webp", "gif") -> urlExt
+                    else -> "jpg"
+                }
+                return Triple("image", ext, if (cleanMime == "image/*") "image/${if (ext == "jpg") "jpeg" else ext}" else cleanMime)
+            }
+            if (urlExt in setOf("mp4", "webm", "mov", "m4v")) {
+                val mime = if (urlExt == "webm") "video/webm" else if (urlExt == "mov") "video/quicktime" else "video/mp4"
+                return Triple("video", urlExt, mime)
+            }
+            if (urlExt in setOf("jpg", "jpeg", "png", "webp", "gif")) {
+                val mime = if (urlExt == "jpg" || urlExt == "jpeg") "image/jpeg" else "image/$urlExt"
+                return Triple("image", urlExt, mime)
+            }
+            val kind = if (fallbackKind == "video") "video" else "image"
+            val ext = if (kind == "video") "mp4" else "jpg"
+            val mime = if (kind == "video") "video/mp4" else "image/jpeg"
+            return Triple(kind, ext, mime)
+        }
 
         fun resolveAddressInput(rawInput: String): String {
             val trimmed = rawInput.trim()

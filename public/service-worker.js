@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v169-browser-verified-email";
+const CACHE_VERSION = "calculator-pwa-v170-browser-social-share";
 const APP_SHELL = [
   "/",
   "/offline.html",
@@ -57,7 +57,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (url.pathname.startsWith("/uploads/")) {
+  if (url.pathname.startsWith("/uploads/") || url.pathname.startsWith("/__native_shared_media__/")) {
     event.respondWith(fetch(request));
     return;
   }

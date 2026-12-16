@@ -68,9 +68,19 @@ import com.google.android.material.snackbar.Snackbar
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
+
+    private data class SharedBrowserMediaItem(
+        val file: File,
+        val fileName: String,
+        val mimeType: String,
+        val kind: String
+    )
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webViewContainer: FrameLayout
@@ -125,6 +135,8 @@ class MainActivity : AppCompatActivity() {
     private var requestedNotificationPermissionThisSession = false
     private var callSyncReceiverRegistered = false
     private lateinit var backPressedCallback: OnBackPressedCallback
+    private val pendingNativeSharedMedia = ConcurrentHashMap<String, SharedBrowserMediaItem>()
+    private var pendingBrowserSharePayload: JSONObject? = null
 
     private val callSyncReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -319,6 +331,47 @@ class MainActivity : AppCompatActivity() {
             setWebNativeOverlayOpen(false)
             sendContactsResult("error", message = "Contacts permission was denied.")
             handlePermissionDenied(listOf(Manifest.permission.READ_CONTACTS))
+        }
+    }
+
+    private val inAppBrowserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        setWebNativeOverlayOpen(false)
+        if (result.resultCode != RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val mediaPath = data.getStringExtra(InAppBrowserActivity.EXTRA_SHARED_MEDIA_PATH).orEmpty()
+        val mediaName = data.getStringExtra(InAppBrowserActivity.EXTRA_SHARED_MEDIA_NAME).orEmpty()
+        val mediaMime = data.getStringExtra(InAppBrowserActivity.EXTRA_SHARED_MEDIA_MIME).orEmpty()
+        val mediaKind = data.getStringExtra(InAppBrowserActivity.EXTRA_SHARED_MEDIA_KIND).orEmpty()
+        val sharedText = data.getStringExtra(InAppBrowserActivity.EXTRA_SHARED_TEXT).orEmpty()
+        val sourceUrl = data.getStringExtra(InAppBrowserActivity.EXTRA_SHARED_SOURCE_URL).orEmpty()
+
+        val payload = JSONObject()
+        if (mediaPath.isNotBlank()) {
+            val file = File(mediaPath)
+            if (file.exists() && file.length() > 0L) {
+                val token = UUID.randomUUID().toString()
+                pendingNativeSharedMedia[token] = SharedBrowserMediaItem(
+                    file = file,
+                    fileName = mediaName.ifBlank { file.name },
+                    mimeType = mediaMime.ifBlank { "application/octet-stream" },
+                    kind = mediaKind.ifBlank { "image" }
+                )
+                payload.put("mediaFetchUrl", "/__native_shared_media__/$token")
+                payload.put("fileName", mediaName.ifBlank { file.name })
+                payload.put("mimeType", mediaMime.ifBlank { "application/octet-stream" })
+                payload.put("kind", mediaKind.ifBlank { "image" })
+            }
+        }
+        if (sharedText.isNotBlank()) {
+            payload.put("text", sharedText)
+        }
+        if (sourceUrl.isNotBlank()) {
+            payload.put("sourceUrl", sourceUrl)
+        }
+        if (payload.has("mediaFetchUrl") || payload.has("text")) {
+            dispatchBrowserShareToWebView(payload)
         }
     }
 
@@ -777,6 +830,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun createMainWebViewClient(): WebViewClientCompat {
         return object : WebViewClientCompat() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val uri = request?.url
+                val path = uri?.path.orEmpty()
+                if (uri != null &&
+                    MetagramUrlPolicy.isAllowedProductionUri(uri) &&
+                    path.startsWith(NATIVE_SHARED_MEDIA_PATH_PREFIX)
+                ) {
+                    val token = path.removePrefix(NATIVE_SHARED_MEDIA_PATH_PREFIX)
+                    val item = pendingNativeSharedMedia[token]
+                    if (item != null && item.file.exists()) {
+                        return runCatching {
+                            WebResourceResponse(
+                                item.mimeType,
+                                null,
+                                200,
+                                "OK",
+                                mapOf(
+                                    "Cache-Control" to "no-store",
+                                    "X-Content-Type-Options" to "nosniff"
+                                ),
+                                FileInputStream(item.file)
+                            )
+                        }.getOrNull()
+                    }
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url ?: return true
                 if (MetagramUrlPolicy.isAllowedProductionUri(uri)) {
@@ -2123,6 +2207,37 @@ class MainActivity : AppCompatActivity() {
         syncSystemBarsWithWebTheme(webView)
         updateBackNavigationState()
         requestNotificationPermissionIfNeeded(interactive = false)
+        flushPendingBrowserShare()
+    }
+
+    private fun dispatchBrowserShareToWebView(payload: JSONObject) {
+        pendingBrowserSharePayload = payload
+        if (hasInitialLoadFinished && !isCalculatorLocked) {
+            flushPendingBrowserShare()
+        }
+    }
+
+    private fun flushPendingBrowserShare() {
+        val payload = pendingBrowserSharePayload ?: return
+        val active = webView ?: return
+        if (!hasInitialLoadFinished || isCalculatorLocked || !isWebViewOnProductionPage(active)) return
+        val quoted = JSONObject.quote(payload.toString())
+        active.evaluateJavascript(
+            """
+                (() => {
+                  try {
+                    if (typeof window.__metagramReceiveBrowserMediaShare === 'function') {
+                      return window.__metagramReceiveBrowserMediaShare(JSON.parse($quoted)) ? 'ok' : 'deferred';
+                    }
+                  } catch {}
+                  return 'deferred';
+                })();
+            """.trimIndent()
+        ) { result ->
+            if (result != null && result.contains("ok")) {
+                pendingBrowserSharePayload = null
+            }
+        }
     }
 
     private fun lockToNativeCalculator() {
@@ -2385,7 +2500,7 @@ class MainActivity : AppCompatActivity() {
                     CookieManager.getInstance().flush()
                     setWebNativeOverlayOpen(true)
                     try {
-                        startActivity(
+                        inAppBrowserLauncher.launch(
                             Intent(this, InAppBrowserActivity::class.java).apply {
                                 putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl)
                                 putExtra(InAppBrowserActivity.EXTRA_THEME, theme)
@@ -2598,6 +2713,8 @@ class MainActivity : AppCompatActivity() {
         cancelFileChooser()
         pendingWebPermissionRequest?.deny()
         pendingWebPermissionRequest = null
+        pendingNativeSharedMedia.clear()
+        pendingBrowserSharePayload = null
         destroyCurrentWebView()
         transparentVideoPoster?.recycle()
         transparentVideoPoster = null
@@ -2613,6 +2730,7 @@ class MainActivity : AppCompatActivity() {
         private const val SPLASH_HARD_TIMEOUT_MS = 25000L
         private const val READINESS_RETRY_DELAY_MS = 400L
         private const val MAX_READINESS_RETRIES = 4
+        private const val NATIVE_SHARED_MEDIA_PATH_PREFIX = "/__native_shared_media__/"
         private val EXTENSION_MIME_FALLBACKS = mapOf(
             "mp3" to "audio/mpeg",
             "m4a" to "audio/mp4",
