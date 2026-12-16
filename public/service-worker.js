@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v159-android-parity";
+const CACHE_VERSION = "calculator-pwa-v163-calls-sync";
 const APP_SHELL = [
   "/",
   "/offline.html",
@@ -148,9 +148,17 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = event.notification.data || {};
-  const targetUrl = data.conversationId
-    ? `/?conversationId=${encodeURIComponent(data.conversationId)}`
-    : "/";
+  let targetUrl = "/";
+  if (data.conversationId) {
+    const params = new URLSearchParams({ conversationId: data.conversationId });
+    if (data.incomingCall && data.fromUserId) {
+      params.set("incomingCall", "1");
+      params.set("fromUserId", data.fromUserId);
+      if (data.fromName) params.set("fromName", data.fromName);
+      if (data.callType) params.set("callType", data.callType);
+    }
+    targetUrl = `/?${params.toString()}`;
+  }
   event.waitUntil(
     clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {

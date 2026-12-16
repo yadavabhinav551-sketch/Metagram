@@ -3624,6 +3624,12 @@ input:focus, select:focus {
   border: 1px solid var(--wa-line);
 }
 
+.wa-call-circle-btn.active {
+  background: var(--wa-emerald);
+  color: #ffffff;
+  border-color: var(--wa-emerald);
+}
+
 .wa-call-circle-btn.end-call {
   background: var(--wa-danger);
   color: #ffffff;

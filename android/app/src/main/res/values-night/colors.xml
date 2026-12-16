@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="metagram_emerald">#00A884</color>
+    <color name="metagram_emerald_bright">#00B890</color>
+    <color name="metagram_emerald_dark">#00765E</color>
+    <color name="surface_background">#000000</color>
+    <color name="surface_card">#1C1C1E</color>
+    <color name="text_primary">#E9EDEF</color>
+    <color name="text_secondary">#8696A0</color>
+    <color name="status_bar">#000000</color>
+    <color name="navigation_bar">#000000</color>
+    <color name="splash_background">#000000</color>
+    <color name="ic_launcher_background">#1C1C1E</color>
+</resources>

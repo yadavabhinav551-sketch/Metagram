@@ -517,6 +517,10 @@ async function ensureDefaultAdmin() {
   }
 }
 
+let pendingSaveTimer = null;
+let saveInFlight = Promise.resolve();
+let saveQueuedAgain = false;
+
 await ensureDefaultAdmin();
 async function restoreMigratedDefaultAdminPassword() {
   if (
@@ -537,32 +541,94 @@ async function restoreMigratedDefaultAdminPassword() {
 await restoreMigratedDefaultAdminPassword();
 const privacyUnlockAttempts = new Map();
 
-function saveDb() {
-  if (stateCollection) {
-    stateCollection
-      .replaceOne({ key: "main" }, { key: "main", ...db }, { upsert: true })
-      .catch((error) => console.error("App MongoDB save failed:", error));
-  } else {
-    fs.writeFileSync(dbFile, JSON.stringify(db, null, 2));
-  }
+function serializeDbSnapshot() {
+  return JSON.stringify(db, null, 2);
+}
 
+async function writeDbFileAsync(serialized) {
+  const tempFile = `${dbFile}.tmp`;
+  await fs.promises.writeFile(tempFile, serialized);
+  await fs.promises.rename(tempFile, dbFile);
+}
+
+async function flushDbWriteOnce() {
+  if (stateCollection) {
+    await stateCollection.replaceOne({ key: "main" }, { key: "main", ...db }, { upsert: true });
+  } else {
+    await writeDbFileAsync(serializeDbSnapshot());
+  }
   if (adminStateCollection) {
-    adminStateCollection
-      .replaceOne({ key: "main" }, { key: "main", admin: db.admin }, { upsert: true })
-      .catch((error) => console.error("Admin MongoDB save failed:", error));
+    await adminStateCollection.replaceOne({ key: "main" }, { key: "main", admin: db.admin }, { upsert: true });
+  }
+}
+
+function triggerAsyncDbFlush() {
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  saveQueuedAgain = true;
+  if (saveInFlight && saveInFlight._draining) return saveInFlight;
+  const drain = (async () => {
+    while (saveQueuedAgain) {
+      saveQueuedAgain = false;
+      try {
+        await flushDbWriteOnce();
+      } catch (error) {
+        console.error("Background DB save failed:", error);
+      }
+    }
+  })();
+  drain._draining = true;
+  saveInFlight = drain.finally(() => {
+    drain._draining = false;
+  });
+  return saveInFlight;
+}
+
+function saveDb() {
+  if (pendingSaveTimer) return;
+  pendingSaveTimer = setTimeout(() => {
+    pendingSaveTimer = null;
+    triggerAsyncDbFlush();
+  }, 45);
+  pendingSaveTimer.unref?.();
+}
+
+function flushDbSyncForShutdown() {
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  if (!stateCollection) {
+    try {
+      fs.writeFileSync(dbFile, serializeDbSnapshot());
+    } catch (error) {
+      console.error("Shutdown DB sync save failed:", error);
+    }
   }
 }
 
 async function saveAppDbAndWait() {
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  await saveInFlight.catch(() => {});
   const appState = { key: "main", ...db };
   if (stateCollection) {
     await stateCollection.replaceOne({ key: "main" }, appState, { upsert: true });
   } else {
-    fs.writeFileSync(dbFile, JSON.stringify(db, null, 2));
+    await writeDbFileAsync(serializeDbSnapshot());
   }
 }
 
 async function saveDbAndWait() {
+  if (pendingSaveTimer) {
+    clearTimeout(pendingSaveTimer);
+    pendingSaveTimer = null;
+  }
+  await saveInFlight.catch(() => {});
   if (adminStateCollection) {
     await adminStateCollection.replaceOne(
       { key: "main" },
@@ -667,12 +733,84 @@ function unregisterFcmToken(userId, { token = "", deviceId = "" } = {}) {
   return removed;
 }
 
+const notificationStreams = new Map();
+const recentNotificationEvents = new Map();
+let notificationEventSeq = 0;
+const NOTIFICATION_EVENT_TTL_MS = 10 * 60 * 1000;
+const MAX_RECENT_NOTIFICATION_EVENTS = 30;
+
+function closeNotificationStreamsForUser(userId) {
+  if (!userId) return;
+  recentNotificationEvents.delete(userId);
+  const streams = notificationStreams.get(userId);
+  if (!streams) return;
+  for (const res of [...streams]) {
+    try {
+      res.end();
+    } catch {
+      // ignore closed stream
+    }
+  }
+  notificationStreams.delete(userId);
+}
+
+function pruneRecentNotificationEvents(userId, now = Date.now()) {
+  const list = recentNotificationEvents.get(userId);
+  if (!Array.isArray(list) || !list.length) return [];
+  const filtered = list
+    .filter((item) => item && now - Number(item.timestamp || 0) <= NOTIFICATION_EVENT_TTL_MS)
+    .slice(-MAX_RECENT_NOTIFICATION_EVENTS);
+  if (filtered.length) recentNotificationEvents.set(userId, filtered);
+  else recentNotificationEvents.delete(userId);
+  return filtered;
+}
+
+function getPendingNotificationEvents(userId, sinceMs = 0) {
+  const list = pruneRecentNotificationEvents(userId);
+  const cutoff = Number.isFinite(sinceMs) && sinceMs > 0 ? sinceMs : 0;
+  return list.filter((item) => Number(item.timestamp || 0) > cutoff);
+}
+
+function emitNotificationToUserStreams(userId, data) {
+  if (!userId) return null;
+  const now = Date.now();
+  const normalized = fcmService.normalizeFcmData(data);
+  if (!normalized.timestamp) normalized.timestamp = String(now);
+  const eventTimestamp = Number(normalized.timestamp) || now;
+  const eventId = `${eventTimestamp}-${++notificationEventSeq}`;
+  const eventPayload = {
+    eventId,
+    timestamp: eventTimestamp,
+    ...normalized
+  };
+
+  const existing = pruneRecentNotificationEvents(userId, now);
+  existing.push({ eventId, timestamp: eventTimestamp, data: eventPayload });
+  recentNotificationEvents.set(userId, existing.slice(-MAX_RECENT_NOTIFICATION_EVENTS));
+
+  const streams = notificationStreams.get(userId);
+  if (streams && streams.size > 0) {
+    const frame = `id: ${eventId}\nevent: notification\ndata: ${JSON.stringify(eventPayload)}\n\n`;
+    for (const res of [...streams]) {
+      try {
+        res.write(frame);
+      } catch {
+        streams.delete(res);
+      }
+    }
+    if (streams.size === 0) {
+      notificationStreams.delete(userId);
+    }
+  }
+  return eventPayload;
+}
+
 function getEligibleFcmRecipientIds(
   recipientIds = [],
   conversationId = null,
   { respectMute = true, respectNotificationSetting = true } = {}
 ) {
-  return recipientIds.filter((recipientId) => {
+  return [...new Set(recipientIds.filter(Boolean))].filter((recipientId) => {
     const recipient = db.users.find((user) => user.id === recipientId);
     if (!recipient || recipient.deleted || recipient.blocked || recipient.suspended) return false;
     if (respectNotificationSetting && recipient.notificationEnabled === false) return false;
@@ -684,15 +822,28 @@ function getEligibleFcmRecipientIds(
 async function sendFcmEventToUsers(
   recipientIds,
   data,
-  { conversationId = null, respectMute = true, respectNotificationSetting = true, priority = "high", ttlMs = 24 * 60 * 60 * 1000, collapseKey = undefined } = {}
+  { conversationId = null, respectMute = true, respectNotificationSetting = true, priority = "high", ttlMs = 24 * 60 * 60 * 1000, collapseKey = undefined, webPushPayload = null } = {}
 ) {
-  if (!fcmService.isFcmEnabled()) return { sent: 0, failed: 0, removed: 0 };
   const eligibleIds = getEligibleFcmRecipientIds(recipientIds, conversationId, {
     respectMute,
     respectNotificationSetting
   });
-  if (!eligibleIds.length) return { sent: 0, failed: 0, removed: 0 };
-  return fcmService.sendFcmToUsers({
+  if (!eligibleIds.length) return { sent: 0, failed: 0, removed: 0, streamed: 0 };
+
+  let streamed = 0;
+  for (const recipientId of eligibleIds) {
+    emitNotificationToUserStreams(recipientId, data);
+    streamed += 1;
+  }
+
+  if (webPushPayload) {
+    Promise.allSettled(eligibleIds.map((recipientId) => sendPushNotification(recipientId, webPushPayload)));
+  }
+
+  if (!fcmService.isFcmEnabled()) {
+    return { sent: 0, failed: 0, removed: 0, streamed };
+  }
+  const fcmResult = await fcmService.sendFcmToUsers({
     userIds: eligibleIds,
     db,
     saveDb,
@@ -701,6 +852,7 @@ async function sendFcmEventToUsers(
     ttlMs,
     collapseKey
   });
+  return { ...fcmResult, streamed };
 }
 
 function startMongoKeepalive() {
@@ -873,7 +1025,7 @@ function adminUser(user) {
 }
 
 function signUser(user) {
-  return jwt.sign({ id: user.id, role: "user" }, JWT_SECRET, { expiresIn: "7d" });
+  return jwt.sign({ id: user.id, role: "user" }, JWT_SECRET, { expiresIn: "3650d" });
 }
 
 async function getGoogleSigningKeys(forceRefresh = false) {
@@ -983,7 +1135,7 @@ async function compareAdminPassword(password, admin) {
 }
 
 function signPrivacy(user) {
-  return jwt.sign({ id: user.id, role: "privacy" }, JWT_SECRET, { expiresIn: "12h" });
+  return jwt.sign({ id: user.id, role: "privacy" }, JWT_SECRET, { expiresIn: "30d" });
 }
 
 function validPrivacyCode(code) {
@@ -1317,12 +1469,32 @@ function blockedBetween(userAId, userBId) {
   return Boolean((userA?.blockedUserIds || []).includes(userBId) || (userB?.blockedUserIds || []).includes(userAId));
 }
 
-function hydrateConversation(conversation, user) {
+function buildVisibleMessagesByConversation(conversationIds, userOrId) {
+  const user = typeof userOrId === "string" ? db.users.find((item) => item.id === userOrId) : userOrId;
+  const userId = user?.id || userOrId;
+  const allowedIds = new Set(conversationIds);
+  const grouped = new Map();
+  for (const id of allowedIds) grouped.set(id, []);
+  for (const message of db.messages) {
+    if (!allowedIds.has(message.conversationId)) continue;
+    if (message.adminOnly) continue;
+    if (message.deletedFor?.includes(userId)) continue;
+    if (messageExpiredForUser(message, user)) continue;
+    grouped.get(message.conversationId).push(message);
+  }
+  for (const list of grouped.values()) {
+    list.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  }
+  return grouped;
+}
+
+function hydrateConversation(conversation, user, precomputedMessages = null) {
   ensureUserCollections(user);
   ensureConversationCollections(conversation);
-  const messages = visibleMessages(conversation.id, user);
+  const messages = precomputedMessages || visibleMessages(conversation.id, user);
+  const userById = new Map(db.users.map((item) => [item.id, item]));
   const members = conversation.participants.map((id) => {
-    const member = db.users.find((item) => item.id === id);
+    const member = userById.get(id);
     const contactName = !conversation.groupId && id !== user.id ? user.contactAliases?.[id] || "" : "";
     return { ...publicUser(member), contactName, online: onlineUsers.has(id) };
   });
@@ -1691,7 +1863,12 @@ function buildExportHtml() {
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: "*" } });
+const io = new Server(server, {
+  cors: { origin: "*" },
+  perMessageDeflate: false,
+  pingInterval: 15000,
+  pingTimeout: 10000
+});
 const onlineUsers = new Map();
 
 function markUserOnline(userId, socketId) {
@@ -1781,6 +1958,36 @@ app.get("/healthz", (_req, res) => {
   res.json({ ok: true, uptime: process.uptime() });
 });
 
+function getIceServersConfig() {
+  const defaultStun = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun3.l.google.com:19302" }
+  ];
+  const configured = [];
+  if (process.env.ICE_SERVERS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.ICE_SERVERS_JSON);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && (typeof item.urls === "string" || Array.isArray(item.urls))) {
+            configured.push(item);
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  if (process.env.TURN_URL) {
+    const turnEntry = { urls: process.env.TURN_URL };
+    if (process.env.TURN_USERNAME) turnEntry.username = process.env.TURN_USERNAME;
+    if (process.env.TURN_CREDENTIAL) turnEntry.credential = process.env.TURN_CREDENTIAL;
+    configured.push(turnEntry);
+  }
+  return configured.length ? [...defaultStun, ...configured] : defaultStun;
+}
+
 app.get("/api/app-config", (_req, res) => {
   const updateNotify = db.admin.updateNotify || defaultDb.admin.updateNotify;
   res.json({
@@ -1788,6 +1995,7 @@ app.get("/api/app-config", (_req, res) => {
     emailOtpEnabled: db.admin.emailOtpEnabled !== false,
     signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
     animations: normalizeAnimationSettings(db.admin.animations),
+    iceServers: getIceServersConfig(),
     updateNotify: {
       enabled: Boolean(updateNotify.enabled),
       version: Number(updateNotify.version || 1),
@@ -2388,7 +2596,7 @@ app.post("/api/login", async (req, res) => {
 });
 
 app.get("/api/me", authUser, (req, res) => {
-  res.json({ user: ownUser(req.user) });
+  res.json({ user: ownUser(req.user), token: signUser(req.user) });
 });
 
 app.get("/api/push/vapid-public-key", authUser, (_req, res) => {
@@ -2418,7 +2626,8 @@ app.get("/api/push/fcm/status", authUser, (req, res) => {
   const registeredCount = (db.fcmTokens || []).filter((item) => item.userId === req.user.id).length;
   res.json({
     enabled: status.enabled,
-    registeredCount
+    registeredCount,
+    notificationEnabled: req.user.notificationEnabled !== false
   });
 });
 
@@ -2447,6 +2656,74 @@ app.post("/api/push/fcm/unregister", authUser, (req, res) => {
   }
   const removed = unregisterFcmToken(req.user.id, { token, deviceId });
   res.json({ ok: true, removed });
+});
+
+app.get("/api/notifications/stream", authUser, (req, res) => {
+  if (req.user.notificationEnabled === false) {
+    return res.status(204).end();
+  }
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  }
+
+  let streams = notificationStreams.get(req.user.id);
+  if (!streams) {
+    streams = new Set();
+    notificationStreams.set(req.user.id, streams);
+  }
+  streams.add(res);
+
+  res.write(`: connected\n\n`);
+  res.write(`event: ready\ndata: ${JSON.stringify({
+    serverTime: Date.now(),
+    fcmEnabled: fcmService.isFcmEnabled(),
+    notificationEnabled: true
+  })}\n\n`);
+
+  const rawSince = req.query.since || String(req.headers["last-event-id"] || "").split("-")[0];
+  const sinceMs = Number(rawSince || 0);
+  if (Number.isFinite(sinceMs) && sinceMs > 0) {
+    const missed = getPendingNotificationEvents(req.user.id, sinceMs);
+    for (const item of missed) {
+      res.write(`id: ${item.eventId}\nevent: notification\ndata: ${JSON.stringify(item.data)}\n\n`);
+    }
+  }
+
+  const keepaliveTimer = setInterval(() => {
+    try {
+      res.write(`: ping ${Date.now()}\n\n`);
+    } catch {
+      clearInterval(keepaliveTimer);
+    }
+  }, 25000);
+
+  const cleanup = () => {
+    clearInterval(keepaliveTimer);
+    const current = notificationStreams.get(req.user.id);
+    if (current) {
+      current.delete(res);
+      if (current.size === 0) {
+        notificationStreams.delete(req.user.id);
+      }
+    }
+  };
+  req.on("close", cleanup);
+  res.on("close", cleanup);
+});
+
+app.get("/api/notifications/poll", authUser, (req, res) => {
+  const enabled = req.user.notificationEnabled !== false;
+  const sinceMs = Number(req.query.since || 0);
+  res.json({
+    enabled,
+    fcmEnabled: fcmService.isFcmEnabled(),
+    serverTime: Date.now(),
+    events: enabled ? getPendingNotificationEvents(req.user.id, sinceMs).map((item) => item.data) : []
+  });
 });
 
 app.post("/api/calls/reject", authUser, (req, res) => {
@@ -3032,7 +3309,11 @@ app.patch("/api/me", authUser, requirePrivacyUnlocked, async (req, res) => {
     req.user.statusUpdatedAt = req.user.statusText ? new Date().toISOString() : null;
   }
   if (req.body.notificationEnabled !== undefined) {
-    req.user.notificationEnabled = Boolean(req.body.notificationEnabled);
+    const nextEnabled = Boolean(req.body.notificationEnabled);
+    req.user.notificationEnabled = nextEnabled;
+    if (!nextEnabled) {
+      closeNotificationStreamsForUser(req.user.id);
+    }
   }
   if (Array.isArray(reactionEmojis)) {
     req.user.reactionEmojis = [...new Set(reactionEmojis.map((item) => String(item || "").trim()).filter(Boolean))].slice(0, 12);
@@ -3124,32 +3405,40 @@ app.patch("/api/privacy/settings", authUser, async (req, res) => {
 
 app.post("/api/privacy/unlock", authUser, async (req, res) => {
   const code = String(req.body.code || "").trim();
-  const defaultCode = "638839";
+  const defaultCode = "123456";
 
-  // If user has set a privacy code, check it first
+  // When the user has NOT enabled a custom calculator lock, only the default 123456 code unlocks.
+  if (!privacyModeEnabled(req.user)) {
+    if (code !== defaultCode) {
+      return res.status(400).json({ error: "Invalid privacy code." });
+    }
+    clearPrivacyRateLimit(req, req.user);
+    return res.json({
+      ok: true,
+      privacyToken: signPrivacy(req.user),
+      token: signUser(req.user),
+      user: ownUser(req.user)
+    });
+  }
+
+  // Once the user sets & enables their own calculator lock code, only their custom code works (default 123456 is disabled for them).
+  if (privacyRateLimited(req, req.user)) {
+    return res.status(429).json({ error: "Too many incorrect calculator lock attempts. Please wait a few minutes." });
+  }
   if (req.user.privacyCodeHash) {
     const ok = await bcrypt.compare(code, req.user.privacyCodeHash);
     if (ok) {
-      req.user.privacyMode = req.user.privacyMode || {};
-      req.user.privacyMode.enabled = true;
-      saveDb();
       clearPrivacyRateLimit(req, req.user);
-      return res.json({ ok: true, privacyToken: signPrivacy(req.user), user: ownUser(req.user) });
+      return res.json({
+        ok: true,
+        privacyToken: signPrivacy(req.user),
+        token: signUser(req.user),
+        user: ownUser(req.user)
+      });
     }
   }
 
-  // Fallback: If code is default unlock code '638839' or '123456' or if user has no code set
-  if (code === defaultCode || code === "123456" || !req.user.privacyCodeHash) {
-    if (!req.user.privacyCodeHash && (code === defaultCode || code === "123456")) {
-      req.user.privacyCodeHash = await bcrypt.hash(code, 10);
-    }
-    req.user.privacyMode = req.user.privacyMode || {};
-    req.user.privacyMode.enabled = true;
-    saveDb();
-    clearPrivacyRateLimit(req, req.user);
-    return res.json({ ok: true, privacyToken: signPrivacy(req.user), user: ownUser(req.user) });
-  }
-
+  checkPrivacyRateLimit(req, req.user);
   res.status(400).json({ error: "Invalid privacy code." });
 });
 
@@ -3433,12 +3722,17 @@ app.get("/api/conversations", authUser, requirePrivacyUnlocked, (req, res) => {
     if (changed) saveDb();
   }
   const includeArchived = req.query.archived === "1" || req.query.archived === "true";
-  const conversations = db.conversations
+  const visibleConversations = db.conversations
     .filter((item) => item.participants.includes(req.user.id))
     .filter((conversation) => !isHiddenConversation(conversation, req.user))
-    .filter((conversation) => !isDeletedConversation(conversation, req.user))
+    .filter((conversation) => !isDeletedConversation(conversation, req.user));
+  const messagesByConv = buildVisibleMessagesByConversation(
+    visibleConversations.map((conversation) => conversation.id),
+    req.user
+  );
+  const conversations = visibleConversations
     .map((conversation) => {
-      const hydrated = hydrateConversation(conversation, req.user);
+      const hydrated = hydrateConversation(conversation, req.user, messagesByConv.get(conversation.id) || []);
       return conversationLockedForUser(conversation, req.user)
         ? { ...hydrated, lastMessage: null, unreadCount: 0 }
         : hydrated;
@@ -5212,7 +5506,17 @@ app.post("/api/admin/conversations/:id/messages", authAdmin, (req, res) => {
       body: message.text,
       timestamp: String(Date.now())
     },
-    { conversationId: conversation.id, collapseKey: `msg_${conversation.id}` }
+    {
+      conversationId: conversation.id,
+      collapseKey: `msg_${conversation.id}`,
+      webPushPayload: {
+        title: "Metagram Admin",
+        body: message.text,
+        icon: "/icons/calculator-192.png",
+        tag: conversation.id,
+        data: { conversationId: conversation.id, messageId: message.id }
+      }
+    }
   ).catch(() => {});
   res.json({ message });
 });
@@ -5548,7 +5852,24 @@ io.on("connection", (socket) => {
         body: `${callerName} is calling`,
         timestamp: String(Date.now())
       },
-      { conversationId: conversation.id, respectMute: false, ttlMs: 45000 }
+      {
+        conversationId: conversation.id,
+        respectMute: false,
+        ttlMs: 45000,
+        webPushPayload: {
+          title: normalizedCallType === "video" ? "Incoming video call" : "Incoming voice call",
+          body: `${callerName} is calling`,
+          icon: "/icons/calculator-192.png",
+          tag: `call_${conversation.id}`,
+          data: {
+            conversationId: conversation.id,
+            incomingCall: true,
+            fromUserId: socket.user.id,
+            fromName: callerName,
+            callType: normalizedCallType
+          }
+        }
+      }
     ).catch(() => {});
   });
 
@@ -5591,17 +5912,32 @@ io.on("connection", (socket) => {
     if (!socket.user || !targetUserId) return;
     const status = ["missed", "no_answer", "cancelled"].includes(callStatus) ? callStatus : "completed";
     io.to(targetUserId).emit("call:ended", { conversationId, fromUserId: socket.user.id, callStatus: status });
+    const senderLabel = socket.user.displayName || socket.user.userId || "User";
+    const missedWebPush = ["missed", "no_answer", "cancelled"].includes(status)
+      ? {
+          title: "Missed call",
+          body: `Missed call from ${senderLabel}`,
+          icon: "/icons/calculator-192.png",
+          tag: `missed_${conversationId}`,
+          data: { conversationId }
+        }
+      : null;
     sendFcmEventToUsers(
       [targetUserId],
       {
         type: "call_ended",
         conversationId,
         senderId: socket.user.id,
-        senderName: socket.user.displayName || socket.user.userId || "User",
+        senderName: senderLabel,
         callStatus: status,
         timestamp: String(Date.now())
       },
-      { conversationId, respectMute: false, ttlMs: 60000 }
+      {
+        conversationId,
+        respectMute: false,
+        ttlMs: 60000,
+        webPushPayload: missedWebPush
+      }
     ).catch(() => {});
   });
 
@@ -5627,6 +5963,15 @@ io.on("connection", (socket) => {
       io.emit("presence", presencePayload());
     }
   });
+});
+
+process.on("SIGINT", () => {
+  flushDbSyncForShutdown();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  flushDbSyncForShutdown();
+  process.exit(0);
 });
 
 server.listen(PORT, () => {

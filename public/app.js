@@ -96,6 +96,17 @@ const state = {
   outboxRetryTimer: null,
   messageReadTimer: null,
   conversationRefreshTimer: null,
+  conversationsRequestId: 0,
+  conversationsAbortController: null,
+  messagesRequestId: 0,
+  messagesAbortController: null,
+  notificationAudioContext: null,
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun3.l.google.com:19302" }
+  ],
   offlineOutbox: (() => {
     try {
       return JSON.parse(localStorage.getItem("offlineOutbox") || "[]");
@@ -117,11 +128,18 @@ const state = {
   updateBlocked: false,
   pendingLaunchAction: null,
   nativeOverlayOpen: false,
+  bootstrapPromise: null,
   call: {
+    callSessionId: 0,
     peerConnection: null,
     localStream: null,
     remoteStream: null,
+    preparePromise: null,
+    signalChain: Promise.resolve(),
+    pendingIceCandidates: [],
+    disconnectTimer: null,
     recorder: null,
+    recorderAudioContext: null,
     recorderStream: null,
     recorderChunks: [],
     recorderCanvas: null,
@@ -137,6 +155,8 @@ const state = {
     shouldRecord: false,
     incoming: false,
     active: false,
+    muted: false,
+    speakerOn: false,
     viewMode: "default"
   }
 };
@@ -146,6 +166,7 @@ let activeCustomSelect = null;
 let customSelectMenu = null;
 let appInputDialogResolver = null;
 const APP_VERSION_STORAGE_KEY = "calculatorInstalledVersion";
+const DEFAULT_CALCULATOR_LOCK_CODE = "123456";
 const THEME_PREFERENCE_KEY = "metagramThemePreference";
 const themeMediaQuery = window.matchMedia("(prefers-color-scheme: light)");
 
@@ -399,6 +420,12 @@ const api = async (url, options = {}) => {
     }
     return data;
   } catch (error) {
+    if (options.signal?.aborted || (error.name === "AbortError" && options.signal)) {
+      const aborted = new Error("Request aborted.");
+      aborted.name = "AbortError";
+      aborted.aborted = true;
+      throw aborted;
+    }
     if (error.name === "TimeoutError" || error.name === "AbortError") {
       throw new Error("The request timed out. If this was an email code request, wait a moment before trying again.");
     }
@@ -408,8 +435,8 @@ const api = async (url, options = {}) => {
   }
 };
 
-function cacheKey(name) {
-  return state.token ? `${name}:${state.token.slice(0, 24)}` : name;
+function cacheKey(name, tokenOverride = state.token) {
+  return tokenOverride ? `${name}:${tokenOverride.slice(0, 24)}` : name;
 }
 
 function readJson(key, fallback = null) {
@@ -424,9 +451,116 @@ function writeJson(key, value) {
   localStorage.setItem(key, JSON.stringify(value));
 }
 
+function getOfflineUnlockCode() {
+  return state.user?.id ? localStorage.getItem(cacheKey(`offlinePrivacyCode:${state.user.id}`)) : null;
+}
+
+function syncSessionToAndroid() {
+  if (!state.token) return;
+  try {
+    const userJson = state.user
+      ? JSON.stringify(state.user)
+      : (localStorage.getItem(cacheKey("cachedUser")) || "");
+    const offlineUnlockCode = getOfflineUnlockCode() || "";
+    if (window.AndroidSession && typeof window.AndroidSession.saveSession === "function") {
+      window.AndroidSession.saveSession(state.token, userJson, offlineUnlockCode);
+    }
+    notifyAndroidNativeBridge({
+      type: "session_sync",
+      token: state.token,
+      userJson,
+      offlineUnlockCode
+    });
+  } catch {
+  }
+}
+
+function clearNativeSessionBackup() {
+  try {
+    notifyAndroidPushBridge({ type: "logout" });
+    notifyAndroidNativeBridge({ type: "logout" });
+    if (window.AndroidSession && typeof window.AndroidSession.clearSession === "function") {
+      window.AndroidSession.clearSession();
+    }
+  } catch {
+  }
+}
+
+function restorePersistedSessionFromAndroid() {
+  try {
+    const bridge = window.AndroidSession;
+    if (!bridge || typeof bridge.getPersistedSession !== "function") {
+      state.token = state.token || localStorage.getItem("chatToken");
+      return Boolean(state.token);
+    }
+    const raw = bridge.getPersistedSession();
+    if (!raw) {
+      state.token = state.token || localStorage.getItem("chatToken");
+      return Boolean(state.token);
+    }
+    const persisted = JSON.parse(raw);
+    if (persisted?.explicitlyLoggedOut) {
+      state.token = state.token || localStorage.getItem("chatToken");
+      return Boolean(state.token);
+    }
+    if (persisted?.token && !localStorage.getItem("chatToken")) {
+      localStorage.setItem("chatToken", persisted.token);
+    }
+    state.token = state.token || localStorage.getItem("chatToken") || persisted?.token || null;
+    if (state.token && persisted?.cachedUserJson && !localStorage.getItem(cacheKey("cachedUser"))) {
+      localStorage.setItem(cacheKey("cachedUser"), persisted.cachedUserJson);
+    }
+    if (state.token && persisted?.offlineUnlockCode && /^\d{6}$/.test(persisted.offlineUnlockCode)) {
+      const cached = loadCachedUser();
+      if (cached?.id && !localStorage.getItem(cacheKey(`offlinePrivacyCode:${cached.id}`))) {
+        localStorage.setItem(cacheKey(`offlinePrivacyCode:${cached.id}`), persisted.offlineUnlockCode);
+      }
+    }
+    return Boolean(state.token);
+  } catch {
+    state.token = state.token || localStorage.getItem("chatToken");
+    return Boolean(state.token);
+  }
+}
+
+window.__metagramRestoreSessionIfNeeded = () => {
+  const restored = restorePersistedSessionFromAndroid();
+  if (restored && !state.user) {
+    state.user = loadCachedUser();
+  }
+  return restored;
+};
+
+function updateAuthToken(nextToken) {
+  const cleanToken = String(nextToken || "").trim();
+  if (!cleanToken) return;
+  const previousToken = state.token;
+  if (previousToken && previousToken !== cleanToken) {
+    const previousUser = localStorage.getItem(cacheKey("cachedUser", previousToken));
+    const previousConversations = localStorage.getItem(cacheKey("cachedConversations", previousToken));
+    const userId = state.user?.id;
+    const previousOfflineCode = userId
+      ? localStorage.getItem(cacheKey(`offlinePrivacyCode:${userId}`, previousToken))
+      : null;
+    state.token = cleanToken;
+    localStorage.setItem("chatToken", cleanToken);
+    if (previousUser) localStorage.setItem(cacheKey("cachedUser", cleanToken), previousUser);
+    if (previousConversations) localStorage.setItem(cacheKey("cachedConversations", cleanToken), previousConversations);
+    if (userId && previousOfflineCode) {
+      localStorage.setItem(cacheKey(`offlinePrivacyCode:${userId}`, cleanToken), previousOfflineCode);
+    }
+  } else {
+    state.token = cleanToken;
+    localStorage.setItem("chatToken", cleanToken);
+  }
+  notifyAndroidPushBridge({ type: "auth", token: cleanToken });
+  syncSessionToAndroid();
+}
+
 function cacheCurrentUser() {
   if (!state.user) return;
   writeJson(cacheKey("cachedUser"), state.user);
+  syncSessionToAndroid();
 }
 
 function loadCachedUser() {
@@ -453,11 +587,15 @@ function loadCachedMessages(conversationId) {
 function cacheOfflineUnlockCode(code) {
   if (state.user?.id && /^\d{6}$/.test(code)) {
     localStorage.setItem(cacheKey(`offlinePrivacyCode:${state.user.id}`), code);
+    syncSessionToAndroid();
   }
 }
 
-function getOfflineUnlockCode() {
-  return state.user?.id ? localStorage.getItem(cacheKey(`offlinePrivacyCode:${state.user.id}`)) : null;
+function clearOfflineUnlockCode() {
+  if (state.user?.id) {
+    localStorage.removeItem(cacheKey(`offlinePrivacyCode:${state.user.id}`));
+    syncSessionToAndroid();
+  }
 }
 
 function setAppReady() {
@@ -1116,11 +1254,13 @@ async function establishSession({ token, privacyToken, user }) {
   localStorage.setItem("chatToken", token);
   notifyAndroidPushBridge({ type: "auth", token });
   cacheCurrentUser();
+  syncSessionToAndroid();
+  syncNotificationPreferencesToNative();
   showChat();
   connectSocket();
   await loadConversations();
   await loadPendingShare();
-  if ("Notification" in window) {
+  if (state.user?.notificationEnabled !== false && "Notification" in window && !isAndroidNativeApp()) {
     await requestNotificationPermission();
     if (Notification.permission === "granted") await ensurePushSubscription();
   }
@@ -1162,9 +1302,11 @@ function showChat() {
   syncMessageAutoDeleteSettings();
   clearPrivacyAwayLock();
   syncAndroidSystemBars();
-  requestNotificationPermission();
-  if ("Notification" in window && Notification.permission === "granted") {
-    ensurePushSubscription().catch(() => {});
+  if (state.user?.notificationEnabled !== false && !isAndroidNativeApp()) {
+    requestNotificationPermission();
+    if ("Notification" in window && Notification.permission === "granted") {
+      ensurePushSubscription().catch(() => {});
+    }
   }
 }
 
@@ -1186,7 +1328,15 @@ async function logout() {
   if (state.activeConversation?.id) {
     flushAfterViewingMessages(state.activeConversation.id, { keepalive: true });
   }
-  notifyAndroidPushBridge({ type: "logout" });
+  syncActiveConversationToAndroid("");
+  clearNativeSessionBackup();
+  if (state.token) {
+    localStorage.removeItem(cacheKey("cachedUser"));
+    localStorage.removeItem(cacheKey("cachedConversations"));
+    if (state.user?.id) {
+      localStorage.removeItem(cacheKey(`offlinePrivacyCode:${state.user.id}`));
+    }
+  }
   localStorage.removeItem("chatToken");
   sessionStorage.removeItem("privacyToken");
   sessionStorage.removeItem("adminUserMode");
@@ -1209,9 +1359,22 @@ async function logout() {
 function connectSocket() {
   if (!state.token || (privacyEnabled() && !state.privacyToken) || typeof io !== "function") return;
   state.socket?.disconnect();
-  state.socket = io({ auth: { token: state.token, privacyToken: state.privacyToken } });
+  let hasConnectedOnce = false;
+  state.socket = io({
+    auth: { token: state.token, privacyToken: state.privacyToken },
+    transports: ["websocket", "polling"],
+    reconnectionDelay: 600,
+    reconnectionDelayMax: 4000
+  });
   state.socket.on("connect", () => {
+    if (state.activeConversation?.id) {
+      state.socket.emit("conversation:join", { conversationId: state.activeConversation.id });
+    }
     flushOfflineOutbox();
+    if (hasConnectedOnce) {
+      scheduleConversationRefresh();
+    }
+    hasConnectedOnce = true;
   });
   state.socket.on("app:update", async ({ updateNotify } = {}) => {
     await checkRequiredUpdate(updateNotify);
@@ -1254,7 +1417,7 @@ function connectSocket() {
     const index = state.messages.findIndex((item) => item.id === message?.id);
     if (index >= 0) state.messages[index] = message;
     renderMessages({ preserveScroll: true });
-    loadConversations();
+    scheduleConversationRefresh();
   });
   state.socket.on("message:reaction", ({ messageId, reactions }) => {
     const message = state.messages.find((item) => item.id === messageId);
@@ -1262,14 +1425,14 @@ function connectSocket() {
       message.reactions = reactions;
       renderMessages({ preserveScroll: true });
     }
-    loadConversations();
+    scheduleConversationRefresh();
   });
   state.socket.on("message:deleted", ({ messageId, conversationId, deletedFor }) => {
     if (!deletedFor?.includes(state.user.id)) return;
     const cached = loadCachedMessages(conversationId).filter((message) => message.id !== messageId);
     cacheMessages(conversationId, cached);
     if (conversationId !== state.activeConversation?.id) {
-      loadConversations().catch(() => {});
+      scheduleConversationRefresh();
       return;
     }
     state.messages = state.messages.filter((message) => message.id !== messageId);
@@ -1277,7 +1440,7 @@ function connectSocket() {
     state.selectedMessageIds.delete(messageId);
     renderMessages();
     updateBulkActions();
-    loadConversations().catch(() => {});
+    scheduleConversationRefresh();
   });
   state.socket.on("conversation:cleared", ({ conversationId }) => {
     if (conversationId === state.activeConversation?.id) {
@@ -1286,18 +1449,18 @@ function connectSocket() {
       renderMessages();
       updateBulkActions();
     }
-    loadConversations();
+    scheduleConversationRefresh();
   });
   state.socket.on("group:updated", ({ group }) => {
     if (state.activeConversation?.groupId === group?.id) {
       state.activeConversation.group = group;
       renderHeader();
     }
-    loadConversations();
+    scheduleConversationRefresh();
   });
   state.socket.on("group:removed", ({ conversationId }) => {
     if (state.activeConversation?.id === conversationId) state.activeConversation = null;
-    loadConversations();
+    scheduleConversationRefresh();
     renderHeader();
     renderMessages();
   });
@@ -1333,19 +1496,33 @@ function connectSocket() {
     showIncomingCall({ conversationId, fromUserId, fromName, callType });
   });
   state.socket.on("call:accepted", async ({ conversationId, fromUserId }) => {
-    if (state.call.conversationId !== conversationId || state.call.peerId !== fromUserId) return;
+    if (!state.call.active || state.call.conversationId !== conversationId || state.call.peerId !== fromUserId) return;
+    const callSessionId = state.call.callSessionId;
     clearTimeout(state.call.ringTimeout);
     state.call.ringTimeout = null;
     $("callStatus").textContent = "Connected. Starting audio...";
     state.call.connectedAt = Date.now();
     persistCallHistory(state.call, "connected");
+    notifyAndroidPushBridge({
+      type: "call_state",
+      state: "accepted",
+      conversationId,
+      callType: state.call.type === "video" ? "video" : "voice"
+    });
     try {
-      const offer = await state.call.peerConnection.createOffer();
-      await state.call.peerConnection.setLocalDescription(offer);
-      sendCallSignal({ type: "offer", sdp: offer });
+      if (state.call.preparePromise) await state.call.preparePromise;
+      if (!state.call.active || state.call.callSessionId !== callSessionId || !state.call.peerConnection) return;
+      const peerConnection = state.call.peerConnection;
+      if (peerConnection.signalingState !== "stable") return;
+      const offer = await peerConnection.createOffer();
+      if (!state.call.active || state.call.callSessionId !== callSessionId) return;
+      await peerConnection.setLocalDescription(offer);
+      sendCallSignal({ type: "offer", sdp: peerConnection.localDescription || offer });
     } catch (error) {
-      endCall(false);
-      alert(error.message);
+      if (state.call.callSessionId === callSessionId) {
+        endCall(false);
+        alert(error.message);
+      }
     }
   });
   state.socket.on("call:rejected", ({ conversationId }) => {
@@ -1404,6 +1581,11 @@ async function bootstrap() {
   registerPwa();
   showPendingShareError();
   captureLaunchActionFromUrl(location.href);
+  restorePersistedSessionFromAndroid();
+  state.token = state.token || localStorage.getItem("chatToken");
+  if (state.token && !state.user) {
+    state.user = loadCachedUser();
+  }
   const canContinue = await checkRequiredUpdate();
   if (!canContinue) return;
   if (!state.token) {
@@ -1414,8 +1596,11 @@ async function bootstrap() {
   state.audioStream = null;
   state.recorder = null;
   try {
-    const { user } = await api("/api/me");
-    state.user = user;
+    const meData = await api("/api/me");
+    if (meData.token) {
+      updateAuthToken(meData.token);
+    }
+    state.user = meData.user;
     cacheCurrentUser();
     if (privacyEnabled() && privacyAwayExpired()) {
       lockToCalculator();
@@ -1427,6 +1612,8 @@ async function bootstrap() {
     }
     showChat();
     notifyAndroidPushBridge({ type: "auth", token: state.token });
+    syncSessionToAndroid();
+    syncNotificationPreferencesToNative();
     connectSocket();
     await loadConversations();
     await loadPendingShare();
@@ -1434,14 +1621,16 @@ async function bootstrap() {
     await consumePendingLaunchAction();
   } catch (error) {
     if (error.status === 401 || error.status === 403) {
+      clearNativeSessionBackup();
       localStorage.removeItem("chatToken");
       sessionStorage.removeItem("privacyToken");
       state.token = null;
       state.privacyToken = null;
+      state.user = null;
       showAuth();
       return;
     }
-    const cachedUser = loadCachedUser();
+    const cachedUser = state.user || loadCachedUser();
     if (!cachedUser) {
       showCalculatorPrivacy();
       return;
@@ -1471,6 +1660,9 @@ async function checkRequiredUpdate(updateNotify = null) {
     if (config.signupMode !== undefined) applySignupMode(config.signupMode);
     if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
     if (config.animations !== undefined) applyAnimationSettings(config.animations);
+    if (Array.isArray(config.iceServers) && config.iceServers.length) {
+      state.iceServers = config.iceServers;
+    }
     const notify = config.updateNotify || {};
     state.updateNotify = notify;
     const serverVersion = Number(notify.version || 1);
@@ -1720,24 +1912,53 @@ function syncPrivacySettings() {
   $("privacyAutoLock").value = String(settings.autoLockMinutes || 0);
   $("privacyPanicShortcut").value = settings.panicShortcut || "button";
   $("privacyCodeLabel").textContent = settings.hasCode ? "Change calculator lock code" : "Set calculator lock code";
-  $("privacyCodeStatus").textContent = settings.hasCode
-    ? "A lock code is set. Leave the code blank to keep it."
-    : "No calculator lock code is set yet.";
+  if (settings.hasCode && settings.enabled) {
+    $("privacyCodeStatus").textContent = "Your custom calculator lock code is active (default 123456 is disabled). Leave blank to keep it.";
+  } else if (settings.hasCode) {
+    $("privacyCodeStatus").textContent = "Custom code is saved, but privacy mode is OFF (default 123456 is active).";
+  } else {
+    $("privacyCodeStatus").textContent = "Default calculator lock (123456) is active. Set a 6-digit code to replace it.";
+  }
+  if ($("privacyCodeInput")) $("privacyCodeInput").dataset.wasEmpty = "true";
   syncPrivacyCodeControls();
   ensureTopbarControlsVisible();
 }
 
 function syncPrivacyCodeControls() {
-  const changingCode = Boolean($("privacyCodeInput")?.value.trim());
+  const input = $("privacyCodeInput");
+  const value = input?.value.trim() || "";
+  const changingCode = Boolean(value);
+  if (input && changingCode && input.dataset.wasEmpty !== "false" && $("privacyModeToggle") && !$("privacyModeToggle").checked) {
+    $("privacyModeToggle").checked = true;
+  }
+  if (input) input.dataset.wasEmpty = changingCode ? "false" : "true";
   $("privacyCurrentPasswordGroup")?.classList.toggle("hidden", !changingCode);
   if ($("privacyCurrentPassword")) $("privacyCurrentPassword").required = changingCode;
 }
 
 $("privacyCodeInput")?.addEventListener("input", syncPrivacyCodeControls);
 
+function syncNotificationPreferencesToNative({ requestPermission = false } = {}) {
+  if (!state.user) return;
+  const enabled = state.user.notificationEnabled !== false;
+  notifyAndroidPushBridge({
+    type: "settings",
+    notificationEnabled: enabled,
+    requestPermission: Boolean(requestPermission && enabled)
+  });
+}
+
+function syncActiveConversationToAndroid(conversationId = "") {
+  notifyAndroidPushBridge({
+    type: "active_conversation",
+    conversationId: String(conversationId || "")
+  });
+}
+
 function syncNotificationSettings() {
   if (!$("notificationToggle") || !state.user) return;
   $("notificationToggle").checked = state.user.notificationEnabled !== false;
+  syncNotificationPreferencesToNative();
 }
 
 function updateMessageAutoDeleteHint() {
@@ -1812,6 +2033,7 @@ function showCalculatorPrivacy() {
   $("authView").classList.add("hidden");
   $("chatView").classList.add("hidden");
   $("calculatorPrivacyView").classList.remove("hidden", "unlocking");
+  syncActiveConversationToAndroid("");
   syncAndroidSystemBars();
   if (isAndroidNativeApp()) {
     notifyAndroidNativeBridge({ type: "lock_calculator" });
@@ -2071,7 +2293,14 @@ function updateCalculatorOutput(displayValue, historyValue = "") {
 
 async function tryPrivacyUnlock(code) {
   if (!navigator.onLine) {
-    if (getOfflineUnlockCode() === code) {
+    if (state.user && !privacyEnabled()) {
+      if (code === DEFAULT_CALCULATOR_LOCK_CODE) {
+        await openUnlockedChat();
+        return { ok: true };
+      }
+      return { ok: false, reason: "invalid_code" };
+    }
+    if (privacyEnabled() && getOfflineUnlockCode() === code) {
       await openUnlockedChat();
       return { ok: true };
     }
@@ -2080,19 +2309,32 @@ async function tryPrivacyUnlock(code) {
   try {
     const data = await api("/api/privacy/unlock", { method: "POST", body: JSON.stringify({ code }) });
     if (!data.ok || !data.privacyToken) return { ok: false, reason: "invalid_code" };
+    if (data.token) {
+      updateAuthToken(data.token);
+    }
     state.privacyToken = data.privacyToken;
     sessionStorage.setItem("privacyToken", data.privacyToken);
     state.user = data.user;
     cacheCurrentUser();
-    cacheOfflineUnlockCode(code);
+    if (privacyEnabled()) {
+      cacheOfflineUnlockCode(code);
+    } else {
+      clearOfflineUnlockCode();
+    }
     await openUnlockedChat();
     return { ok: true };
   } catch (error) {
-    if ((error.offline || error.status >= 500) && getOfflineUnlockCode() === code) {
-      await openUnlockedChat();
-      return { ok: true };
+    if (error.offline || error.status >= 500) {
+      if (state.user && !privacyEnabled() && code === DEFAULT_CALCULATOR_LOCK_CODE) {
+        await openUnlockedChat();
+        return { ok: true };
+      }
+      if (privacyEnabled() && getOfflineUnlockCode() === code) {
+        await openUnlockedChat();
+        return { ok: true };
+      }
     }
-    if (error.status === 401) {
+    if (error.status === 401 || error.status === 403) {
       return { ok: false, reason: "unauthorized" };
     }
     return { ok: false, reason: "invalid_code" };
@@ -2125,17 +2367,30 @@ async function handleCalculatorEquals() {
   const unlockMatch = expression.match(/^(\d{6})$/);
   if (unlockMatch) {
     const code = unlockMatch[1];
+    restorePersistedSessionFromAndroid();
     state.token = state.token || localStorage.getItem("chatToken");
+    if (state.token && !state.user) {
+      state.user = loadCachedUser();
+    }
     if (state.token) {
-      const result = await tryPrivacyUnlock(code);
-      if (result.ok) return;
-      if (result.reason === "unauthorized") {
-        localStorage.removeItem("chatToken");
-        sessionStorage.removeItem("privacyToken");
-        state.token = null;
-        state.privacyToken = null;
-        showAuth();
-        return;
+      if (state.user && !privacyEnabled()) {
+        if (code === DEFAULT_CALCULATOR_LOCK_CODE) {
+          await openUnlockedChat();
+          return;
+        }
+      } else {
+        const result = await tryPrivacyUnlock(code);
+        if (result.ok) return;
+        if (result.reason === "unauthorized") {
+          clearNativeSessionBackup();
+          localStorage.removeItem("chatToken");
+          sessionStorage.removeItem("privacyToken");
+          state.token = null;
+          state.privacyToken = null;
+          state.user = null;
+          showAuth();
+          return;
+        }
       }
       updateCalculatorOutput(code, `${code} =`);
       state.calculatorExpression = code;
@@ -2144,7 +2399,15 @@ async function handleCalculatorEquals() {
       scheduleCalculatorResetTimer();
       return;
     }
-    showAuth();
+    if (code === DEFAULT_CALCULATOR_LOCK_CODE) {
+      showAuth();
+      return;
+    }
+    updateCalculatorOutput(code, `${code} =`);
+    state.calculatorExpression = code;
+    state.calculatorJustEvaluated = true;
+    clearCalculatorResetTimer();
+    scheduleCalculatorResetTimer();
     return;
   }
   const result = evaluateCalculator(expression || "0");
@@ -2160,16 +2423,31 @@ window.__metagramNativeUnlockAttempt = async (rawCode) => {
     notifyAndroidNativeBridge({ type: "unlock_result", unlocked: false, reason: "invalid_code", code });
     return;
   }
+  restorePersistedSessionFromAndroid();
   state.token = state.token || localStorage.getItem("chatToken");
+  if (state.token && !state.user) {
+    state.user = loadCachedUser();
+    if (!state.user && state.bootstrapPromise) {
+      await Promise.race([state.bootstrapPromise.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2500))]);
+    }
+  }
   if (!state.token) {
-    await showAuth();
-    syncAndroidSystemBars();
-    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "auth", code });
+    if (code === DEFAULT_CALCULATOR_LOCK_CODE) {
+      await showAuth();
+      syncAndroidSystemBars();
+      notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "auth", code });
+      return;
+    }
+    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: false, reason: "invalid_code", code });
     return;
   }
   if (state.user && !privacyEnabled()) {
-    await openUnlockedChat();
-    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "chat", code });
+    if (code === DEFAULT_CALCULATOR_LOCK_CODE) {
+      await openUnlockedChat();
+      notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "chat", code });
+      return;
+    }
+    notifyAndroidNativeBridge({ type: "unlock_result", unlocked: false, reason: "invalid_code", code });
     return;
   }
   const result = await tryPrivacyUnlock(code);
@@ -2178,10 +2456,12 @@ window.__metagramNativeUnlockAttempt = async (rawCode) => {
     return;
   }
   if (result.reason === "unauthorized") {
+    clearNativeSessionBackup();
     localStorage.removeItem("chatToken");
     sessionStorage.removeItem("privacyToken");
     state.token = null;
     state.privacyToken = null;
+    state.user = null;
     await showAuth();
     syncAndroidSystemBars();
     notifyAndroidNativeBridge({ type: "unlock_result", unlocked: true, mode: "auth", code });
@@ -2327,6 +2607,10 @@ async function promptForLockPin(action) {
 }
 
 async function loadConversations() {
+  const requestId = ++state.conversationsRequestId;
+  state.conversationsAbortController?.abort();
+  const abortController = typeof AbortController === "function" ? new AbortController() : null;
+  state.conversationsAbortController = abortController;
   try {
     const params = new URLSearchParams();
     if (state.conversationView === "archived") params.set("archived", "1");
@@ -2338,11 +2622,13 @@ async function loadConversations() {
       }
     }
     const query = params.toString() ? `?${params.toString()}` : "";
-    const { conversations } = await api(`/api/conversations${query}`);
+    const { conversations } = await api(`/api/conversations${query}`, abortController ? { signal: abortController.signal } : {});
+    if (requestId !== state.conversationsRequestId) return;
     state.conversations = conversations;
     cacheConversations();
     renderConversations();
   } catch (error) {
+    if (error.aborted || requestId !== state.conversationsRequestId) return;
     if (!error.offline && error.status !== 503) throw error;
     state.conversations = loadCachedConversations();
     renderConversations();
@@ -2616,6 +2902,7 @@ async function setMainTab(tab) {
   $("chatView").classList.toggle("section-mode", tab !== "chats");
   $("sectionPanel").classList.toggle("hidden", tab === "chats");
   $("chatView").classList.remove("conversation-open");
+  syncActiveConversationToAndroid("");
   document.querySelectorAll("[data-main-tab]").forEach((button) => {
     const active = button.dataset.mainTab === tab;
     button.classList.toggle("active", active);
@@ -2754,6 +3041,10 @@ async function flushAfterViewingMessages(conversationId, { keepalive = false, re
 }
 
 async function loadMessages(conversationId, preserveScroll = false) {
+  const requestId = ++state.messagesRequestId;
+  state.messagesAbortController?.abort();
+  const abortController = typeof AbortController === "function" ? new AbortController() : null;
+  state.messagesAbortController = abortController;
   let loadedFromServer = false;
   if (state.activeConversation?.id === conversationId && !state.activeViewSessionId) {
     state.activeViewSessionId = createViewSessionId();
@@ -2766,39 +3057,50 @@ async function loadMessages(conversationId, preserveScroll = false) {
       ? `?viewSessionId=${encodeURIComponent(state.activeViewSessionId)}`
       : "";
     const { messages } = await api(`/api/conversations/${conversationId}/messages${viewSessionQuery}`, {
-      headers: lockCode ? { "X-Lock-Pin": lockCode } : {}
+      headers: lockCode ? { "X-Lock-Pin": lockCode } : {},
+      ...(abortController ? { signal: abortController.signal } : {})
     });
+    if (requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
     state.messages = messages;
     cacheMessages(conversationId);
     loadedFromServer = true;
   } catch (error) {
+    if (error.aborted || requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
     if (!error.offline && error.status !== 503) throw error;
     state.messages = loadCachedMessages(conversationId);
   }
+  if (requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
   renderMessages({ preserveScroll });
   const canMarkRead = loadedFromServer && canMarkActiveConversationRead(conversationId);
   const hasUnreadMessages = state.messages.some((message) => (
     message.senderId !== state.user.id && !(message.readBy || []).includes(state.user.id)
   ));
   if (canMarkRead && hasUnreadMessages) {
-    try {
-      const lockCode = state.activeConversation?.id === conversationId && state.activeConversation.locked
-        ? state.lockedChatCode
-        : "";
-      const { statuses = [] } = await api(`/api/conversations/${encodeURIComponent(conversationId)}/read`, {
-        method: "POST",
-        body: JSON.stringify({ lockCode, viewSessionId: state.activeViewSessionId || "" })
-      });
+    const lockCode = state.activeConversation?.id === conversationId && state.activeConversation.locked
+      ? state.lockedChatCode
+      : "";
+    const viewSessionId = state.activeViewSessionId || "";
+    api(`/api/conversations/${encodeURIComponent(conversationId)}/read`, {
+      method: "POST",
+      body: JSON.stringify({ lockCode, viewSessionId })
+    }).then(({ statuses = [] }) => {
+      if (state.activeConversation?.id !== conversationId) return;
       const statusById = new Map(statuses.map((status) => [status.id, status]));
       state.messages = state.messages.map((message) => (
         statusById.has(message.id) ? { ...message, ...statusById.get(message.id) } : message
       ));
       cacheMessages(conversationId);
       renderMessages({ preserveScroll: true });
-      await loadConversations();
-    } catch (error) {
+      const activeConv = state.conversations.find((item) => item.id === conversationId);
+      if (activeConv) {
+        activeConv.unreadCount = 0;
+        cacheConversations();
+        renderConversations();
+      }
+      scheduleConversationRefresh();
+    }).catch((error) => {
       console.error("Could not mark conversation messages as read:", error);
-    }
+    });
   }
   if (loadedFromServer) recordViewedAfterViewingMessages(conversationId);
   scheduleMessageExpiry(conversationId);
@@ -4171,24 +4473,74 @@ async function flushOfflineOutbox() {
 }
 
 function notifyNewMessage(message) {
-  if (message.senderId === state.user.id) return;
+  if (!state.user || message.senderId === state.user.id) return;
+  if (state.user.notificationEnabled === false) return;
   const conversation = state.conversations.find((item) => item.id === message.conversationId);
   if (conversation?.muteForever || (conversation?.muteUntil && new Date(conversation.muteUntil).getTime() > Date.now())) return;
-  try {
-    navigator.vibrate?.(80);
-    const context = new (window.AudioContext || window.webkitAudioContext)();
-    const oscillator = context.createOscillator();
-    const gain = context.createGain();
-    oscillator.connect(gain);
-    gain.connect(context.destination);
-    gain.gain.value = 0.04;
-    oscillator.frequency.value = 680;
-    oscillator.start();
-    oscillator.stop(context.currentTime + 0.08);
-  } catch {}
+  const isCalculatorVisible = !$("calculatorPrivacyView")?.classList.contains("hidden");
+  const isChatVisible = !$("chatView")?.classList.contains("hidden");
+  const isConversationVisible = isChatVisible && ($("chatView")?.classList.contains("conversation-open") || window.innerWidth > 900);
+  const isViewingThisConversation = document.visibilityState === "visible"
+    && !isCalculatorVisible
+    && isConversationVisible
+    && state.activeConversation?.id === message.conversationId;
+  if (document.visibilityState === "visible" && !isCalculatorVisible && !state.call.active) {
+    try {
+      navigator.vibrate?.(80);
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (AudioContextClass) {
+        if (!state.notificationAudioContext || state.notificationAudioContext.state === "closed") {
+          state.notificationAudioContext = new AudioContextClass();
+        }
+        const context = state.notificationAudioContext;
+        if (context.state === "suspended") context.resume().catch(() => {});
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        oscillator.connect(gain);
+        gain.connect(context.destination);
+        gain.gain.value = 0.04;
+        oscillator.frequency.value = 680;
+        oscillator.start();
+        oscillator.stop(context.currentTime + 0.08);
+      }
+    } catch {}
+  }
+  if (isViewingThisConversation) return;
+
+  const isAdmin = message.senderId === "admin";
+  const groupName = conversation?.group?.name || "";
+  const senderName = isAdmin
+    ? "Metagram Admin"
+    : message.senderName
+      || (conversation?.groupId ? conversation?.group?.members?.find((member) => member.id === message.senderId)?.displayName : conversation?.peer?.displayName)
+      || conversation?.peer?.userId
+      || "New message";
+  const title = isAdmin
+    ? "Metagram Admin"
+    : conversation?.groupId && groupName
+      ? `${senderName} · ${groupName}`
+      : senderName;
+  const body = message.text || message.media?.originalName || "You have a new message";
+
+  if (isAndroidNativeApp()) {
+    notifyAndroidPushBridge({
+      type: "show_message_notification",
+      pushType: isAdmin ? "admin" : conversation?.groupId ? "group" : "message",
+      conversationId: message.conversationId || "",
+      messageId: message.id || "",
+      senderId: message.senderId || "",
+      senderName,
+      groupName,
+      title,
+      body,
+      timestamp: Date.parse(message.createdAt || "") || Date.now()
+    });
+    return;
+  }
+
   if (document.visibilityState === "visible" || !("Notification" in window) || Notification.permission !== "granted") return;
-  const notification = new Notification("New Calculator alert", {
-    body: message.text || message.media?.originalName || "New message",
+  const notification = new Notification(title || "New message", {
+    body,
     tag: message.conversationId
   });
   notification.onclick = () => {
@@ -4199,6 +4551,11 @@ function notifyNewMessage(message) {
 }
 
 async function requestNotificationPermission() {
+  if (state.user?.notificationEnabled === false) return;
+  if (isAndroidNativeApp()) {
+    syncNotificationPreferencesToNative({ requestPermission: true });
+    return;
+  }
   if (!("Notification" in window) || Notification.permission !== "default") return;
   try {
     const permission = await Notification.requestPermission();
@@ -4245,7 +4602,7 @@ async function openConversationById(conversationId, messageId = null, knownConve
     state.lockedChatCode = "";
   }
   if (state.activeConversation?.id && state.activeConversation.id !== conversationId) {
-    await flushAfterViewingMessages(state.activeConversation.id);
+    flushAfterViewingMessages(state.activeConversation.id).catch(() => {});
   }
   state.mainTab = "chats";
   $("chatView").classList.remove("section-mode");
@@ -4262,10 +4619,13 @@ async function openConversationById(conversationId, messageId = null, knownConve
   state.selectionMode = false;
   state.selectedMessageIds.clear();
   $("chatView").classList.add("conversation-open");
+  syncActiveConversationToAndroid(conversationId);
   clearReplyComposer();
   if (state.socket?.connected) state.socket.emit("conversation:join", { conversationId });
   renderHeader();
   renderConversations();
+  state.messages = conversation.locked ? [] : loadCachedMessages(conversationId);
+  renderMessages({ preserveScroll: false });
   await loadMessages(conversationId);
   if (messageId) {
     const element = $("messages").querySelector(`[data-message="${CSS.escape(messageId)}"]`);
@@ -5091,25 +5451,88 @@ function callMediaConstraints(type = state.call.type) {
   const wantsVideo = type === "video";
   return {
     audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true
+      echoCancellation: { ideal: true },
+      noiseSuppression: { ideal: true },
+      autoGainControl: { ideal: true },
+      channelCount: 1,
+      sampleRate: { ideal: 48000 },
+      latency: { ideal: 0.02 }
     },
     video: wantsVideo ? {
       facingMode: $("cameraSelect")?.value || state.cameraFacingMode || "user",
-      width: { ideal: 640 },
-      height: { ideal: 360 },
-      frameRate: { ideal: 24, max: 30 }
+      width: { ideal: 640, max: 960 },
+      height: { ideal: 360, max: 540 },
+      frameRate: { ideal: 24, max: 24 }
     } : false
   };
+}
+
+function getCallIceServers() {
+  return Array.isArray(state.iceServers) && state.iceServers.length
+    ? state.iceServers
+    : [
+        { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun1.l.google.com:19302" },
+        { urls: "stun:stun2.l.google.com:19302" },
+        { urls: "stun:stun3.l.google.com:19302" }
+      ];
+}
+
+function updateCallAudioControlsUi() {
+  const muteBtn = $("toggleMuteCallBtn");
+  if (muteBtn) {
+    const muted = Boolean(state.call.muted);
+    muteBtn.classList.toggle("active", muted);
+    muteBtn.setAttribute("aria-pressed", String(muted));
+    muteBtn.title = muted ? "Unmute microphone" : "Mute microphone";
+    muteBtn.setAttribute("aria-label", muted ? "Unmute microphone" : "Mute microphone");
+  }
+  const speakerBtn = $("toggleSpeakerCallBtn");
+  if (speakerBtn) {
+    const speakerOn = Boolean(state.call.speakerOn);
+    speakerBtn.classList.toggle("active", speakerOn);
+    speakerBtn.setAttribute("aria-pressed", String(speakerOn));
+    speakerBtn.title = speakerOn ? "Speakerphone on" : "Speakerphone off";
+    speakerBtn.setAttribute("aria-label", speakerOn ? "Turn speakerphone off" : "Turn speakerphone on");
+  }
+}
+
+function toggleCallMute() {
+  const nextMuted = !state.call.muted;
+  state.call.muted = nextMuted;
+  state.call.localStream?.getAudioTracks().forEach((track) => {
+    track.enabled = !nextMuted;
+  });
+  updateCallAudioControlsUi();
+}
+
+function toggleCallSpeaker() {
+  const nextSpeaker = !state.call.speakerOn;
+  state.call.speakerOn = nextSpeaker;
+  updateCallAudioControlsUi();
+  if (state.call.conversationId) {
+    notifyAndroidPushBridge({
+      type: "call_audio_route",
+      conversationId: state.call.conversationId,
+      speaker: nextSpeaker
+    });
+  }
 }
 
 async function ensureCallMedia(type = state.call.type) {
   if (state.call.localStream) return state.call.localStream;
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("Calling is not supported in this browser.");
-  state.call.localStream = await navigator.mediaDevices.getUserMedia(callMediaConstraints(type));
-  $("localVideo").srcObject = state.call.localStream;
-  return state.call.localStream;
+  const stream = await navigator.mediaDevices.getUserMedia(callMediaConstraints(type));
+  stream.getAudioTracks().forEach((track) => {
+    if ("contentHint" in track) track.contentHint = "speech";
+    track.enabled = !state.call.muted;
+  });
+  stream.getVideoTracks().forEach((track) => {
+    if ("contentHint" in track) track.contentHint = "motion";
+  });
+  state.call.localStream = stream;
+  $("localVideo").srcObject = stream;
+  return stream;
 }
 
 async function switchCallCamera(targetFacingMode = null) {
@@ -5166,13 +5589,17 @@ function supportedRecordingMime(type) {
 function mixedCallAudioStream(localStream, remoteStream) {
   const AudioContextClass = window.AudioContext || window.webkitAudioContext;
   const context = new AudioContextClass();
+  state.call.recorderAudioContext = context;
   const destination = context.createMediaStreamDestination();
   [localStream, remoteStream].forEach((stream) => {
     if (!stream?.getAudioTracks().length) return;
     const source = context.createMediaStreamSource(stream);
     source.connect(destination);
   });
-  destination.stream.addEventListener("inactive", () => context.close().catch(() => {}), { once: true });
+  destination.stream.addEventListener("inactive", () => {
+    if (state.call.recorderAudioContext === context) state.call.recorderAudioContext = null;
+    context.close().catch(() => {});
+  }, { once: true });
   return destination.stream;
 }
 
@@ -5269,42 +5696,148 @@ function startCallRecording() {
   }
 }
 
-function createPeerConnection() {
+function tuneCallSenders(peerConnection) {
+  if (!peerConnection?.getSenders) return;
+  for (const sender of peerConnection.getSenders()) {
+    if (sender.track?.kind !== "video" || typeof sender.getParameters !== "function") continue;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings?.length) params.encodings = [{}];
+      params.encodings[0].maxBitrate = 450000;
+      params.encodings[0].maxFramerate = 24;
+      sender.setParameters(params).catch(() => {});
+    } catch {
+    }
+  }
+}
+
+function attachRemoteTrackToCall(track, receiver = null) {
+  if (!track) return;
+  if (receiver) {
+    try {
+      if ("playoutDelayHint" in receiver) receiver.playoutDelayHint = 0.05;
+      if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 50;
+    } catch {
+    }
+  }
+  const remoteStream = state.call.remoteStream instanceof MediaStream ? state.call.remoteStream : new MediaStream();
+  remoteStream.getTracks()
+    .filter((existing) => existing.kind === track.kind && existing.id !== track.id)
+    .forEach((existing) => remoteStream.removeTrack(existing));
+  if (!remoteStream.getTracks().some((existing) => existing.id === track.id)) {
+    remoteStream.addTrack(track);
+  }
+  state.call.remoteStream = remoteStream;
+
+  const remoteAudioEl = $("remoteAudio");
+  const remoteVideoEl = $("remoteVideo");
+  if (remoteVideoEl) {
+    remoteVideoEl.muted = true;
+    remoteVideoEl.volume = 0;
+    if (remoteStream.getVideoTracks().length) {
+      remoteVideoEl.srcObject = remoteStream;
+      remoteVideoEl.play?.().catch(() => {});
+    }
+  }
+  if (remoteAudioEl) {
+    const audioTracks = remoteStream.getAudioTracks();
+    if (audioTracks.length) {
+      remoteAudioEl.muted = false;
+      remoteAudioEl.srcObject = new MediaStream(audioTracks);
+      remoteAudioEl.play?.().catch(() => {});
+    }
+  }
+}
+
+async function flushPendingIceCandidates(peerConnection, callSessionId) {
+  if (!peerConnection?.remoteDescription || !state.call.pendingIceCandidates?.length) return;
+  const queued = state.call.pendingIceCandidates.splice(0, state.call.pendingIceCandidates.length);
+  for (const candidate of queued) {
+    if (!state.call.active || state.call.callSessionId !== callSessionId) return;
+    try {
+      await peerConnection.addIceCandidate(new RTCIceCandidate(candidate));
+    } catch (error) {
+      console.warn("Buffered ICE candidate failed:", error);
+    }
+  }
+}
+
+function createPeerConnection(callSessionId = state.call.callSessionId) {
   const peerConnection = new RTCPeerConnection({
-    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+    iceServers: getCallIceServers(),
+    iceCandidatePoolSize: 2,
     bundlePolicy: "max-bundle",
     rtcpMuxPolicy: "require"
   });
   peerConnection.onicecandidate = (event) => {
+    if (!state.call.active || state.call.callSessionId !== callSessionId) return;
     if (event.candidate) sendCallSignal({ type: "candidate", candidate: event.candidate });
   };
   peerConnection.ontrack = (event) => {
-    state.call.remoteStream = event.streams[0];
-    $("remoteAudio").srcObject = state.call.remoteStream;
-    $("remoteVideo").srcObject = state.call.remoteStream;
+    if (!state.call.active || state.call.callSessionId !== callSessionId) return;
+    attachRemoteTrackToCall(event.track, event.receiver || null);
     startCallRecording();
   };
   peerConnection.onconnectionstatechange = () => {
-    if (peerConnection.connectionState === "connected") startCallRecording();
-    if (["failed", "disconnected", "closed"].includes(peerConnection.connectionState)) endCall(false);
+    if (!state.call.active || state.call.callSessionId !== callSessionId) return;
+    const connectionState = peerConnection.connectionState;
+    if (connectionState === "connected") {
+      clearTimeout(state.call.disconnectTimer);
+      state.call.disconnectTimer = null;
+      $("callStatus").textContent = "Connected.";
+      startCallRecording();
+      return;
+    }
+    if (connectionState === "disconnected") {
+      $("callStatus").textContent = "Reconnecting...";
+      clearTimeout(state.call.disconnectTimer);
+      try {
+        peerConnection.restartIce?.();
+      } catch {
+      }
+      state.call.disconnectTimer = setTimeout(() => {
+        state.call.disconnectTimer = null;
+        if (!state.call.active || state.call.callSessionId !== callSessionId) return;
+        if (["disconnected", "failed", "closed"].includes(peerConnection.connectionState)) {
+          endCall(false);
+        }
+      }, 4500);
+      return;
+    }
+    if (connectionState === "failed" || connectionState === "closed") {
+      clearTimeout(state.call.disconnectTimer);
+      state.call.disconnectTimer = null;
+      endCall(false);
+    }
   };
   state.call.peerConnection = peerConnection;
   return peerConnection;
 }
 
 async function prepareCall({ conversationId, peerId, incoming = false, type = "voice", shouldRecord = false }) {
+  if (state.call.preparePromise && state.call.active && state.call.conversationId === conversationId && state.call.peerId === peerId) {
+    return state.call.preparePromise;
+  }
   const acceptingIncomingCall = state.call.active
     && state.call.incoming
     && state.call.conversationId === conversationId
     && state.call.peerId === peerId
     && !incoming;
   if (!acceptingIncomingCall) endCall(false);
+  const callSessionId = acceptingIncomingCall && state.call.callSessionId
+    ? state.call.callSessionId
+    : (state.call.callSessionId || 0) + 1;
+  state.call.callSessionId = callSessionId;
   state.call.conversationId = conversationId;
   state.call.peerId = peerId;
   state.call.incoming = incoming;
   state.call.type = type;
   state.call.shouldRecord = shouldRecord;
   state.call.active = true;
+  state.call.muted = false;
+  state.call.speakerOn = type === "video";
+  state.call.pendingIceCandidates = [];
+  state.call.signalChain = Promise.resolve();
   state.call.viewMode = "default";
   $("callTitle").textContent = type === "video" ? "Video call" : "Voice call";
   $("callModal").classList.remove("hidden");
@@ -5312,15 +5845,32 @@ async function prepareCall({ conversationId, peerId, incoming = false, type = "v
   $("switchCallCameraBtn").classList.toggle("hidden", type !== "video");
   $("toggleCallViewBtn").classList.toggle("hidden", type !== "video");
   updateCallViewMode();
+  updateCallAudioControlsUi();
   $("incomingCallActions").classList.toggle("hidden", !incoming);
   $("endCallBtn").classList.toggle("hidden", incoming);
   $("callBtn").classList.add("active-call");
   $("videoCallBtn").classList.add("active-call");
-  const stream = await ensureCallMedia(type);
-  const peerConnection = createPeerConnection();
-  stream.getTracks().forEach((track) => peerConnection.addTrack(track, stream));
-  renderHeader();
-  return peerConnection;
+  if (!incoming) {
+    notifyAndroidPushBridge({
+      type: "call_state",
+      state: "connecting",
+      conversationId,
+      callType: type === "video" ? "video" : "voice"
+    });
+  }
+  const preparePromise = (async () => {
+    const stream = await ensureCallMedia(type);
+    if (!state.call.active || state.call.callSessionId !== callSessionId) return null;
+    const peerConnection = createPeerConnection(callSessionId);
+    stream.getTracks().forEach((track) => peerConnection.addTrack(track, stream));
+    tuneCallSenders(peerConnection);
+    renderHeader();
+    return peerConnection;
+  })().finally(() => {
+    if (state.call.preparePromise === preparePromise) state.call.preparePromise = null;
+  });
+  state.call.preparePromise = preparePromise;
+  return preparePromise;
 }
 
 async function startCall(type = "voice") {
@@ -5333,7 +5883,7 @@ async function startCall(type = "voice") {
   state.call.historyId = null;
   state.call.historyState = { id: null, promise: Promise.resolve() };
   state.call.connectedAt = null;
-  await persistCallHistory(state.call, "calling");
+  persistCallHistory(state.call, "calling");
   state.socket.emit("call:invite", { conversationId: state.activeConversation.id, callType: type });
   armCallRingTimeout();
 }
@@ -5353,6 +5903,7 @@ function showIncomingCall({ conversationId, fromUserId, fromName, callType = "vo
     state.socket.emit("call:reject", { conversationId, targetUserId: fromUserId });
     return;
   }
+  state.call.callSessionId = (state.call.callSessionId || 0) + 1;
   state.call.conversationId = conversationId;
   state.call.peerId = fromUserId;
   state.call.incoming = true;
@@ -5361,6 +5912,10 @@ function showIncomingCall({ conversationId, fromUserId, fromName, callType = "vo
   state.call.historyId = null;
   state.call.historyState = { id: null, promise: Promise.resolve() };
   state.call.connectedAt = null;
+  state.call.pendingIceCandidates = [];
+  state.call.signalChain = Promise.resolve();
+  state.call.muted = false;
+  state.call.speakerOn = callType === "video";
   state.call.active = true;
   $("callTitle").textContent = `${fromName || "User"} is calling`;
   $("callStatus").textContent = callType === "video" ? "Incoming video call" : "Incoming voice call";
@@ -5368,9 +5923,19 @@ function showIncomingCall({ conversationId, fromUserId, fromName, callType = "vo
   $("switchCallCameraBtn").classList.toggle("hidden", callType !== "video");
   $("toggleCallViewBtn").classList.toggle("hidden", callType !== "video");
   updateCallViewMode();
+  updateCallAudioControlsUi();
   $("incomingCallActions").classList.remove("hidden");
   $("endCallBtn").classList.add("hidden");
   $("callModal").classList.remove("hidden");
+  notifyAndroidPushBridge({
+    type: "call_state",
+    state: "ringing",
+    conversationId,
+    senderId: fromUserId || "",
+    senderName: fromName || "User",
+    callType: callType === "video" ? "video" : "voice",
+    notificationEnabled: state.user?.notificationEnabled !== false
+  });
   persistCallHistory(state.call, "calling");
   armCallRingTimeout();
 }
@@ -5379,13 +5944,18 @@ async function acceptIncomingCall() {
   const { conversationId, peerId, type } = state.call;
   clearTimeout(state.call.ringTimeout);
   state.call.ringTimeout = null;
-  notifyAndroidPushBridge({ type: "call_state", state: "accepted", conversationId });
+  notifyAndroidPushBridge({
+    type: "call_state",
+    state: "accepted",
+    conversationId,
+    callType: type === "video" ? "video" : "voice"
+  });
   $("incomingCallActions").classList.add("hidden");
   $("endCallBtn").classList.remove("hidden");
   $("callStatus").textContent = "Connecting...";
   await prepareCall({ conversationId, peerId, incoming: false, type, shouldRecord: false });
   state.call.connectedAt = Date.now();
-  await persistCallHistory(state.call, "connected");
+  persistCallHistory(state.call, "connected");
   state.socket.emit("call:accept", { conversationId, targetUserId: peerId });
 }
 
@@ -5428,6 +5998,13 @@ function notifyAndroidPushBridge(payload) {
 
 function handleNativeCallAction({ conversationId, fromUserId, fromName = "User", callType = "voice", callAction = "" }) {
   if (!conversationId || !fromUserId || !state.user) return;
+  if (callAction === "decline") {
+    if (state.call.active && state.call.conversationId === conversationId) {
+      state.socket?.emit("call:reject", { conversationId, targetUserId: fromUserId });
+      endCall(false, "rejected");
+    }
+    return;
+  }
   if (!$("calculatorPrivacyView").classList.contains("hidden") || (privacyEnabled() && !state.privacyToken && navigator.onLine)) {
     state.pendingLaunchAction = {
       type: "call",
@@ -5444,9 +6021,6 @@ function handleNativeCallAction({ conversationId, fromUserId, fromName = "User",
   }
   if (callAction === "accept") {
     acceptIncomingCall().catch(() => {});
-  } else if (callAction === "decline") {
-    state.socket?.emit("call:reject", { conversationId, targetUserId: fromUserId });
-    endCall(false, "rejected");
   }
 }
 
@@ -5575,26 +6149,57 @@ function sendCallSignal(signal) {
 }
 
 async function handleCallSignal({ conversationId, fromUserId, signal }) {
-  if (state.call.conversationId !== conversationId || state.call.peerId !== fromUserId) return;
-  let peerConnection = state.call.peerConnection;
-  if (!peerConnection) {
-    await prepareCall({ conversationId, peerId: fromUserId, incoming: false, type: state.call.type });
-    peerConnection = state.call.peerConnection;
+  if (!state.call.active || state.call.conversationId !== conversationId || state.call.peerId !== fromUserId || !signal) {
+    return;
   }
-  if (signal.type === "offer") {
-    await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-    const answer = await peerConnection.createAnswer();
-    await peerConnection.setLocalDescription(answer);
-    sendCallSignal({ type: "answer", sdp: answer });
-    $("callStatus").textContent = "Connected.";
-  }
-  if (signal.type === "answer") {
-    await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-    $("callStatus").textContent = "Connected.";
-  }
-  if (signal.type === "candidate" && signal.candidate) {
-    await peerConnection.addIceCandidate(new RTCIceCandidate(signal.candidate));
-  }
+  const callSessionId = state.call.callSessionId;
+  const runSignal = async () => {
+    if (!state.call.active || state.call.callSessionId !== callSessionId) return;
+    let peerConnection = state.call.peerConnection;
+    if (!peerConnection) {
+      await prepareCall({ conversationId, peerId: fromUserId, incoming: false, type: state.call.type });
+      if (!state.call.active || state.call.callSessionId !== callSessionId) return;
+      peerConnection = state.call.peerConnection;
+    }
+    if (!peerConnection) return;
+
+    if (signal.type === "offer" && signal.sdp) {
+      if (peerConnection.signalingState !== "stable") {
+        if (peerConnection.signalingState === "have-local-offer") {
+          await peerConnection.setLocalDescription({ type: "rollback" }).catch(() => {});
+        } else {
+          return;
+        }
+      }
+      await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+      await flushPendingIceCandidates(peerConnection, callSessionId);
+      const answer = await peerConnection.createAnswer();
+      if (!state.call.active || state.call.callSessionId !== callSessionId) return;
+      await peerConnection.setLocalDescription(answer);
+      sendCallSignal({ type: "answer", sdp: peerConnection.localDescription || answer });
+      $("callStatus").textContent = "Connected.";
+      return;
+    }
+
+    if (signal.type === "answer" && signal.sdp) {
+      if (peerConnection.signalingState !== "have-local-offer") return;
+      await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+      await flushPendingIceCandidates(peerConnection, callSessionId);
+      $("callStatus").textContent = "Connected.";
+      return;
+    }
+
+    if (signal.type === "candidate" && signal.candidate) {
+      if (!peerConnection.remoteDescription) {
+        state.call.pendingIceCandidates.push(signal.candidate);
+        return;
+      }
+      await peerConnection.addIceCandidate(new RTCIceCandidate(signal.candidate));
+    }
+  };
+  const nextChain = (state.call.signalChain || Promise.resolve()).then(runSignal);
+  state.call.signalChain = nextChain.catch(() => {});
+  return nextChain;
 }
 
 function endCall(notifyPeer = true, status = null) {
@@ -5610,20 +6215,28 @@ function endCall(notifyPeer = true, status = null) {
     state.socket.emit("call:end", { conversationId, targetUserId: peerId, callStatus: finalStatus });
   }
   clearTimeout(call.ringTimeout);
+  clearTimeout(call.disconnectTimer);
   if (conversationId && peerId && (call.historyId || call.historyState)) {
     const durationSeconds = call.connectedAt ? Math.floor((Date.now() - call.connectedAt) / 1000) : 0;
     persistCallHistory(call, finalStatus, durationSeconds);
   }
   if (state.call.recorder?.state === "recording") state.call.recorder.stop();
+  state.call.recorderAudioContext?.close?.().catch(() => {});
   state.call.peerConnection?.close();
   state.call.localStream?.getTracks().forEach((track) => track.stop());
   state.call.remoteStream?.getTracks().forEach((track) => track.stop());
   if (state.call.recorderAnimation) cancelAnimationFrame(state.call.recorderAnimation);
   state.call = {
+    callSessionId: (call.callSessionId || 0) + 1,
     peerConnection: null,
     localStream: null,
     remoteStream: null,
+    preparePromise: null,
+    signalChain: Promise.resolve(),
+    pendingIceCandidates: [],
+    disconnectTimer: null,
     recorder: null,
+    recorderAudioContext: null,
     recorderStream: null,
     recorderChunks: [],
     recorderCanvas: null,
@@ -5639,19 +6252,24 @@ function endCall(notifyPeer = true, status = null) {
     shouldRecord: false,
     incoming: false,
     active: false,
+    muted: false,
+    speakerOn: false,
     viewMode: "default"
   };
   $("remoteAudio").srcObject = null;
   $("remoteVideo").srcObject = null;
+  $("remoteVideo").muted = true;
   $("localVideo").srcObject = null;
   $("callVideoGrid").classList.add("hidden");
   $("switchCallCameraBtn").classList.add("hidden");
+  $("toggleCallViewBtn").classList.add("hidden");
   $("callModal").classList.add("hidden");
   $("incomingCallActions").classList.add("hidden");
   $("endCallBtn").classList.remove("hidden");
   $("callBtn").classList.remove("active-call");
   $("videoCallBtn").classList.remove("active-call");
   $("callVideoGrid").classList.remove("swap-view");
+  updateCallAudioControlsUi();
   renderHeader();
 }
 
@@ -6638,6 +7256,7 @@ $("backBtn").addEventListener("click", async () => {
     renderMessages();
   }
   $("chatView").classList.remove("conversation-open");
+  syncActiveConversationToAndroid("");
 });
 $("chatView").addEventListener("click", (event) => {
   const tabButton = event.target.closest("[data-main-tab]");
@@ -7320,6 +7939,12 @@ $("cameraSelect").addEventListener("change", () => {
     switchCallCamera(state.cameraFacingMode);
   }
 });
+$("toggleMuteCallBtn")?.addEventListener("click", () => {
+  toggleCallMute();
+});
+$("toggleSpeakerCallBtn")?.addEventListener("click", () => {
+  toggleCallSpeaker();
+});
 $("switchCallCameraBtn").addEventListener("click", () => {
   switchCallCamera();
 });
@@ -7552,6 +8177,15 @@ $("profileForm").addEventListener("submit", async (event) => {
     }
     const profileResult = await api("/api/me", { method: "PATCH", body: JSON.stringify(body) });
     state.user = profileResult.user;
+    const notificationsEnabled = state.user?.notificationEnabled !== false;
+    syncNotificationPreferencesToNative({ requestPermission: notificationsEnabled });
+    if (!isAndroidNativeApp()) {
+      if (notificationsEnabled) {
+        requestNotificationPermission().catch(() => {});
+      } else {
+        unregisterPushSubscription().catch(() => {});
+      }
+    }
     if (!privacyBody.code || deferPrivacyEnable) {
       const settings = deferPrivacyEnable
         ? { ...privacyBody, code: "", currentPassword: "" }
@@ -7560,7 +8194,11 @@ $("profileForm").addEventListener("submit", async (event) => {
       state.user = privacyResult.user;
     }
     cacheCurrentUser();
-    if (/^\d{6}$/.test(privacyBody.code)) cacheOfflineUnlockCode(privacyBody.code);
+    if (!privacyEnabled()) {
+      clearOfflineUnlockCode();
+    } else if (/^\d{6}$/.test(privacyBody.code)) {
+      cacheOfflineUnlockCode(privacyBody.code);
+    }
     if (privacyEnabled() && !state.privacyToken) {
       $("privacyCodeInput").value = "";
       $("profileMessage").textContent = "";
@@ -8111,4 +8749,4 @@ window.addEventListener("online", async () => {
 renderEmojiPicker();
 if ($("cameraSelect")) $("cameraSelect").value = state.cameraFacingMode;
 enhanceNativeSelects();
-bootstrap();
+state.bootstrapPromise = bootstrap();

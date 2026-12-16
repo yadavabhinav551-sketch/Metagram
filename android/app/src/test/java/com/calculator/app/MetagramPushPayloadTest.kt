@@ -1,0 +1,172 @@
+package com.calculator.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MetagramPushPayloadTest {
+
+    @Test
+    fun `parses direct message payload and builds conversation deep link`() {
+        val payload = MetagramPushPayload.fromMap(
+            mapOf(
+                "type" to "message",
+                "conversationId" to "conv-123",
+                "messageId" to "msg-456",
+                "senderId" to "user-1",
+                "senderName" to "Abhi",
+                "title" to "Abhi",
+                "body" to "Hello there",
+                "timestamp" to "1797133247000"
+            )
+        )
+
+        assertEquals(MetagramPushType.MESSAGE, payload.type)
+        assertEquals("conv-123", payload.conversationId)
+        assertEquals("Abhi", payload.title)
+        assertEquals("Hello there", payload.body)
+        assertEquals(1797133247000L, payload.timestampMillis)
+        assertEquals(
+            "https://metagram-wfbe.onrender.com/?conversationId=conv-123",
+            payload.buildConversationUrl()
+        )
+    }
+
+    @Test
+    fun `parses map payload with pushType fallback`() {
+        val payload = MetagramPushPayload.fromMap(
+            mapOf(
+                "pushType" to "group",
+                "conversationId" to "grp-1",
+                "messageId" to "m-9",
+                "senderId" to "u-5",
+                "senderName" to "Riya",
+                "groupName" to "Friends",
+                "title" to "Riya · Friends",
+                "body" to "Hey everyone",
+                "timestamp" to "1797133248000"
+            )
+        )
+
+        assertEquals(MetagramPushType.GROUP, payload.type)
+        assertEquals("grp-1", payload.conversationId)
+        assertEquals("Friends", payload.groupName)
+        assertEquals("Riya · Friends", payload.title)
+        assertEquals("Hey everyone", payload.body)
+    }
+
+    @Test
+    fun `parses incoming video call payload and encodes call action deep link`() {
+        val payload = MetagramPushPayload.fromMap(
+            mapOf(
+                "type" to "call_incoming",
+                "conversationId" to "conv 1",
+                "senderId" to "user_2",
+                "senderName" to "Abhi Yadav",
+                "callType" to "video"
+            )
+        )
+
+        assertEquals(MetagramPushType.CALL_INCOMING, payload.type)
+        assertTrue(payload.isVideoCall)
+        val url = payload.buildIncomingCallUrl("accept")
+        assertTrue(url.startsWith("https://metagram-wfbe.onrender.com/?"))
+        assertTrue(url.contains("conversationId=conv+1"))
+        assertTrue(url.contains("incomingCall=1"))
+        assertTrue(url.contains("fromUserId=user_2"))
+        assertTrue(url.contains("fromName=Abhi+Yadav"))
+        assertTrue(url.contains("callType=video"))
+        assertTrue(url.contains("callAction=accept"))
+    }
+
+    @Test
+    fun `missed call outcome covers missed no_answer and cancelled`() {
+        assertTrue(MetagramPushPayload.fromMap(mapOf("type" to "call_ended", "callStatus" to "missed")).isMissedCallOutcome)
+        assertTrue(MetagramPushPayload.fromMap(mapOf("type" to "call_ended", "callStatus" to "no_answer")).isMissedCallOutcome)
+        assertTrue(MetagramPushPayload.fromMap(mapOf("type" to "call_ended", "callStatus" to "cancelled")).isMissedCallOutcome)
+        assertFalse(MetagramPushPayload.fromMap(mapOf("type" to "call_ended", "callStatus" to "completed")).isMissedCallOutcome)
+        assertFalse(MetagramPushPayload.fromMap(mapOf("type" to "call_ended", "callStatus" to "rejected")).isMissedCallOutcome)
+    }
+
+    @Test
+    fun `foreground duplicate suppression respects active chat and calculator lock`() {
+        val message = MetagramPushPayload.fromMap(mapOf("type" to "message", "conversationId" to "c1"))
+        val callIncoming = MetagramPushPayload.fromMap(mapOf("type" to "call_incoming", "conversationId" to "c1"))
+        val callEnded = MetagramPushPayload.fromMap(mapOf("type" to "call_ended", "conversationId" to "c1", "callStatus" to "missed"))
+
+        assertTrue(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                message,
+                isAppForeground = true,
+                isInActiveCall = false,
+                isCalculatorLocked = false,
+                activeConversationId = "c1"
+            )
+        )
+        assertFalse(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                message,
+                isAppForeground = true,
+                isInActiveCall = false,
+                isCalculatorLocked = false,
+                activeConversationId = "c2"
+            )
+        )
+        assertFalse(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                message,
+                isAppForeground = true,
+                isInActiveCall = false,
+                isCalculatorLocked = true,
+                activeConversationId = "c1"
+            )
+        )
+        assertFalse(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                message,
+                isAppForeground = false,
+                isInActiveCall = false
+            )
+        )
+
+        assertTrue(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                callIncoming,
+                isAppForeground = true,
+                isInActiveCall = false,
+                isCalculatorLocked = false
+            )
+        )
+        assertFalse(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                callIncoming,
+                isAppForeground = true,
+                isInActiveCall = false,
+                isCalculatorLocked = true
+            )
+        )
+        assertTrue(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                callIncoming,
+                isAppForeground = true,
+                isInActiveCall = true,
+                isCalculatorLocked = true
+            )
+        )
+        assertFalse(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                callIncoming,
+                isAppForeground = false,
+                isInActiveCall = false
+            )
+        )
+        assertFalse(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                callEnded,
+                isAppForeground = false,
+                isInActiveCall = false
+            )
+        )
+    }
+}
