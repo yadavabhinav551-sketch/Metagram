@@ -1139,11 +1139,14 @@ async function handleGoogleCredential(response) {
   }
   if (state.googleFlow !== "auth") return;
   $("authError").textContent = "";
+  $("authSuccess").textContent = "Verifying Google account...";
+  $("authSuccess").classList.remove("hidden");
   try {
     const result = await api("/api/auth/google", {
       method: "POST",
       body: JSON.stringify({ credential: response.credential })
     });
+    $("authSuccess").classList.add("hidden");
     if (result.setupToken) {
       state.googleSetupToken = result.setupToken;
       state.googleOnboardingUserIdChecked = "";
@@ -1168,7 +1171,9 @@ async function handleGoogleCredential(response) {
     }
     await establishSession(result);
   } catch (error) {
+    $("authSuccess").classList.add("hidden");
     $("authError").textContent = error.message;
+    $("authError")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }
 }
 
@@ -7055,10 +7060,8 @@ window.__metagramHandleNativeGoogleCredential = (payload) => {
   if (!payload || typeof payload !== "object") return false;
   const flow = payload.flow || state.googleFlow || "auth";
   state.nativeGoogleAuthActive = false;
-  if (flow === "auth") {
-    $("authSuccess")?.classList.add("hidden");
-  }
   if (payload.cancelled) {
+    if (flow === "auth") $("authSuccess")?.classList.add("hidden");
     if (flow === "pending-verification") {
       $("firstLoginEmailVerificationStatus").textContent = "Google verification was cancelled. Tap again to continue.";
     } else if (flow === "password-reset") {
@@ -7071,6 +7074,7 @@ window.__metagramHandleNativeGoogleCredential = (payload) => {
     return true;
   }
   if (payload.error || !payload.credential) {
+    if (flow === "auth") $("authSuccess")?.classList.add("hidden");
     const msg = payload.error || "Google verification failed. Please try again.";
     if (flow === "pending-verification") $("firstLoginEmailVerificationStatus").textContent = msg;
     else if (flow === "password-reset") $("passwordChangeMessage").textContent = msg;
@@ -7089,7 +7093,9 @@ window.__metagramHandleNativeGoogleCredential = (payload) => {
   state.lastNativeGoogleCredentialAt = now;
   state.googleFlow = flow;
   if (flow === "auth" && $("authView").classList.contains("hidden")) {
+    state.nativeGoogleAuthActive = true;
     Promise.resolve(showAuth()).then(() => {
+      state.nativeGoogleAuthActive = false;
       state.googleFlow = "auth";
       handleGoogleCredential({ credential: payload.credential });
     });

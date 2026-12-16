@@ -67,15 +67,6 @@ import androidx.webkit.WebViewFeature
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
-import androidx.credentials.CredentialManager
-import androidx.credentials.CredentialManagerCallback
-import androidx.credentials.CustomCredential
-import androidx.credentials.GetCredentialRequest
-import androidx.credentials.GetCredentialResponse
-import androidx.credentials.exceptions.GetCredentialCancellationException
-import androidx.credentials.exceptions.GetCredentialException
-import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.material.snackbar.Snackbar
 import org.json.JSONArray
 import org.json.JSONObject
@@ -480,10 +471,17 @@ class MainActivity : AppCompatActivity() {
             rootContainer.isForceDarkAllowed = false
         }
 
+        if (savedInstanceState != null) {
+            pendingGoogleAuthFlow = savedInstanceState.getString(STATE_PENDING_GOOGLE_AUTH_FLOW)
+            pendingGoogleAuthState = savedInstanceState.getString(STATE_PENDING_GOOGLE_AUTH_STATE)
+            pendingGoogleAuthViaCustomTab = savedInstanceState.getBoolean(STATE_PENDING_GOOGLE_AUTH_BROWSER, false)
+        }
+
         val launchCallAction = intent?.getStringExtra(MetagramNotificationHelper.EXTRA_CALL_ACTION).orEmpty()
         val isGoogleAuthCallbackOnCreate = isGoogleAuthCallbackIntent(intent)
+        val isPendingBrowserGoogleAuth = pendingGoogleAuthViaCustomTab && !pendingGoogleAuthState.isNullOrBlank()
         val hasPrivacyLock = MetagramPushTokenManager.hasPrivacyLockEnabledInCachedUser(applicationContext)
-        if ((launchCallAction.isNotBlank() || isGoogleAuthCallbackOnCreate) && !hasPrivacyLock) {
+        if ((launchCallAction.isNotBlank() || isGoogleAuthCallbackOnCreate || isPendingBrowserGoogleAuth) && !hasPrivacyLock) {
             isCalculatorLocked = false
             MetagramAppState.isCalculatorLocked = false
             calculatorOverlay.visibility = View.GONE
@@ -2363,77 +2361,24 @@ class MainActivity : AppCompatActivity() {
         pendingGoogleAuthFlow = flow
         pendingGoogleAuthState = stateNonce
         setWebNativeOverlayOpen(true)
-
-        try {
-            val credentialManager = CredentialManager.create(this)
-            val signInOption = GetSignInWithGoogleOption.Builder(clientId).build()
-            val request = GetCredentialRequest.Builder()
-                .addCredentialOption(signInOption)
-                .build()
-            credentialManager.getCredentialAsync(
-                this,
-                request,
-                null,
-                ContextCompat.getMainExecutor(this),
-                object : CredentialManagerCallback<GetCredentialResponse, GetCredentialException> {
-                    override fun onResult(result: GetCredentialResponse) {
-                        val cred = result.credential
-                        if (cred is CustomCredential && cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                            val token = runCatching { GoogleIdTokenCredential.createFrom(cred.data).idToken }.getOrDefault("")
-                            if (token.isNotBlank()) {
-                                Log.i(TAG, "CredentialManager returned Google ID token (flow=$flow)")
-                                runOnUiThread {
-                                    pendingGoogleAuthState = null
-                                    pendingGoogleAuthFlow = null
-                                    pendingGoogleAuthViaCustomTab = false
-                                    setWebNativeOverlayOpen(false)
-                                    dispatchGoogleAuthResultToWebView(
-                                        JSONObject().apply {
-                                            put("flow", flow)
-                                            put("credential", token)
-                                        }
-                                    )
-                                }
-                                return
-                            }
-                        }
-                        Log.w(TAG, "CredentialManager returned unexpected credential type=${cred.type}; falling back to Chrome Custom Tab")
-                        runOnUiThread {
-                            launchChromeCustomTabGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
-                        }
-                    }
-
-                    override fun onError(e: GetCredentialException) {
-                        if (e is GetCredentialCancellationException) {
-                            Log.i(TAG, "CredentialManager cancelled by user (flow=$flow)")
-                            runOnUiThread {
-                                pendingGoogleAuthState = null
-                                pendingGoogleAuthFlow = null
-                                pendingGoogleAuthViaCustomTab = false
-                                setWebNativeOverlayOpen(false)
-                                dispatchGoogleAuthResultToWebView(
-                                    JSONObject().apply {
-                                        put("flow", flow)
-                                        put("cancelled", true)
-                                    }
-                                )
-                            }
-                            return
-                        }
-                        Log.w(TAG, "CredentialManager failed (${e.javaClass.simpleName}: ${e.message}); falling back to Chrome Custom Tab")
-                        runOnUiThread {
-                            launchChromeCustomTabGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
-                        }
-                    }
-                }
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "CredentialManager exception (${e.message}); falling back to Chrome Custom Tab")
-            launchChromeCustomTabGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
-        }
+        launchBrowserGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
     }
 
-    private fun launchChromeCustomTabGoogleAuth(
+    private fun resolveInstalledChromePackage(uri: Uri): String? {
+        val candidates = listOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev")
+        for (pkg in candidates) {
+            val probe = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                setPackage(pkg)
+            }
+            if (packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY) != null) {
+                return pkg
+            }
+        }
+        return null
+    }
+
+    private fun launchBrowserGoogleAuth(
         clientId: String,
         flow: String,
         stateNonce: String,
@@ -2450,6 +2395,23 @@ class MainActivity : AppCompatActivity() {
         }
         val authUri = builder.build()
 
+        pendingGoogleAuthViaCustomTab = true
+        val chromePkg = resolveInstalledChromePackage(authUri)
+        if (!chromePkg.isNullOrBlank()) {
+            try {
+                Log.i(TAG, "Launching Google auth in Chrome ($chromePkg, flow=$flow)")
+                startActivity(
+                    Intent(Intent.ACTION_VIEW, authUri).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                        setPackage(chromePkg)
+                    }
+                )
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Direct Chrome launch failed (${e.message}); trying Custom Tabs fallback")
+            }
+        }
+
         val barColor = Color.parseColor(if (theme == "dark") "#111B21" else "#F7F8FA")
         val colorParams = CustomTabColorSchemeParams.Builder()
             .setToolbarColor(barColor)
@@ -2458,39 +2420,47 @@ class MainActivity : AppCompatActivity() {
             .setDefaultColorSchemeParams(colorParams)
             .setShowTitle(true)
             .build()
-        val chromePkg = CustomTabsClient.getPackageName(
+        val customTabsPkg = CustomTabsClient.getPackageName(
             this,
             listOf("com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.sec.android.app.sbrowser"),
-            false
+            true
         )
-        if (!chromePkg.isNullOrBlank()) {
-            customTabsIntent.intent.setPackage(chromePkg)
+        if (!customTabsPkg.isNullOrBlank()) {
+            customTabsIntent.intent.setPackage(customTabsPkg)
         }
-        pendingGoogleAuthViaCustomTab = true
         try {
+            Log.i(TAG, "Launching Google auth in Custom Tabs (pkg=$customTabsPkg, flow=$flow)")
             customTabsIntent.launchUrl(this, authUri)
         } catch (_: Exception) {
-            pendingGoogleAuthViaCustomTab = false
-            pendingGoogleAuthState = null
-            pendingGoogleAuthFlow = null
-            setWebNativeOverlayOpen(false)
-            dispatchGoogleAuthResultToWebView(
-                JSONObject().apply {
-                    put("flow", flow)
-                    put("error", "Could not open Google account verification. Please ensure Chrome is enabled.")
-                }
-            )
+            try {
+                startActivity(
+                    Intent(Intent.ACTION_VIEW, authUri).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                    }
+                )
+            } catch (_: Exception) {
+                pendingGoogleAuthViaCustomTab = false
+                pendingGoogleAuthState = null
+                pendingGoogleAuthFlow = null
+                setWebNativeOverlayOpen(false)
+                dispatchGoogleAuthResultToWebView(
+                    JSONObject().apply {
+                        put("flow", flow)
+                        put("error", "Could not open Google account verification. Please ensure Chrome is enabled.")
+                    }
+                )
+            }
         }
     }
 
     private fun scheduleCustomTabGoogleAuthRelayCheckIfNeeded() {
         mainHandler.removeCallbacks(customTabRelayCheckRunnable)
         if (pendingGoogleAuthViaCustomTab && !pendingGoogleAuthState.isNullOrBlank() && pendingGoogleAuthResultPayload == null) {
-            mainHandler.postDelayed(customTabRelayCheckRunnable, 350L)
+            mainHandler.postDelayed(customTabRelayCheckRunnable, 150L)
         }
     }
 
-    private fun checkCustomTabGoogleAuthRelayOrCancel() {
+    private fun checkCustomTabGoogleAuthRelayOrCancel(attempt: Int = 0) {
         if (!pendingGoogleAuthViaCustomTab || pendingGoogleAuthResultPayload != null) return
         val stateNonce = pendingGoogleAuthState?.trim().orEmpty()
         val flow = pendingGoogleAuthFlow?.trim().orEmpty().ifBlank { "auth" }
@@ -2498,6 +2468,7 @@ class MainActivity : AppCompatActivity() {
         backgroundExecutor.execute {
             var relayedCredential = ""
             var relayedFlow = flow
+            var isPending = false
             try {
                 val url = URL("${MetagramUrlPolicy.PRODUCTION_ORIGIN}/api/auth/google/cct-relay?state=${URLEncoder.encode(stateNonce, "UTF-8")}")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -2511,26 +2482,37 @@ class MainActivity : AppCompatActivity() {
                     if (json.optBoolean("ok", false)) {
                         relayedCredential = json.optString("credential", "").trim()
                         relayedFlow = json.optString("flow", flow).trim().ifBlank { flow }
+                    } else if (json.optBoolean("pending", false)) {
+                        isPending = true
                     }
                 }
                 conn.disconnect()
             } catch (_: Exception) {
+                isPending = true
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (pendingGoogleAuthState != stateNonce || !pendingGoogleAuthViaCustomTab) return@runOnUiThread
-                pendingGoogleAuthViaCustomTab = false
-                pendingGoogleAuthState = null
-                pendingGoogleAuthFlow = null
-                setWebNativeOverlayOpen(false)
                 if (relayedCredential.isNotBlank()) {
+                    pendingGoogleAuthViaCustomTab = false
+                    pendingGoogleAuthState = null
+                    pendingGoogleAuthFlow = null
+                    setWebNativeOverlayOpen(false)
                     dispatchGoogleAuthResultToWebView(
                         JSONObject().apply {
                             put("flow", relayedFlow)
                             put("credential", relayedCredential)
                         }
                     )
+                } else if (isPending && attempt < 3) {
+                    mainHandler.postDelayed({
+                        checkCustomTabGoogleAuthRelayOrCancel(attempt + 1)
+                    }, 450L)
                 } else {
+                    pendingGoogleAuthViaCustomTab = false
+                    pendingGoogleAuthState = null
+                    pendingGoogleAuthFlow = null
+                    setWebNativeOverlayOpen(false)
                     dispatchGoogleAuthResultToWebView(
                         JSONObject().apply {
                             put("flow", relayedFlow)
@@ -2982,6 +2964,9 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_CURRENT_URL, currentUrl)
+        outState.putString(STATE_PENDING_GOOGLE_AUTH_FLOW, pendingGoogleAuthFlow)
+        outState.putString(STATE_PENDING_GOOGLE_AUTH_STATE, pendingGoogleAuthState)
+        outState.putBoolean(STATE_PENDING_GOOGLE_AUTH_BROWSER, pendingGoogleAuthViaCustomTab)
         val active = webView ?: return
         val webBundle = Bundle()
         active.saveState(webBundle)
@@ -3037,6 +3022,9 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "MetagramWebView"
         private const val STATE_CURRENT_URL = "state_current_url"
+        private const val STATE_PENDING_GOOGLE_AUTH_FLOW = "state_pending_google_auth_flow"
+        private const val STATE_PENDING_GOOGLE_AUTH_STATE = "state_pending_google_auth_state"
+        private const val STATE_PENDING_GOOGLE_AUTH_BROWSER = "state_pending_google_auth_browser"
         private const val MAX_WEBVIEW_STATE_BYTES = 400 * 1024
         private const val SPLASH_SLOW_HINT_DELAY_MS = 5500L
         private const val SPLASH_HARD_TIMEOUT_MS = 25000L

@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v172-google-auth-fix";
+const CACHE_VERSION = "calculator-pwa-v173-google-auth-fix";
 const APP_SHELL = [
   "/",
   "/offline.html",
@@ -46,6 +46,11 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (url.pathname === "/socket.io/socket.io.js") {
     event.respondWith(staleWhileRevalidate(request));
+    return;
+  }
+
+  if (url.pathname === "/google-auth.html") {
+    event.respondWith(fetch(request));
     return;
   }
 
