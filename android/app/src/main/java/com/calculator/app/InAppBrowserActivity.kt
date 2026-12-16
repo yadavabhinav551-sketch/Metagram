@@ -47,8 +47,9 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
+import android.widget.PopupWindow
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -107,6 +108,7 @@ class InAppBrowserActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var browserMenuPopup: PopupWindow? = null
 
     private var darkMode = false
     private var desktopMode = false
@@ -969,7 +971,7 @@ class InAppBrowserActivity : AppCompatActivity() {
         val canCopyUrl = candidate.url.startsWith("http://") || candidate.url.startsWith("https://")
         if (canCopyUrl) items.add("Copy $kindLabel link")
 
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, browserAlertDialogTheme())
             .setTitle("Share from Browser")
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
@@ -1089,7 +1091,7 @@ class InAppBrowserActivity : AppCompatActivity() {
         }.toMutableList()
         labels.add("🔗 Share current page link")
 
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, browserAlertDialogTheme())
             .setTitle("Share to Chat")
             .setItems(labels.toTypedArray()) { _, which ->
                 if (which < candidates.size) {
@@ -1103,7 +1105,7 @@ class InAppBrowserActivity : AppCompatActivity() {
     }
 
     private fun promptLinkFallback(message: String) {
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, browserAlertDialogTheme())
             .setTitle("Share to Chat")
             .setMessage(message)
             .setPositiveButton("Share Link") { _, _ -> returnSharedLinkToChat() }
@@ -1426,93 +1428,216 @@ class InAppBrowserActivity : AppCompatActivity() {
         view.evaluateJavascript(script, null)
     }
 
-    private fun showBrowserMenu(anchor: View) {
-        val menu = PopupMenu(this, anchor)
-        menu.menu.add(0, MENU_SHARE_TO_CHAT, 0, "Share photo / video to Chat")
-        menu.menu.add(0, MENU_SNAPCHAT, 1, "Open Snapchat")
-        menu.menu.add(0, MENU_INSTAGRAM, 2, "Open Instagram")
-        menu.menu.add(0, MENU_HOME, 3, "Home (Google)")
-        if (verifiedEmail.isNotBlank()) {
-            menu.menu.add(0, MENU_SIGN_IN_EMAIL, 4, "Sign in ($verifiedEmail)")
+    private fun browserAlertDialogTheme(): Int {
+        return if (darkMode) {
+            android.R.style.Theme_DeviceDefault_Dialog_Alert
+        } else {
+            android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
         }
-        val desktopItem = menu.menu.add(0, MENU_DESKTOP, 5, "Desktop site")
-        desktopItem.isCheckable = true
-        desktopItem.isChecked = desktopMode
-        menu.menu.add(0, MENU_SHARE, 6, "Share link externally")
-        menu.menu.add(0, MENU_COPY, 7, "Copy link")
-        menu.menu.add(0, MENU_EXTERNAL, 8, "Open in Chrome")
-        menu.menu.add(0, MENU_CLEAR_CACHE, 9, "Clear cache")
+    }
 
-        menu.setOnMenuItemClickListener { item ->
-            when (item.itemId) {
-                MENU_SHARE_TO_CHAT -> {
-                    openMediaSharePicker()
-                    true
-                }
-                MENU_SNAPCHAT -> {
-                    loadAddress(SNAPCHAT_URL)
-                    true
-                }
-                MENU_INSTAGRAM -> {
-                    loadAddress(INSTAGRAM_URL)
-                    true
-                }
-                MENU_HOME -> {
-                    loadAddress(
-                        applyVerifiedEmailToGoogleUrl(
-                            DEFAULT_HOME_URL,
-                            verifiedEmail,
-                            hasGoogleSessionCookie()
-                        )
-                    )
-                    true
-                }
-                MENU_SIGN_IN_EMAIL -> {
-                    loadAddress(buildGoogleAccountSignInUrl(verifiedEmail, currentPageUrl))
-                    true
-                }
-                MENU_DESKTOP -> {
-                    desktopMode = !desktopMode
-                    applyUserAgentForUrl(currentPageUrl)
-                    webView.reload()
-                    true
-                }
-                MENU_SHARE -> {
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, currentPageUrl)
+    private fun dismissBrowserMenu() {
+        browserMenuPopup?.dismiss()
+        browserMenuPopup = null
+    }
+
+    private fun showBrowserMenu(anchor: View) {
+        dismissBrowserMenu()
+
+        val cardBg = if (darkMode) Color.parseColor("#1F2C34") else Color.parseColor("#FFFFFF")
+        val cardBorder = if (darkMode) Color.parseColor("#2E3D47") else Color.parseColor("#DCE2E6")
+        val textColor = if (darkMode) Color.parseColor("#E9EDEF") else Color.parseColor("#111B21")
+        val mutedColor = if (darkMode) Color.parseColor("#8696A0") else Color.parseColor("#54656F")
+        val dividerColor = if (darkMode) Color.parseColor("#2A3942") else Color.parseColor("#ECEFF2")
+        val accentColor = Color.parseColor("#00A884")
+
+        val listLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
+        val popupWidth = minOf(dp(260), (resources.displayMetrics.widthPixels * 0.78f).toInt())
+
+        lateinit var popupWindow: PopupWindow
+
+        fun addMenuRow(
+            title: String,
+            badgeText: String? = null,
+            badgeActive: Boolean = false,
+            dividerBefore: Boolean = false,
+            onClick: () -> Unit
+        ) {
+            if (dividerBefore) {
+                listLayout.addView(View(this).apply {
+                    setBackgroundColor(dividerColor)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        maxOf(1, dp(1))
+                    ).apply {
+                        topMargin = dp(4)
+                        bottomMargin = dp(4)
                     }
-                    startActivity(Intent.createChooser(shareIntent, "Share link"))
-                    true
+                })
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                isClickable = true
+                isFocusable = true
+                val outValue = TypedValue()
+                if (theme.resolveAttribute(android.R.attr.selectableItemBackground, outValue, true)) {
+                    setBackgroundResource(outValue.resourceId)
                 }
-                MENU_COPY -> {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("URL", currentPageUrl))
-                    Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
-                    true
-                }
-                MENU_EXTERNAL -> {
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentPageUrl)))
-                    } catch (_: Exception) {
-                        Toast.makeText(this, "No external browser found", Toast.LENGTH_SHORT).show()
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val labelView = TextView(this).apply {
+                text = title
+                setTextColor(textColor)
+                textSize = 15f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            row.addView(labelView)
+            if (badgeText != null) {
+                val badge = TextView(this).apply {
+                    text = badgeText
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(if (badgeActive) Color.WHITE else mutedColor)
+                    setPadding(dp(8), dp(2), dp(8), dp(2))
+                    background = GradientDrawable().apply {
+                        setColor(if (badgeActive) accentColor else dividerColor)
+                        cornerRadius = dp(10).toFloat()
                     }
-                    true
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginStart = dp(8)
+                    }
                 }
-                MENU_CLEAR_CACHE -> {
-                    webView.clearCache(true)
-                    Toast.makeText(this, "Browser cache cleared", Toast.LENGTH_SHORT).show()
-                    true
+                row.addView(badge)
+            }
+            row.setOnClickListener {
+                popupWindow.dismiss()
+                onClick()
+            }
+            listLayout.addView(row)
+        }
+
+        val scrollView = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            background = GradientDrawable().apply {
+                setColor(cardBg)
+                setStroke(maxOf(1, dp(1)), cardBorder)
+                cornerRadius = dp(14).toFloat()
+            }
+            clipToOutline = true
+            addView(listLayout)
+        }
+
+        popupWindow = PopupWindow(
+            scrollView,
+            popupWidth,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            true
+        ).apply {
+            elevation = dp(10).toFloat()
+            isOutsideTouchable = true
+            setBackgroundDrawable(GradientDrawable().apply { setColor(Color.TRANSPARENT) })
+            setOnDismissListener {
+                if (browserMenuPopup === this) {
+                    browserMenuPopup = null
                 }
-                else -> false
             }
         }
-        menu.show()
+
+        addMenuRow("Share photo / video to Chat") {
+            openMediaSharePicker()
+        }
+        addMenuRow("Open Snapchat") {
+            loadAddress(SNAPCHAT_URL)
+        }
+        addMenuRow("Open Instagram") {
+            loadAddress(INSTAGRAM_URL)
+        }
+        addMenuRow("Home (Google)") {
+            loadAddress(
+                applyVerifiedEmailToGoogleUrl(
+                    DEFAULT_HOME_URL,
+                    verifiedEmail,
+                    hasGoogleSessionCookie()
+                )
+            )
+        }
+        if (verifiedEmail.isNotBlank()) {
+            addMenuRow("Sign in ($verifiedEmail)") {
+                loadAddress(buildGoogleAccountSignInUrl(verifiedEmail, currentPageUrl))
+            }
+        }
+        addMenuRow(
+            title = "Desktop site",
+            badgeText = if (desktopMode) "ON" else "OFF",
+            badgeActive = desktopMode,
+            dividerBefore = true
+        ) {
+            desktopMode = !desktopMode
+            applyUserAgentForUrl(currentPageUrl)
+            webView.reload()
+        }
+        addMenuRow("Share link externally", dividerBefore = true) {
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, currentPageUrl)
+            }
+            startActivity(Intent.createChooser(shareIntent, "Share link"))
+        }
+        addMenuRow("Copy link") {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("URL", currentPageUrl))
+            Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
+        }
+        addMenuRow("Open in Chrome") {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentPageUrl)))
+            } catch (_: Exception) {
+                Toast.makeText(this, "No external browser found", Toast.LENGTH_SHORT).show()
+            }
+        }
+        addMenuRow("Clear cache") {
+            webView.clearCache(true)
+            Toast.makeText(this, "Browser cache cleared", Toast.LENGTH_SHORT).show()
+        }
+
+        browserMenuPopup = popupWindow
+        val anchorLoc = IntArray(2)
+        anchor.getLocationOnScreen(anchorLoc)
+        val xOff = (anchor.width - popupWidth).coerceAtMost(-dp(8))
+        val maxMenuHeight = (resources.displayMetrics.heightPixels - anchorLoc[1] - anchor.height - dp(24))
+            .coerceAtLeast(dp(180))
+        popupWindow.height = ViewGroup.LayoutParams.WRAP_CONTENT
+        scrollView.measure(
+            View.MeasureSpec.makeMeasureSpec(popupWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxMenuHeight, View.MeasureSpec.AT_MOST)
+        )
+        if (scrollView.measuredHeight >= maxMenuHeight) {
+            popupWindow.height = maxMenuHeight
+        }
+        popupWindow.showAsDropDown(anchor, xOff, dp(4))
     }
 
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (browserMenuPopup?.isShowing == true) {
+                    dismissBrowserMenu()
+                    return
+                }
                 if (customView != null) {
                     (webView.webChromeClient)?.onHideCustomView()
                     return
@@ -1544,6 +1669,7 @@ class InAppBrowserActivity : AppCompatActivity() {
 
     override fun onPause() {
         MetagramAppState.isForeground = false
+        dismissBrowserMenu()
         CookieManager.getInstance().flush()
         webView.onPause()
         super.onPause()
@@ -1555,6 +1681,7 @@ class InAppBrowserActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        dismissBrowserMenu()
         pendingBlobRequests.clear()
         mediaExecutor.shutdownNow()
         filePathCallback?.onReceiveValue(null)
