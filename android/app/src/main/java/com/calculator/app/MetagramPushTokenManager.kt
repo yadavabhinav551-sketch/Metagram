@@ -97,6 +97,8 @@ object MetagramPushTokenManager {
         if (!enabled) {
             MetagramNotificationService.stop(appContext)
             MetagramNotificationHelper.cancelAllChatAndCallNotifications(appContext)
+        } else {
+            refreshRegistrationIfNeeded(appContext)
         }
     }
 
@@ -178,11 +180,26 @@ object MetagramPushTokenManager {
         if (cleanJwt.isEmpty()) return
 
         val sp = prefs(appContext)
+        val previousUserId = extractUserId(sp.getString(KEY_CACHED_USER_JSON, null))
+        val cleanUser = cachedUserJson?.trim().orEmpty()
+        val nextUserId = extractUserId(cleanUser)
+        val accountSwitched = !previousUserId.isNullOrBlank() &&
+            !nextUserId.isNullOrBlank() &&
+            previousUserId != nextUserId
+
         val editor = sp.edit()
             .putString(KEY_AUTH_TOKEN, cleanJwt)
             .putBoolean(KEY_EXPLICIT_LOGOUT, false)
 
-        val cleanUser = cachedUserJson?.trim().orEmpty()
+        if (accountSwitched) {
+            editor
+                .remove(KEY_LAST_NOTIFICATION_EVENT_TS)
+                .remove(KEY_LAST_SYNC_FINGERPRINT)
+                .remove(KEY_NOTIFICATIONS_ENABLED)
+            MetagramNotificationHelper.cancelAllChatAndCallNotifications(appContext)
+            MetagramNotificationHelper.clearDedupCache()
+        }
+
         if (cleanUser.isNotEmpty() && cleanUser != "null" && cleanUser != "undefined") {
             editor.putString(KEY_CACHED_USER_JSON, cleanUser)
             try {
@@ -229,11 +246,16 @@ object MetagramPushTokenManager {
             .remove(KEY_OFFLINE_UNLOCK_CODE)
             .remove(KEY_LAST_NOTIFICATION_EVENT_TS)
             .remove(KEY_LAST_SYNC_FINGERPRINT)
+            .remove(KEY_NOTIFICATIONS_ENABLED)
             .putBoolean(KEY_EXPLICIT_LOGOUT, true)
             .commit()
 
+        MetagramAppState.isInCall = false
+        MetagramAppState.activeCallConversationId = null
+        MetagramAppState.activeConversationId = null
         MetagramNotificationService.stop(appContext)
         MetagramNotificationHelper.cancelAllChatAndCallNotifications(appContext)
+        MetagramNotificationHelper.clearDedupCache()
 
         if (!previousJwt.isNullOrBlank() && (!storedFcmToken.isNullOrBlank() || deviceId.isNotBlank())) {
             networkExecutor.execute {
@@ -246,6 +268,26 @@ object MetagramPushTokenManager {
                     }
                 )
             }
+        }
+    }
+
+    fun refreshRegistrationIfNeeded(context: Context) {
+        val appContext = context.applicationContext
+        val jwt = getStoredAuthToken(appContext) ?: return
+        val cachedFcm = getStoredFcmToken(appContext)
+        if (!cachedFcm.isNullOrBlank()) {
+            registerIfNeeded(appContext, jwt, cachedFcm)
+        }
+        fetchAndSyncCurrentFcmToken(appContext, jwt)
+    }
+
+    private fun extractUserId(rawUserJson: String?): String? {
+        val raw = rawUserJson?.trim().orEmpty()
+        if (raw.isEmpty() || raw == "null" || raw == "undefined") return null
+        return try {
+            JSONObject(raw).optString("id").trim().ifBlank { null }
+        } catch (_: Exception) {
+            null
         }
     }
 

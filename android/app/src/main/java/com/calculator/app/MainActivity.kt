@@ -60,6 +60,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.widget.TextViewCompat
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.SafeBrowsingResponseCompat
+import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewCompat
@@ -136,6 +138,10 @@ class MainActivity : AppCompatActivity() {
     private var currentUrl: String = MetagramUrlPolicy.PRODUCTION_HOME_URL
     @Volatile
     private var isMainFrameProductionOrigin = false
+    @Volatile
+    private var forceLocalShellFallback = false
+    private var localShellFallbackAttempts = 0
+    private var serviceWorkerClientConfigured = false
     private var hasInitialLoadFinished = false
     private var hasMainFrameError = false
     private var requestedNotificationPermissionThisSession = false
@@ -162,6 +168,11 @@ class MainActivity : AppCompatActivity() {
             val callAction = intent.getStringExtra(MetagramNotificationHelper.EXTRA_CALL_ACTION).orEmpty()
             MetagramAppState.isInCall = false
             MetagramAppState.activeCallConversationId = null
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (conversationId.isNotBlank()) {
+                MetagramNotificationHelper.dismissIncomingCallNotification(applicationContext, conversationId)
+            }
+            audioHelper.abandonFocus()
             dispatchCallActionToWebView(conversationId, senderId, senderName, callType, callAction)
         }
     }
@@ -172,8 +183,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val remoteShellFallbackRunnable = Runnable {
+        if (!hasInitialLoadFinished && !hasMainFrameError &&
+            MetagramWebViewHealth.canUseLocalShellFallback(
+                url = currentUrl,
+                alreadyUsingLocalFallback = forceLocalShellFallback,
+                attempts = localShellFallbackAttempts,
+                maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+            )
+        ) {
+            Log.i(TAG, "Remote shell taking longer than ${INITIAL_REMOTE_FALLBACK_MS}ms; switching to bundled offline shell")
+            activateLocalShellFallbackAndLoad("initial_remote_timeout")
+        }
+    }
+
+    private val unlockWaitFallbackRunnable = Runnable {
+        if (!hasInitialLoadFinished && pendingUnlockCode != null &&
+            MetagramWebViewHealth.canUseLocalShellFallback(
+                url = currentUrl,
+                alreadyUsingLocalFallback = forceLocalShellFallback,
+                attempts = localShellFallbackAttempts,
+                maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+            )
+        ) {
+            Log.i(TAG, "Unlock waiting on remote shell; switching to bundled offline shell")
+            activateLocalShellFallbackAndLoad("unlock_wait_timeout")
+        }
+    }
+
     private val splashLoadTimeoutRunnable = Runnable {
         if (!hasInitialLoadFinished && !hasMainFrameError) {
+            if (MetagramWebViewHealth.canUseLocalShellFallback(
+                    url = currentUrl,
+                    alreadyUsingLocalFallback = forceLocalShellFallback,
+                    attempts = localShellFallbackAttempts,
+                    maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+                )
+            ) {
+                activateLocalShellFallbackAndLoad("splash_hard_timeout")
+                return@Runnable
+            }
             Log.w(TAG, "Initial WebView load timed out after ${SPLASH_HARD_TIMEOUT_MS}ms")
             if (!isCalculatorLocked || pendingUnlockCode != null) {
                 showErrorOverlay(
@@ -188,13 +237,14 @@ class MainActivity : AppCompatActivity() {
 
     private val offlineCheckRunnable = Runnable {
         if (!hasInitialLoadFinished && !networkMonitor.isOnline()) {
-            if (!isCalculatorLocked || pendingUnlockCode != null) {
-                showErrorOverlay(
-                    title = getString(R.string.error_offline_title),
-                    message = getString(R.string.error_offline_message)
+            if (MetagramWebViewHealth.canUseLocalShellFallback(
+                    url = currentUrl,
+                    alreadyUsingLocalFallback = forceLocalShellFallback,
+                    attempts = localShellFallbackAttempts,
+                    maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
                 )
-            } else {
-                hasMainFrameError = true
+            ) {
+                activateLocalShellFallbackAndLoad("offline_check")
             }
         }
     }
@@ -441,19 +491,32 @@ class MainActivity : AppCompatActivity() {
             } else {
                 WebSettings.LOAD_CACHE_ELSE_NETWORK
             }
-            if (online && hasMainFrameError) {
-                if (errorOverlay.visibility == View.VISIBLE || !isCalculatorLocked || pendingUnlockCode != null) {
-                    retryCurrentPage()
-                } else {
-                    hasMainFrameError = false
-                    webView?.loadUrl(currentUrl)
+            if (online) {
+                forceLocalShellFallback = false
+                localShellFallbackAttempts = 0
+                if (hasMainFrameError || !hasInitialLoadFinished) {
+                    if (errorOverlay.visibility == View.VISIBLE || !isCalculatorLocked || pendingUnlockCode != null) {
+                        retryCurrentPage()
+                    } else {
+                        hasMainFrameError = false
+                        webView?.loadUrl(currentUrl)
+                    }
+                } else if (isWebViewOnProductionPage(webView)) {
+                    webView?.evaluateJavascript(
+                        "if (typeof window.__metagramNetworkConnectivityChanged === 'function') { window.__metagramNetworkConnectivityChanged(true); }",
+                        null
+                    )
                 }
-            } else if (hasInitialLoadFinished && !hasMainFrameError && isWebViewOnProductionPage(webView)) {
-                val onlineFlag = if (online) "true" else "false"
-                webView?.evaluateJavascript(
-                    "if (typeof window.__metagramNetworkConnectivityChanged === 'function') { window.__metagramNetworkConnectivityChanged($onlineFlag); }",
-                    null
-                )
+            } else {
+                forceLocalShellFallback = true
+                if (hasInitialLoadFinished && !hasMainFrameError && isWebViewOnProductionPage(webView)) {
+                    webView?.evaluateJavascript(
+                        "if (typeof window.__metagramNetworkConnectivityChanged === 'function') { window.__metagramNetworkConnectivityChanged(false); }",
+                        null
+                    )
+                } else if (!hasInitialLoadFinished && !hasMainFrameError) {
+                    activateLocalShellFallbackAndLoad("network_lost_during_boot")
+                }
             }
         }
         networkMonitor.start()
@@ -478,10 +541,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         val launchCallAction = intent?.getStringExtra(MetagramNotificationHelper.EXTRA_CALL_ACTION).orEmpty()
+        val launchCallConversationId = intent?.getStringExtra(MetagramNotificationHelper.EXTRA_CALL_CONVERSATION_ID).orEmpty()
+        val isCallLaunch = launchCallAction.isNotBlank() || launchCallConversationId.isNotBlank()
+        if ((launchCallAction == "accept" || launchCallAction == "decline") && launchCallConversationId.isNotBlank()) {
+            MetagramNotificationHelper.dismissIncomingCallNotification(this, launchCallConversationId)
+        }
         val isGoogleAuthCallbackOnCreate = isGoogleAuthCallbackIntent(intent)
         val isPendingBrowserGoogleAuth = pendingGoogleAuthViaCustomTab && !pendingGoogleAuthState.isNullOrBlank()
         val hasPrivacyLock = MetagramPushTokenManager.hasPrivacyLockEnabledInCachedUser(applicationContext)
-        if ((launchCallAction.isNotBlank() || isGoogleAuthCallbackOnCreate || isPendingBrowserGoogleAuth) && !hasPrivacyLock) {
+        if ((isCallLaunch || isGoogleAuthCallbackOnCreate || isPendingBrowserGoogleAuth) && !hasPrivacyLock) {
             isCalculatorLocked = false
             MetagramAppState.isCalculatorLocked = false
             calculatorOverlay.visibility = View.GONE
@@ -491,7 +559,7 @@ class MainActivity : AppCompatActivity() {
             isCalculatorLocked = true
             MetagramAppState.isCalculatorLocked = true
             calculatorOverlay.visibility = View.VISIBLE
-            if (launchCallAction.isNotBlank() && launchCallAction != "decline") {
+            if (isCallLaunch && launchCallAction != "decline") {
                 calcUnlockHint.setText(R.string.call_unlock_hint)
                 calcUnlockHint.visibility = View.VISIBLE
             }
@@ -516,11 +584,12 @@ class MainActivity : AppCompatActivity() {
 
         initializeWebView(savedInstanceState.takeIf { initialDeepLink == null })
         if (savedInstanceState == null || initialDeepLink != null) {
+            if (!networkMonitor.isOnline()) {
+                forceLocalShellFallback = true
+                localShellFallbackAttempts = 1
+            }
             webView?.loadUrl(currentUrl)
             scheduleSplashWatchdogs()
-            if (!networkMonitor.isOnline()) {
-                mainHandler.postDelayed(offlineCheckRunnable, 4500L)
-            }
         }
         updateBackNavigationState()
         MetagramNotificationService.syncServiceState(applicationContext)
@@ -541,8 +610,10 @@ class MainActivity : AppCompatActivity() {
         val callSenderName = intent.getStringExtra(MetagramNotificationHelper.EXTRA_CALL_SENDER_NAME).orEmpty()
         val callType = intent.getStringExtra(MetagramNotificationHelper.EXTRA_CALL_TYPE).orEmpty()
 
-        if (callAction.isNotBlank() && callConversationId.isNotBlank()) {
-            MetagramNotificationHelper.dismissIncomingCallNotification(this, callConversationId)
+        if (callConversationId.isNotBlank() && callSenderId.isNotBlank()) {
+            if (callAction == "accept" || callAction == "decline") {
+                MetagramNotificationHelper.dismissIncomingCallNotification(this, callConversationId)
+            }
             val hasPrivacyLock = isCalculatorLocked && MetagramPushTokenManager.hasPrivacyLockEnabledInCachedUser(applicationContext)
             if (!hasPrivacyLock) {
                 isCalculatorLocked = false
@@ -592,7 +663,9 @@ class MainActivity : AppCompatActivity() {
         val conversationId = uri.getQueryParameter("conversationId")
         if (!conversationId.isNullOrBlank()) {
             MetagramNotificationHelper.dismissConversationNotifications(this, conversationId)
-            MetagramNotificationHelper.dismissIncomingCallNotification(this, conversationId)
+            if (uri.getQueryParameter("incomingCall") != "1") {
+                MetagramNotificationHelper.dismissIncomingCallNotification(this, conversationId)
+            }
         }
     }
 
@@ -756,6 +829,26 @@ class MainActivity : AppCompatActivity() {
         if (WebViewFeature.isFeatureSupported(WebViewFeature.START_SAFE_BROWSING)) {
             WebViewCompat.startSafeBrowsing(this) { }
         }
+        if (!serviceWorkerClientConfigured &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST)
+        ) {
+            serviceWorkerClientConfigured = true
+            ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(
+                object : ServiceWorkerClientCompat() {
+                    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                        if (!networkMonitor.isOnline() || forceLocalShellFallback) {
+                            MetagramLocalWebShell.openAssetResponse(
+                                assets = assets,
+                                uri = request.url,
+                                method = request.method
+                            )?.let { return it }
+                        }
+                        return null
+                    }
+                }
+            )
+        }
 
         val trustedOrigins = setOf(MetagramUrlPolicy.PRODUCTION_ORIGIN)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
@@ -882,6 +975,13 @@ class MainActivity : AppCompatActivity() {
                         }.getOrNull()
                     }
                 }
+                if (uri != null && (!networkMonitor.isOnline() || forceLocalShellFallback)) {
+                    MetagramLocalWebShell.openAssetResponse(
+                        assets = assets,
+                        uri = uri,
+                        method = request.method
+                    )?.let { return it }
+                }
                 return super.shouldInterceptRequest(view, request)
             }
 
@@ -909,7 +1009,16 @@ class MainActivity : AppCompatActivity() {
                     isMainFrameProductionOrigin = false
                     webViewContainer.visibility = View.INVISIBLE
                     loadingProgress.visibility = View.GONE
-                    if (!hasMainFrameError) {
+                    if (!hasMainFrameError &&
+                        MetagramWebViewHealth.canUseLocalShellFallback(
+                            url = currentUrl,
+                            alreadyUsingLocalFallback = forceLocalShellFallback,
+                            attempts = localShellFallbackAttempts,
+                            maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+                        )
+                    ) {
+                        activateLocalShellFallbackAndLoad("invalid_url_started")
+                    } else if (!hasMainFrameError) {
                         val isOffline = !networkMonitor.isOnline()
                         showErrorOverlay(
                             title = getString(if (isOffline) R.string.error_offline_title else R.string.error_load_title),
@@ -936,7 +1045,16 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     Log.w(TAG, "onPageCommitVisible blocked internal/invalid URL: $url")
                     webViewContainer.visibility = View.INVISIBLE
-                    if (!hasMainFrameError) {
+                    if (!hasMainFrameError &&
+                        MetagramWebViewHealth.canUseLocalShellFallback(
+                            url = currentUrl,
+                            alreadyUsingLocalFallback = forceLocalShellFallback,
+                            attempts = localShellFallbackAttempts,
+                            maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+                        )
+                    ) {
+                        activateLocalShellFallbackAndLoad("invalid_url_commit")
+                    } else if (!hasMainFrameError) {
                         val isOffline = !networkMonitor.isOnline()
                         showErrorOverlay(
                             title = getString(if (isOffline) R.string.error_offline_title else R.string.error_load_title),
@@ -956,7 +1074,16 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     Log.w(TAG, "Blocked or invalid URL finished in WebView: $url")
                     webViewContainer.visibility = View.INVISIBLE
-                    if (!hasMainFrameError) {
+                    if (!hasMainFrameError &&
+                        MetagramWebViewHealth.canUseLocalShellFallback(
+                            url = currentUrl,
+                            alreadyUsingLocalFallback = forceLocalShellFallback,
+                            attempts = localShellFallbackAttempts,
+                            maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+                        )
+                    ) {
+                        activateLocalShellFallbackAndLoad("invalid_url_finished")
+                    } else if (!hasMainFrameError) {
                         val isOffline = !networkMonitor.isOnline()
                         showErrorOverlay(
                             title = getString(if (isOffline) R.string.error_offline_title else R.string.error_load_title),
@@ -1003,6 +1130,16 @@ class MainActivity : AppCompatActivity() {
                         path = uri?.path
                     )
                 ) {
+                    if (MetagramWebViewHealth.canUseLocalShellFallback(
+                            url = currentUrl,
+                            alreadyUsingLocalFallback = forceLocalShellFallback,
+                            attempts = localShellFallbackAttempts,
+                            maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+                        )
+                    ) {
+                        activateLocalShellFallbackAndLoad("resource_error_$code")
+                        return
+                    }
                     val isOffline = !networkMonitor.isOnline()
                     showErrorOverlay(
                         title = getString(if (isOffline) R.string.error_offline_title else R.string.error_load_title),
@@ -1030,6 +1167,16 @@ class MainActivity : AppCompatActivity() {
                         statusCode = statusCode
                     )
                 ) {
+                    if (MetagramWebViewHealth.canUseLocalShellFallback(
+                            url = currentUrl,
+                            alreadyUsingLocalFallback = forceLocalShellFallback,
+                            attempts = localShellFallbackAttempts,
+                            maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+                        )
+                    ) {
+                        activateLocalShellFallbackAndLoad("http_error_$statusCode")
+                        return
+                    }
                     showErrorOverlay(
                         title = getString(R.string.error_load_title),
                         message = getString(R.string.error_load_message)
@@ -1787,12 +1934,39 @@ class MainActivity : AppCompatActivity() {
     private fun scheduleSplashWatchdogs() {
         cancelSplashWatchdogs()
         mainHandler.postDelayed(splashSlowConnectionRunnable, SPLASH_SLOW_HINT_DELAY_MS)
+        if (!forceLocalShellFallback) {
+            mainHandler.postDelayed(remoteShellFallbackRunnable, INITIAL_REMOTE_FALLBACK_MS)
+        }
         mainHandler.postDelayed(splashLoadTimeoutRunnable, SPLASH_HARD_TIMEOUT_MS)
     }
 
     private fun cancelSplashWatchdogs() {
         mainHandler.removeCallbacks(splashSlowConnectionRunnable)
+        mainHandler.removeCallbacks(remoteShellFallbackRunnable)
+        mainHandler.removeCallbacks(unlockWaitFallbackRunnable)
         mainHandler.removeCallbacks(splashLoadTimeoutRunnable)
+    }
+
+    private fun activateLocalShellFallbackAndLoad(reason: String) {
+        if (isFinishing || isDestroyed) return
+        if (forceLocalShellFallback && localShellFallbackAttempts >= MAX_LOCAL_FALLBACK_ATTEMPTS) return
+        Log.i(TAG, "Activating bundled offline web shell fallback (reason=$reason, attempt=${localShellFallbackAttempts + 1})")
+        forceLocalShellFallback = true
+        localShellFallbackAttempts += 1
+        hasMainFrameError = false
+        errorOverlay.visibility = View.GONE
+        mainHandler.removeCallbacks(remoteShellFallbackRunnable)
+        mainHandler.removeCallbacks(unlockWaitFallbackRunnable)
+        mainHandler.removeCallbacks(offlineCheckRunnable)
+        val active = webView
+        if (active == null) {
+            initializeWebView(null)
+            webView?.loadUrl(currentUrl)
+        } else {
+            active.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK
+            active.stopLoading()
+            active.loadUrl(currentUrl)
+        }
     }
 
     private fun showSplashOverlay(taglineResId: Int = R.string.splash_tagline) {
@@ -1854,6 +2028,16 @@ class MainActivity : AppCompatActivity() {
         if (MetagramWebViewHealth.isInternalErrorOrBlankUrl(view.url) ||
             !MetagramUrlPolicy.isAllowedProductionUri(Uri.parse(view.url))
         ) {
+            if (MetagramWebViewHealth.canUseLocalShellFallback(
+                    url = currentUrl,
+                    alreadyUsingLocalFallback = forceLocalShellFallback,
+                    attempts = localShellFallbackAttempts,
+                    maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+                )
+            ) {
+                activateLocalShellFallbackAndLoad("verify_invalid_url")
+                return
+            }
             val isOffline = !networkMonitor.isOnline()
             showErrorOverlay(
                 title = getString(if (isOffline) R.string.error_offline_title else R.string.error_load_title),
@@ -1903,6 +2087,16 @@ class MainActivity : AppCompatActivity() {
                     TAG,
                     "WebView page failed readiness check for $loadedUrl (root=${readiness.hasRoot}, css=${readiness.hasCss}, booting=${readiness.isBooting})"
                 )
+                if (MetagramWebViewHealth.canUseLocalShellFallback(
+                        url = loadedUrl ?: currentUrl,
+                        alreadyUsingLocalFallback = forceLocalShellFallback,
+                        attempts = localShellFallbackAttempts,
+                        maxAttempts = MAX_LOCAL_FALLBACK_ATTEMPTS
+                    )
+                ) {
+                    activateLocalShellFallbackAndLoad("readiness_timeout")
+                    return@evaluateJavascript
+                }
                 showErrorOverlay(
                     title = getString(R.string.error_load_title),
                     message = getString(R.string.error_load_message)
@@ -1918,6 +2112,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         hasInitialLoadFinished = true
+        localShellFallbackAttempts = 0
         hideErrorOverlay()
         dismissSplashOverlay()
         CookieManager.getInstance().flush()
@@ -2099,16 +2294,14 @@ class MainActivity : AppCompatActivity() {
             dispatchUnlockAttemptToWebView(code)
             return
         }
-        if (!networkMonitor.isOnline() && (hasMainFrameError || active == null)) {
-            showErrorOverlay(
-                title = getString(R.string.error_offline_title),
-                message = getString(R.string.error_offline_message)
-            )
-            return
-        }
         pendingUnlockCode = code
         calcUnlockHint.visibility = View.VISIBLE
         loadingProgress.visibility = View.VISIBLE
+        if (!networkMonitor.isOnline()) {
+            mainHandler.removeCallbacks(unlockWaitFallbackRunnable)
+            activateLocalShellFallbackAndLoad("unlock_while_offline")
+            return
+        }
         if (hasMainFrameError || active == null) {
             hasMainFrameError = false
             scheduleSplashWatchdogs()
@@ -2116,6 +2309,9 @@ class MainActivity : AppCompatActivity() {
                 initializeWebView(null)
             }
             webView?.loadUrl(currentUrl)
+        } else if (!forceLocalShellFallback) {
+            mainHandler.removeCallbacks(unlockWaitFallbackRunnable)
+            mainHandler.postDelayed(unlockWaitFallbackRunnable, UNLOCK_WAIT_FALLBACK_MS)
         }
     }
 
@@ -2132,10 +2328,10 @@ class MainActivity : AppCompatActivity() {
               const codeStr = $quotedCode;
               let token = localStorage.getItem('chatToken');
               let persisted = null;
-              if (!token && window.AndroidSession && typeof window.AndroidSession.getPersistedSession === 'function') {
+              if (window.AndroidSession && typeof window.AndroidSession.getPersistedSession === 'function') {
                 try {
                   persisted = JSON.parse(window.AndroidSession.getPersistedSession() || '{}');
-                  if (!persisted.explicitlyLoggedOut && persisted.token) {
+                  if (!token && !persisted.explicitlyLoggedOut && persisted.token) {
                     token = persisted.token;
                     localStorage.setItem('chatToken', token);
                   }
@@ -2158,19 +2354,30 @@ class MainActivity : AppCompatActivity() {
                 return;
               }
               const offlineAllowed = () => {
-                if (!persisted) return false;
-                let hasCustomLock = false;
+                let rawUser = persisted?.cachedUserJson || '';
+                let offlineCode = persisted?.offlineUnlockCode || '';
                 try {
-                  const u = persisted.cachedUserJson ? JSON.parse(persisted.cachedUserJson) : null;
-                  hasCustomLock = Boolean(u && u.privacyMode && u.privacyMode.enabled && u.privacyMode.hasCode);
-                } catch {}
-                return hasCustomLock ? persisted.offlineUnlockCode === codeStr : codeStr === '123456';
+                  const prefix = token.slice(0, 24);
+                  if (!rawUser) rawUser = localStorage.getItem('cachedUser:' + prefix) || '';
+                  const u = rawUser ? JSON.parse(rawUser) : null;
+                  const hasCustomLock = Boolean(u && u.privacyMode && u.privacyMode.enabled && u.privacyMode.hasCode);
+                  if (!offlineCode && u && u.id) {
+                    offlineCode = localStorage.getItem('offlinePrivacyCode:' + u.id + ':' + prefix) || '';
+                  }
+                  return hasCustomLock ? offlineCode === codeStr : codeStr === '123456';
+                } catch {
+                  return false;
+                }
               };
+              const controller = typeof AbortController === 'function' ? new AbortController() : null;
+              const timeoutId = controller ? setTimeout(() => controller.abort(), 3500) : null;
               fetch('/api/privacy/unlock', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-                body: JSON.stringify({ code: codeStr })
+                body: JSON.stringify({ code: codeStr }),
+                ...(controller ? { signal: controller.signal } : {})
               }).then(async (res) => {
+                if (timeoutId) clearTimeout(timeoutId);
                 if (res.status === 401) {
                   localStorage.removeItem('chatToken');
                   sessionStorage.removeItem('privacyToken');
@@ -2205,6 +2412,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 window.AndroidNative?.postMessage(JSON.stringify({ type: 'unlock_result', unlocked: false, reason: 'invalid_code', code: codeStr }));
               }).catch(() => {
+                if (timeoutId) clearTimeout(timeoutId);
                 if (offlineAllowed()) {
                   window.AndroidNative?.postMessage(JSON.stringify({ type: 'unlock_result', unlocked: true, mode: 'chat', code: codeStr }));
                   return;
@@ -2550,13 +2758,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun retryCurrentPage() {
         if (!networkMonitor.isOnline()) {
-            showErrorOverlay(
-                title = getString(R.string.error_offline_title),
-                message = getString(R.string.error_offline_message)
-            )
+            localShellFallbackAttempts = 0
+            activateLocalShellFallbackAndLoad("retry_while_offline")
             return
         }
         val wasMainFrameError = hasMainFrameError
+        forceLocalShellFallback = false
+        localShellFallbackAttempts = 0
         hideErrorOverlay()
         if (!isCalculatorLocked || pendingUnlockCode != null) {
             loadingProgress.visibility = View.VISIBLE
@@ -2602,12 +2810,16 @@ class MainActivity : AppCompatActivity() {
                     if (token.isNotEmpty()) {
                         MetagramPushTokenManager.syncAuthToken(applicationContext, token)
                         MetagramNotificationService.syncServiceState(applicationContext)
+                        if (!isCalculatorLocked && MetagramPushTokenManager.isNotificationsEnabled(applicationContext)) {
+                            requestNotificationPermissionIfNeeded(interactive = false)
+                        }
                     }
                 }
                 "logout" -> {
                     MetagramPushTokenManager.syncAuthToken(applicationContext, null)
                     MetagramAppState.activeConversationId = null
                     MetagramNotificationService.stop(applicationContext)
+                    audioHelper.abandonFocus()
                 }
                 "settings" -> {
                     val enabled = payload.optBoolean("notificationEnabled", true)
@@ -2650,15 +2862,20 @@ class MainActivity : AppCompatActivity() {
                     val isVideoCall = payload.optString("callType", "voice") == "video"
                     when (state) {
                         "ringing" -> {
+                            val wasInCall = MetagramAppState.isInCall
+                            val previousCallConvId = MetagramAppState.activeCallConversationId
                             MetagramAppState.isInCall = true
                             MetagramAppState.activeCallConversationId = convId.ifBlank { null }
                             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            if (!wasInCall) {
+                                audioHelper.abandonFocus()
+                            }
                             val shouldNotify = MetagramPushPayload.shouldShowIncomingCallNotification(
                                 notificationsEnabledSetting = MetagramPushTokenManager.isNotificationsEnabled(applicationContext),
                                 payloadAllowsNotification = payload.optBoolean("notificationEnabled", true),
-                                isAppForeground = MetagramAppState.isForeground,
-                                isCalculatorLocked = isCalculatorLocked,
-                                conversationId = convId
+                                conversationId = convId,
+                                isInActiveCall = wasInCall,
+                                activeCallConversationId = previousCallConvId
                             )
                             if (shouldNotify) {
                                 val callPayload = MetagramPushPayload.fromMap(
@@ -2675,19 +2892,19 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         "connecting", "accepted" -> {
+                            val targetConvId = convId.ifBlank { MetagramAppState.activeCallConversationId.orEmpty() }
                             MetagramAppState.isInCall = true
-                            MetagramAppState.activeCallConversationId = convId.ifBlank { null }
+                            MetagramAppState.activeCallConversationId = targetConvId.ifBlank { null }
                             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                            if (state == "accepted") {
-                                MetagramNotificationHelper.dismissIncomingCallNotification(this, convId)
-                            }
+                            MetagramNotificationHelper.dismissIncomingCallNotification(this, targetConvId)
                             audioHelper.requestCallOrVoiceFocus(isCall = true, isVideoCall = isVideoCall)
                         }
                         "ended" -> {
+                            val targetConvId = convId.ifBlank { MetagramAppState.activeCallConversationId.orEmpty() }
                             MetagramAppState.isInCall = false
                             MetagramAppState.activeCallConversationId = null
                             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                            MetagramNotificationHelper.dismissIncomingCallNotification(this, convId)
+                            MetagramNotificationHelper.dismissIncomingCallNotification(this, targetConvId)
                             audioHelper.abandonFocus()
                         }
                     }
@@ -2768,6 +2985,10 @@ class MainActivity : AppCompatActivity() {
                 "logout" -> {
                     MetagramAppState.activeConversationId = null
                     MetagramPushTokenManager.markExplicitLogout(applicationContext)
+                }
+                "backend_reachable" -> {
+                    forceLocalShellFallback = false
+                    localShellFallbackAttempts = 0
                 }
                 "download_blob" -> {
                     val fileName = payload.optString("fileName", "metagram_file")
@@ -3035,10 +3256,13 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_PENDING_GOOGLE_AUTH_STATE = "state_pending_google_auth_state"
         private const val STATE_PENDING_GOOGLE_AUTH_BROWSER = "state_pending_google_auth_browser"
         private const val MAX_WEBVIEW_STATE_BYTES = 400 * 1024
+        private const val INITIAL_REMOTE_FALLBACK_MS = 5500L
+        private const val UNLOCK_WAIT_FALLBACK_MS = 3200L
         private const val SPLASH_SLOW_HINT_DELAY_MS = 5500L
-        private const val SPLASH_HARD_TIMEOUT_MS = 25000L
+        private const val SPLASH_HARD_TIMEOUT_MS = 18000L
         private const val READINESS_RETRY_DELAY_MS = 400L
         private const val MAX_READINESS_RETRIES = 4
+        private const val MAX_LOCAL_FALLBACK_ATTEMPTS = 2
         private const val NATIVE_SHARED_MEDIA_PATH_PREFIX = "/__native_shared_media__/"
         private val EXTENSION_MIME_FALLBACKS = mapOf(
             "mp3" to "audio/mpeg",

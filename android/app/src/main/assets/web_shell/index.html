@@ -1,0 +1,1078 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+    <meta name="theme-color" content="#000000">
+    <meta name="background-color" content="#000000">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Calculator">
+    <script>
+      (() => {
+        let preference = "light";
+        try {
+          preference = localStorage.getItem("metagramThemePreference") || "light";
+        } catch {}
+        const mode = preference === "system"
+          ? (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
+          : preference;
+        const theme = ["light", "dark"].includes(mode) ? mode : "dark";
+        document.documentElement.dataset.theme = theme;
+        const defaultAnimations = { enabled: true, ambient: true, surfaces: true, accents: true, interactions: true };
+        let animations = defaultAnimations;
+        try {
+          const savedAnimations = JSON.parse(localStorage.getItem("metagramAnimationSettings") || "null");
+          if (savedAnimations && typeof savedAnimations === "object") {
+            animations = Object.fromEntries(
+              Object.entries(defaultAnimations).map(([key, defaultValue]) => [
+                key,
+                typeof savedAnimations[key] === "boolean" ? savedAnimations[key] : defaultValue
+              ])
+            );
+          }
+        } catch {}
+        document.documentElement.dataset.animations = animations.enabled ? "on" : "off";
+        document.documentElement.dataset.animationAmbient = animations.enabled && animations.ambient ? "on" : "off";
+        document.documentElement.dataset.animationSurfaces = animations.enabled && animations.surfaces ? "on" : "off";
+        document.documentElement.dataset.animationAccents = animations.enabled && animations.accents ? "on" : "off";
+        document.documentElement.dataset.animationInteractions = animations.enabled && animations.interactions ? "on" : "off";
+        const themeColor = document.querySelector('meta[name="theme-color"]');
+        if (themeColor) themeColor.content = theme === "light" ? "#f0f2f5" : "#000000";
+      })();
+    </script>
+    <style>
+      html, body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        background: #000;
+        overscroll-behavior: none;
+      }
+
+      body {
+        overflow: hidden;
+      }
+
+      html:not(.styles-ready) .app-shell {
+        visibility: hidden;
+      }
+    </style>
+    <title>Calculator</title>
+    <link rel="manifest" href="/manifest.json">
+    <link rel="icon" href="/icons/calculator-192.png" type="image/png">
+    <link rel="apple-touch-icon" href="/icons/ios-calculator-icon.png">
+    <link rel="preload" href="/styles.css?v=v178-offline-first" as="style">
+    <link rel="stylesheet" href="/styles.css?v=v178-offline-first">
+    <script>document.documentElement.classList.add("styles-ready");</script>
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
+    <script src="/socket.io/socket.io.js" defer></script>
+    <script src="/app.js?v=v178-offline-first" defer></script>
+  </head>
+  <body class="app-booting">
+    <main class="app-shell">
+      <section id="updateRequiredView" class="update-required-view hidden" aria-label="App update required">
+        <div class="update-required-card">
+          <img src="/icons/calculator-192.png" alt="Calculator" class="update-required-icon">
+          <strong>App Update Required</strong>
+          <p id="updateRequiredMessage">Please update the app to continue.</p>
+          <button id="updateNowBtn" class="primary" type="button">Update App Now</button>
+          <a id="updateAppLink" class="update-link" href="/" rel="noopener">Open Update Link</a>
+          <small id="updateHelpText">One tap update. The app will restart automatically.</small>
+        </div>
+      </section>
+
+      <section id="calculatorPrivacyView" class="calculator-privacy-view" aria-label="Calculator">
+        <div class="calculator-shell" id="calculatorShell">
+          <div class="calculator-toolbar">
+            <div class="calculator-title" id="calculatorTitle">Calculator</div>
+            <button id="calculatorModeToggle" class="calculator-mode-toggle" type="button" aria-pressed="false">Sci</button>
+          </div>
+          <div class="calculator-display">
+            <span id="calculatorHistory"></span>
+            <strong id="calculatorDisplay">0</strong>
+          </div>
+          <div class="calculator-keys calculator-advanced-row hidden" id="calculatorAdvancedRow">
+            <button data-calc-fn="sin" type="button">sin</button>
+            <button data-calc-fn="cos" type="button">cos</button>
+            <button data-calc-fn="tan" type="button">tan</button>
+            <button data-calc-fn="log" type="button">ln</button>
+            <button data-calc-fn="sqrt" type="button">√</button>
+            <button data-calc-fn="square" type="button">x²</button>
+            <button data-calc-fn="exp" type="button">e</button>
+            <button data-calc-fn="pi" type="button">π</button>
+          </div>
+          <div class="calculator-keys">
+            <button class="calc-btn-func" data-calc-action="clear" type="button">AC</button>
+            <button class="calc-btn-func" data-calc-action="toggle-sign" type="button">+/−</button>
+            <button class="calc-btn-func" data-calc-action="percent" type="button">%</button>
+            <button class="calc-btn-op" data-calc-value="/" type="button">÷</button>
+            <button class="calc-btn-num" data-calc-value="7" type="button">7</button>
+            <button class="calc-btn-num" data-calc-value="8" type="button">8</button>
+            <button class="calc-btn-num" data-calc-value="9" type="button">9</button>
+            <button class="calc-btn-op" data-calc-value="*" type="button">×</button>
+            <button class="calc-btn-num" data-calc-value="4" type="button">4</button>
+            <button class="calc-btn-num" data-calc-value="5" type="button">5</button>
+            <button class="calc-btn-num" data-calc-value="6" type="button">6</button>
+            <button class="calc-btn-op" data-calc-value="-" type="button">−</button>
+            <button class="calc-btn-num" data-calc-value="1" type="button">1</button>
+            <button class="calc-btn-num" data-calc-value="2" type="button">2</button>
+            <button class="calc-btn-num" data-calc-value="3" type="button">3</button>
+            <button class="calc-btn-op" data-calc-value="+" type="button">+</button>
+            <button class="calc-btn-num calculator-zero" data-calc-value="0" type="button">0</button>
+            <button class="calc-btn-num" data-calc-value="." type="button">.</button>
+            <button class="calc-btn-op calculator-equals" data-calc-action="equals" type="button">=</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="authView" class="auth-view hidden">
+        <div class="brand-block">
+          <img src="/icon.svg" alt="Calculator" class="brand-icon">
+          <h1>Calculator</h1>
+          <p>Secure privacy lock disguised as a real calculator.</p>
+        </div>
+        <div id="authCard" class="auth-card">
+          <div id="loginMethodTabs" class="segmented auth-method-tabs">
+            <button id="passwordLoginTab" class="active" type="button">Password</button>
+            <button id="otpLoginTab" type="button">OTP Login</button>
+          </div>
+          <form id="loginForm" class="stack">
+            <input name="login" autocomplete="username" placeholder="User ID, mobile number, or email" required>
+            <input name="password" autocomplete="current-password" type="password" placeholder="Password" required>
+            <button class="primary" type="submit">Login</button>
+          </form>
+          <form id="loginOtpForm" class="stack hidden">
+            <label>
+              <span>Email address</span>
+              <input id="loginOtpEmail" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
+            </label>
+            <div id="loginOtpCodeGroup" class="stack hidden">
+              <label>
+                <span>6-digit email code</span>
+                <input id="loginOtpCode" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="Enter code">
+              </label>
+              <div class="auth-code-actions">
+                <button id="loginOtpChangeEmail" class="text-button" type="button">Change email</button>
+                <button id="loginOtpResend" class="text-button" type="button">Send a new code</button>
+              </div>
+            </div>
+            <p id="loginOtpMessage" class="auth-flow-message" role="status" aria-live="polite"></p>
+            <button id="loginOtpSubmit" class="primary" type="submit">Send email code</button>
+          </form>
+          <form id="signupForm" class="stack hidden">
+            <p class="auth-google-intro">Create an account with a verified email. Name, email, phone number, and username are required.</p>
+            <fieldset id="signupFields" class="stack auth-signup-fields">
+              <label>
+                <span>Full name</span>
+                <input name="displayName" autocomplete="name" maxlength="80" placeholder="Your name" required>
+              </label>
+              <label>
+                <span>Email address</span>
+                <input id="signupEmail" name="email" type="email" autocomplete="email" maxlength="254" placeholder="you@example.com" required>
+              </label>
+              <label>
+                <span>Mobile number</span>
+                <input name="mobile" type="tel" autocomplete="tel" inputmode="tel" placeholder="+91 98765 43210" required>
+              </label>
+              <label>
+                <span>User ID</span>
+                <input id="manualSignupUserId" name="userId" autocomplete="username" autocapitalize="off" placeholder="username.like_instagram" pattern="[a-zA-Z0-9._]{3,30}" minlength="3" maxlength="30" required>
+              </label>
+              <button id="manualSignupCheckUserId" class="secondary user-id-availability-check hidden" type="button">Check availability</button>
+              <p id="manualSignupUserIdStatus" class="user-id-availability-status hidden" role="status" aria-live="polite"></p>
+              <div id="manualSignupUserIdSuggestions" class="user-id-suggestions hidden" aria-label="Suggested usernames"></div>
+              <label>
+                <span>Calculator lock password <small>(optional, 6 digits)</small></span>
+                <input name="calculatorLockPassword" type="password" autocomplete="new-password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6">
+              </label>
+              <label id="manualSignupPasswordGroup" class="hidden">
+                <span>Login password</span>
+                <input id="manualSignupPassword" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="At least 8 characters">
+              </label>
+            </fieldset>
+            <div id="signupOtpCodeGroup" class="stack hidden">
+              <label>
+                <span>6-digit email code</span>
+                <input id="signupOtpCode" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="Enter code">
+              </label>
+              <div class="auth-code-actions">
+                <button id="signupChangeDetails" class="text-button" type="button">Change details</button>
+                <button id="signupOtpResend" class="text-button" type="button">Send a new code</button>
+              </div>
+            </div>
+            <p id="signupMessage" class="auth-flow-message" role="status" aria-live="polite"></p>
+            <button id="signupSubmit" class="primary" type="submit">Send email code</button>
+          </form>
+          <p id="authSuccess" class="auth-flow-message auth-success-message hidden" role="status" aria-live="polite"></p>
+          <div id="authGoogleSection" class="auth-google-section">
+            <div class="auth-google-divider"><span>or continue with</span></div>
+            <div id="googleSignInButton" class="google-signin-button"></div>
+            <p id="googleSignInUnavailable" class="auth-google-unavailable hidden">Google sign-in is not configured yet.</p>
+          </div>
+          <button class="install-button install-control hidden" type="button">Install Calculator App</button>
+          <p id="authError" class="error-text"></p>
+          <div id="authModeSwitch" class="auth-mode-switch">
+            <p id="loginModePrompt">Don't have an account? <button id="signupTab" type="button">Sign up</button></p>
+            <p id="loginGoogleOnlyPrompt" class="hidden">New users can create an account with Google below.</p>
+            <p id="signupGoogleOnlyPrompt" class="hidden">Continue with Google to create your account. You'll add your profile details and set a password next.</p>
+            <p id="signupModePrompt" class="hidden">Already have an account? <button id="loginTab" type="button">Login</button></p>
+          </div>
+        </div>
+        <div id="googleOnboardingOverlay" class="google-onboarding-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="googleOnboardingTitle">
+          <section class="google-onboarding-card">
+            <div class="google-onboarding-heading">
+              <span class="google-onboarding-step">ACCOUNT SETUP</span>
+              <h2 id="googleOnboardingTitle">Complete your profile</h2>
+              <p>Your Google email is verified. Fill in every required detail to finish creating your account.</p>
+            </div>
+            <p id="googleOnboardingEmail" class="google-onboarding-email"></p>
+            <form id="googleOnboardingForm" class="stack">
+              <label>
+                <span>Full name</span>
+                <input name="displayName" autocomplete="name" maxlength="80" required>
+              </label>
+              <label>
+                <span>Phone number</span>
+                <input name="mobile" type="tel" autocomplete="tel" inputmode="tel" placeholder="+91 98765 43210" required>
+              </label>
+              <label>
+                <span>Username</span>
+                <input id="googleOnboardingUserId" name="userId" autocomplete="username" autocapitalize="off" placeholder="username.like_instagram" pattern="[a-z0-9._]{3,30}" minlength="3" maxlength="30" required>
+              </label>
+              <button id="googleOnboardingCheckUserId" class="secondary user-id-availability-check" type="button">Check availability</button>
+              <p id="googleOnboardingUserIdStatus" class="user-id-availability-status" role="status" aria-live="polite"></p>
+              <div id="googleOnboardingUserIdSuggestions" class="user-id-suggestions hidden" aria-label="Suggested usernames"></div>
+              <label>
+                <span>Login password</span>
+                <input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+              </label>
+              <label>
+                <span>Calculator lock code <small>(optional, 6 digits)</small></span>
+                <input name="calculatorLockPassword" type="password" autocomplete="new-password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6">
+              </label>
+              <p id="googleOnboardingError" class="error-text" aria-live="polite"></p>
+              <button id="googleOnboardingSubmit" class="primary" type="submit">Save details and open account</button>
+            </form>
+          </section>
+        </div>
+        <div id="firstLoginEmailVerificationOverlay" class="google-onboarding-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="firstLoginEmailVerificationTitle">
+          <section class="google-onboarding-card">
+            <div class="google-onboarding-heading">
+              <span class="google-onboarding-step">EMAIL VERIFICATION REQUIRED</span>
+              <h2 id="firstLoginEmailVerificationTitle">Verify your email to continue</h2>
+              <p>This account cannot be used until you verify an email address with Google. This prompt will stay open until verification succeeds.</p>
+            </div>
+            <p id="firstLoginEmailVerificationAddress" class="google-onboarding-email"></p>
+            <div id="firstLoginGoogleVerifyButton" class="google-signin-button"></div>
+            <p id="firstLoginEmailVerificationStatus" class="auth-flow-message" role="status" aria-live="polite">Choose a Google account to verify your email.</p>
+          </section>
+        </div>
+      </section>
+
+      <section id="chatView" class="chat-view hidden">
+        <aside class="sidebar">
+          <header class="topbar wa-topbar">
+            <div class="topbar-user">
+              <strong id="meName">Calculator</strong>
+              <span id="meHandle"></span>
+            </div>
+            <div class="sidebar-fixed-actions">
+              <button id="panicHideBtn" class="icon-button panic-btn" type="button" title="Panic Hide to Calculator">H</button>
+              <button id="topbarMenuBtn" class="icon-button" type="button" title="More options">⋮</button>
+              <div id="topbarActionMenu" class="topbar-action-menu hidden" role="menu" aria-label="More options">
+                <button id="profileBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c.6-3.4 3.2-5.5 7-5.5s6.4 2.1 7 5.5"></path></svg></span> Profile</button>
+                <button id="adminModeBtn" class="hidden" type="button" role="menuitem">Switch to Admin</button>
+                <button id="forgotHiddenSecretBtn" type="button" role="menuitem">Forgot hidden chat code?</button>
+                <button id="sidebarInstallBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"></path><path d="M5 17v3h14v-3"></path></svg></span> Install App</button>
+                <button id="shareAppBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"></circle><circle cx="6" cy="12" r="2.5"></circle><circle cx="18" cy="19" r="2.5"></circle><path d="m8.3 10.8 7.4-4.5m-7.4 6.9 7.4 4.5"></path></svg></span> Share App</button>
+                <button id="logoutBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M10 5H5v14h5"></path><path d="M13 8l4 4-4 4m4-4H9"></path></svg></span> Logout</button>
+              </div>
+            </div>
+          </header>
+          <div class="search-row wa-search-row">
+            <input id="searchInput" placeholder="Search contacts, chats, messages, or email" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false">
+          </div>
+          <div class="sidebar-tabs wa-tabs">
+            <button id="activeChatsBtn" class="active" type="button">Chats</button>
+            <button id="archivedChatsBtn" type="button">Archived</button>
+            <button id="starredViewBtn" type="button">Starred</button>
+          </div>
+          <div id="sidebarNetworkBanner" class="network-status-banner hidden" role="status" aria-live="polite"></div>
+          <div id="searchResults" class="search-results"></div>
+          <div id="conversationList" class="conversation-list"></div>
+          <button id="newChatFab" class="new-chat-fab" type="button" aria-label="New chat" title="New chat">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-7-7h14"></path></svg>
+          </button>
+          <nav class="primary-bottom-nav" aria-label="Main sections">
+            <button class="bottom-nav-item active" type="button" data-main-tab="chats" aria-current="page">
+              <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v12H9l-5 4V5Z"></path><path d="M8 9h8M8 13h5"></path></svg>
+              <span>Chats</span>
+            </button>
+            <button class="bottom-nav-item" type="button" data-main-tab="updates">
+              <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg>
+              <span>Updates</span>
+            </button>
+            <button class="bottom-nav-item" type="button" data-main-tab="communities">
+              <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"></circle><circle cx="17" cy="9" r="2.5"></circle><path d="M3 20c0-3.2 2.4-5.5 6-5.5s6 2.3 6 5.5m1-5c3 0 5 1.8 5 4.5"></path></svg>
+              <span>Communities</span>
+            </button>
+            <button class="bottom-nav-item" type="button" data-main-tab="calls">
+              <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a14 14 0 0 0 5 5L15 13l5 2v4a1 1 0 0 1-1 1C10 20 4 14 4 5a1 1 0 0 1 1-1Z"></path></svg>
+              <span>Calls</span>
+            </button>
+            <button class="bottom-nav-item" type="button" data-main-tab="browser">
+              <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><circle cx="12" cy="12" r="3.5"></circle><path d="M12 8.5h8.2M8.97 13.75L4.87 6.65M15.03 13.75L10.93 20.85"></path></svg>
+              <span>Browser</span>
+            </button>
+          </nav>
+        </aside>
+
+        <section class="chat-panel">
+          <header class="chat-header wa-chat-header">
+            <button id="backBtn" class="icon-button mobile-only" type="button" title="Back">‹</button>
+            <div class="avatar" id="chatAvatar" role="button" tabindex="0" aria-label="View contact details">C</div>
+            <div id="chatIdentity" class="chat-identity" role="button" tabindex="0">
+              <strong id="chatTitle">Select a chat</strong>
+              <span id="chatStatus">Search a registered user to begin</span>
+            </div>
+            <div class="chat-actions wa-chat-actions">
+              <button id="callBtn" class="icon-button call-action-btn hidden" type="button" title="Voice Call"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a14 14 0 0 0 5 5L15 13l5 2v4a1 1 0 0 1-1 1C10 20 4 14 4 5a1 1 0 0 1 1-1Z"></path></svg></button>
+              <button id="videoCallBtn" class="icon-button call-action-btn hidden" type="button" title="Video Call"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"></rect><path d="m16 10 5-3v10l-5-3"></path></svg></button>
+              <button id="messageSearchBtn" class="icon-button" type="button" title="Search"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"></circle><path d="m16 16 4 4"></path></svg></button>
+              <button id="chatOptionsBtn" class="icon-button" type="button" title="More options" aria-haspopup="menu" aria-expanded="false">⋮</button>
+              <button id="pinChatBtn" class="text-button hidden" type="button"></button>
+              <button id="archiveChatBtn" class="text-button hidden" type="button"></button>
+              <button id="groupInfoBtn" class="text-button hidden" type="button"></button>
+              <button id="selectMessagesBtn" class="text-button hidden" type="button"></button>
+              <button id="clearChatBtn" class="text-button hidden" type="button"></button>
+            </div>
+          </header>
+          <div id="chatOptionsMenu" class="topbar-action-menu chat-options-menu hidden" role="menu" aria-label="Chat options">
+            <button id="chatAfterViewingMenuBtn" type="button" role="menuitem">After viewing: Off</button>
+            <button id="chatDisappearingMenuBtn" type="button" role="menuitem">Disappearing settings</button>
+            <button id="chatPinMenuBtn" type="button" role="menuitem">Pin chat</button>
+            <button id="chatArchiveMenuBtn" type="button" role="menuitem">Archive chat</button>
+            <button id="chatSelectMenuBtn" type="button" role="menuitem">Select messages</button>
+            <button id="chatClearMenuBtn" type="button" role="menuitem">Clear chat</button>
+          </div>
+          <div id="chatNetworkBanner" class="network-status-banner hidden" role="status" aria-live="polite"></div>
+          <div id="messageSearchBar" class="message-search-bar hidden">
+            <input id="messageSearchInput" placeholder="Search in this chat">
+            <input id="messageSearchDate" type="date">
+            <span id="messageSearchCount">0/0</span>
+            <button id="messageSearchPrev" type="button">Prev</button>
+            <button id="messageSearchNext" type="button">Next</button>
+            <button id="messageSearchClose" type="button">Close</button>
+          </div>
+          <div id="messages" class="messages empty-state">Select a chat to start conversation.</div>
+          <div id="bulkActions" class="bulk-actions hidden">
+            <span id="selectedCount">0 selected</span>
+            <button id="bulkDeleteBtn" class="text-button danger" type="button">Delete Selected</button>
+            <button id="bulkDeleteEveryoneBtn" class="text-button danger hidden" type="button">Delete From Everyone</button>
+            <button id="cancelSelectBtn" class="text-button" type="button">Cancel</button>
+          </div>
+          <div id="typingLine" class="typing-line"></div>
+          <div id="uploadStatus" class="upload-status hidden"></div>
+          <div id="recordingIndicator" class="recording-indicator hidden" role="status" aria-live="polite">
+            <span class="recording-indicator-dot" aria-hidden="true"></span>
+            <span id="recordingIndicatorText"></span>
+          </div>
+          <form id="messageForm" class="composer wa-composer">
+            <div id="emojiPicker" class="emoji-picker hidden" aria-label="Emoji picker"></div>
+            <div id="replyComposer" class="reply-composer hidden">
+              <span id="replyComposerText"></span>
+              <button id="cancelReplyBtn" class="icon-button" type="button" title="Cancel reply">✕</button>
+            </div>
+            <div id="editComposer" class="reply-composer hidden">
+              <span>Editing message</span>
+              <button id="cancelEditBtn" class="icon-button" type="button" title="Cancel edit">✕</button>
+            </div>
+            <input id="fileInput" type="file" class="hidden" multiple accept="image/*,audio/*,video/*,.mp3,.m4a,.aac,.wav,.ogg,.mp4,.m4v,.mov,.webm,.mkv,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip,.rar,.7z">
+            <button id="emojiBtn" class="icon-button wa-composer-btn" type="button" title="Emoji"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M8.5 14.5c.8 1.2 2 1.8 3.5 1.8s2.7-.6 3.5-1.8M9 9.5h.01M15 9.5h.01"></path></svg></button>
+            <button id="attachBtn" class="icon-button wa-composer-btn" type="button" title="Attach file"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 12.5 6.7-6.7a4 4 0 0 1 5.7 5.7l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2"></path></svg></button>
+            <input id="messageInput" placeholder="Message" autocomplete="off">
+            <button id="voiceBtn" class="icon-button wa-composer-btn" type="button" title="Record voice" aria-label="Record voice" aria-pressed="false"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0m-7 7v3m-4 0h8"></path></svg></button>
+            <select id="cameraSelect" class="camera-select hidden" title="Camera">
+              <option value="user">Front</option>
+              <option value="environment">Rear</option>
+            </select>
+            <button id="videoRecordBtn" class="icon-button wa-composer-btn" type="button" title="Record video" aria-label="Record video" aria-pressed="false"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="2"></rect><path d="m16 10 5-3v10l-5-3"></path></svg></button>
+            <button class="send-button wa-send-btn" type="submit" title="Send"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12 20 4l-5 16-3-7-8-1Z"></path><path d="m12 13 8-9"></path></svg></button>
+          </form>
+        </section>
+
+        <section id="sectionPanel" class="section-panel hidden" aria-live="polite">
+          <header class="section-panel-header">
+            <div>
+              <h1 id="sectionPanelTitle">Updates</h1>
+              <p id="sectionPanelSubtitle"></p>
+            </div>
+            <button id="sectionPanelAction" class="primary hidden" type="button"></button>
+          </header>
+          <div id="statusComposer" class="status-composer hidden">
+            <label class="status-text-label" for="statusTextInput">Share a thought or add a caption</label>
+            <textarea id="statusTextInput" maxlength="500" rows="3" placeholder="What's on your mind?"></textarea>
+            <input id="statusImageInput" class="hidden" type="file" accept="image/*,video/*">
+            <small class="status-audience-hint">Only people you have a direct chat with can see this status. It disappears after 24 hours.</small>
+            <div class="status-composer-actions">
+              <button id="statusImageBtn" type="button">Add photo or video</button>
+              <span id="statusCharacterCount">0/500</span>
+            </div>
+            <button id="postStatusBtn" class="primary" type="button">Post status</button>
+            <div id="statusFilePreview" class="status-file-preview hidden"></div>
+            <div id="statusUploadProgressWrap" class="status-upload-progress hidden">
+              <progress id="statusUploadProgress" value="0" max="100"></progress>
+              <small id="statusUploadText">Ready</small>
+            </div>
+          </div>
+          <div id="sectionPanelContent" class="section-panel-content"></div>
+        </section>
+      </section>
+
+      <div id="userActionMenu" class="user-action-menu hidden" role="menu" aria-label="User actions">
+        <button id="menuBlockUserBtn" type="button" role="menuitem">Block user</button>
+        <button id="menuLockChatBtn" type="button" role="menuitem">Lock chat</button>
+        <button id="menuHideChatBtn" type="button" role="menuitem">Hide chat</button>
+        <button id="menuDeleteUserBtn" class="danger" type="button" role="menuitem">Delete user</button>
+      </div>
+
+      <section id="appInputDialog" class="modal-layer app-input-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="appInputDialogTitle">
+        <form id="appInputDialogForm" class="modal-card app-input-dialog-card">
+          <header>
+            <strong id="appInputDialogTitle"></strong>
+            <button id="appInputDialogClose" class="icon-button" type="button" aria-label="Close dialog">✕</button>
+          </header>
+          <p id="appInputDialogMessage"></p>
+          <label id="appInputDialogLabel" for="appInputDialogValue"></label>
+          <input id="appInputDialogValue" class="app-input-dialog-value" type="password" autocomplete="off">
+          <small id="appInputDialogError" class="app-input-dialog-error" role="alert"></small>
+          <div class="app-input-dialog-actions">
+            <button id="appInputDialogCancel" type="button">Cancel</button>
+            <button id="appInputDialogSubmit" class="primary" type="submit">Continue</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="voicePreviewModal" class="video-preview-modal voice-preview-modal hidden" aria-label="Voice recording controls">
+        <div class="modal-card voice-preview-card">
+          <header>
+            <strong>Voice recording</strong>
+            <button id="closeVoicePreviewBtn" class="icon-button" type="button" title="Cancel recording" aria-label="Cancel recording">✕</button>
+          </header>
+          <div class="voice-preview-actions">
+            <span id="voiceRecordStatus">Ready to record. Tap Start when you are ready.</span>
+            <div class="video-preview-buttons">
+              <button id="cancelVoiceRecordBtn" class="video-record-cancel" type="button">Cancel</button>
+              <button id="startVoiceRecordBtn" class="video-record-start" type="button">Start recording</button>
+              <button id="toggleVoicePauseBtn" class="video-record-audio hidden" type="button" aria-label="Pause voice recording" aria-pressed="false">Pause</button>
+              <button id="stopVoiceRecordBtn" class="video-record-send hidden" type="button">Stop &amp; Send</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="detailsModal" class="modal-layer hidden">
+        <div class="modal-card">
+          <header>
+            <strong id="detailsTitle">Message details</strong>
+            <button id="closeDetailsBtn" class="icon-button" type="button" title="Close">✕</button>
+          </header>
+          <div id="detailsBody" class="details-body"></div>
+        </div>
+      </section>
+
+      <section id="contactDetailsModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-labelledby="contactDetailsTitle">
+        <div class="modal-card contact-details-card">
+          <header>
+            <strong id="contactDetailsTitle">Contact info</strong>
+            <button id="contactDetailsMenuBtn" class="icon-button" type="button" title="More contact options" aria-label="More contact options" aria-haspopup="menu" aria-expanded="false">⋮</button>
+            <button id="closeContactDetailsBtn" class="icon-button" type="button" title="Close" aria-label="Close contact info">✕</button>
+          </header>
+          <div id="contactDetailsMenu" class="contact-details-menu hidden" role="menu" aria-label="Contact options">
+            <button id="shareContactBtn" type="button" role="menuitem">Share contact in Metagram</button>
+            <button id="shareContactOutsideBtn" type="button" role="menuitem">Share contact outside</button>
+            <button id="editContactNameBtn" type="button" role="menuitem">Edit contact name</button>
+          </div>
+          <div id="contactDetailsBody" class="contact-details-body"></div>
+          <form id="contactNameForm" class="contact-name-form hidden">
+            <label for="contactNameInput">Name shown only in your contacts</label>
+            <input id="contactNameInput" type="text" maxlength="80" autocomplete="off" placeholder="Contact name">
+            <div class="contact-name-actions">
+              <button id="cancelContactNameBtn" type="button">Cancel</button>
+              <button type="submit">Save name</button>
+            </div>
+            <small id="contactNameMessage" role="status"></small>
+          </form>
+          <div class="contact-info-actions">
+            <button id="favoriteContactBtn" type="button">Add to favourites</button>
+            <button id="createGroupWithContactBtn" type="button">Create group with this person</button>
+          </div>
+          <section class="contact-setting-section" aria-labelledby="contactNotificationsHeading">
+            <h2 id="contactNotificationsHeading">Notifications</h2>
+            <label for="contactMuteSelect">Mute notifications for this contact</label>
+            <select id="contactMuteSelect">
+              <option value="off">Unmuted</option>
+              <option value="8h">8 hours</option>
+              <option value="1w">1 week</option>
+              <option value="forever">Always</option>
+              <option value="custom">Custom date and time</option>
+            </select>
+            <div id="contactMuteCustom" class="contact-custom-setting hidden">
+              <input id="contactMuteUntil" type="datetime-local" aria-label="Mute notifications until">
+              <button id="saveContactMuteBtn" type="button">Save mute duration</button>
+            </div>
+            <small id="contactMuteStatus" class="contact-setting-status"></small>
+          </section>
+          <section class="contact-setting-section" aria-labelledby="contactDisappearingHeading">
+            <h2 id="contactDisappearingHeading">Disappearing messages</h2>
+            <label class="setting-toggle contact-disappearing-toggle">
+              <input id="contactAfterViewingToggle" type="checkbox">
+              <span>
+                <strong>After viewing</strong>
+                <small>Messages disappear from your chat when you leave</small>
+              </span>
+            </label>
+            <label for="contactDisappearingSelect">Remove this chat's messages from your account after</label>
+            <select id="contactDisappearingSelect">
+              <option value="0">Off</option>
+              <option value="-1">After viewing</option>
+              <option value="1">1 hour</option>
+              <option value="6">6 hours</option>
+              <option value="12">12 hours</option>
+              <option value="24">1 day</option>
+              <option value="72">3 days</option>
+              <option value="168">1 week</option>
+              <option value="720">30 days</option>
+              <option value="custom">Custom</option>
+            </select>
+            <div id="contactDisappearingCustom" class="contact-custom-setting hidden">
+              <label for="contactDisappearingHours">Custom duration in hours</label>
+              <input id="contactDisappearingHours" type="number" min="1" max="8760" step="1" inputmode="numeric" placeholder="Hours (1–8760)">
+              <button id="saveContactDisappearingBtn" type="button">Save duration</button>
+            </div>
+            <small id="contactDisappearingNote" class="contact-setting-note">This only changes what is retained in your account for this chat.</small>
+          </section>
+          <div class="contact-chat-actions">
+            <button id="contactLockChatBtn" class="contact-lock-button" type="button">Lock chat</button>
+            <button id="contactHideChatBtn" class="contact-lock-button" type="button">Hide chat</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="statusViewerModal" class="modal-layer hidden">
+        <div class="modal-card status-viewer-card">
+          <header>
+            <strong id="statusViewerTitle">Status</strong>
+            <button id="closeStatusViewerBtn" class="icon-button" type="button" title="Close">✕</button>
+          </header>
+          <div id="statusViewerBody" class="status-viewer-body"></div>
+          <div id="statusViewerMeta" class="status-viewer-meta"></div>
+        </div>
+      </section>
+
+      <section id="groupModal" class="modal-layer hidden">
+        <form id="groupFormUser" class="modal-card">
+          <header>
+            <strong>Group Details</strong>
+            <button id="closeGroupBtn" class="icon-button" type="button" title="Close">✕</button>
+          </header>
+          <input name="name" id="groupNameInput" placeholder="Group name">
+          <input name="description" id="groupDescriptionInput" placeholder="Description">
+          <input id="groupMemberInput" placeholder="Add member by User ID or mobile">
+          <div id="groupMembersList" class="group-members-list"></div>
+          <label class="setting-toggle contact-disappearing-toggle">
+            <input id="groupAfterViewingToggle" type="checkbox">
+            <span>
+              <strong>After viewing</strong>
+              <small>Messages disappear from your chat when you leave</small>
+            </span>
+          </label>
+          <button class="primary" type="submit">Save Group</button>
+          <button id="leaveGroupBtn" class="text-button danger" type="button">Leave Group</button>
+          <p id="groupMessage" class="error-text"></p>
+        </form>
+      </section>
+
+      <section id="createGroupModal" class="modal-layer hidden">
+        <form id="createGroupForm" class="modal-card create-group-card">
+          <header>
+            <strong>Create a community group</strong>
+            <button id="closeCreateGroupBtn" class="icon-button" type="button" title="Close">✕</button>
+          </header>
+          <label>
+            Group name
+            <input id="createGroupName" maxlength="80" required placeholder="Name your group">
+          </label>
+          <label>
+            Description
+            <input id="createGroupDescription" maxlength="280" placeholder="What is this group about?">
+          </label>
+          <label>
+            Add members
+            <input id="createGroupMemberSearch" autocomplete="off" placeholder="Search by name, user ID, or mobile">
+          </label>
+          <div id="createGroupSearchResults" class="create-group-search-results"></div>
+          <div id="createGroupSelectedMembers" class="create-group-selected-members"></div>
+          <button class="primary" type="submit">Create group</button>
+          <p id="createGroupMessage" class="error-text"></p>
+        </form>
+      </section>
+
+      <section id="newChatModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-labelledby="newChatTitle">
+        <div class="modal-card new-chat-card">
+          <header>
+            <div>
+              <strong id="newChatTitle">New chat</strong>
+              <small>Choose a contact or search for a user</small>
+            </div>
+            <button id="closeNewChatBtn" class="icon-button" type="button" title="Close" aria-label="Close new chat">✕</button>
+          </header>
+          <label class="new-chat-search">
+            <span class="sr-only">Search contacts</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"></circle><path d="m16 16 4 4"></path></svg>
+            <input id="newChatSearchInput" type="search" autocomplete="off" placeholder="Search name, user ID, mobile, or email">
+          </label>
+          <button id="deviceContactsBtn" class="device-contacts-button hidden" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"></circle><path d="M3 20c0-3.2 2.4-5.5 6-5.5 1.3 0 2.4.3 3.3.8M16 11v8m-4-4h8m-1-10h2a1 1 0 0 1 1 1v16H4v-2"></path></svg>
+            Match selected device contacts
+          </button>
+          <small class="device-contacts-hint">Only contacts you select are sent temporarily for matching. They are not saved, and your full address book is never uploaded.</small>
+          <p id="newChatMessage" class="new-chat-message" role="status" aria-live="polite"></p>
+          <div id="newChatContacts" class="new-chat-contacts"></div>
+        </div>
+      </section>
+
+      <section id="profileModal" class="modal-layer hidden">
+        <form id="profileForm" class="modal-card profile-card">
+          <header class="profile-settings-header">
+            <div class="profile-heading">
+              <span class="profile-heading-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c.6-3.4 3.2-5.5 7-5.5s6.4 2.1 7 5.5"></path></svg>
+              </span>
+              <div>
+                <small>ACCOUNT PREFERENCES</small>
+                <strong>Profile settings</strong>
+                <p class="modal-description">Manage your profile, privacy, and how Metagram works for you.</p>
+              </div>
+            </div>
+            <button id="closeProfileBtn" class="icon-button profile-close-button" type="button" title="Close" aria-label="Close profile settings">✕</button>
+          </header>
+          <section class="profile-header profile-settings-card profile-account-summary" aria-label="Your profile">
+            <div class="profile-summary-identity">
+              <div class="profile-preview">
+                <span class="avatar profile-avatar" id="profileAvatarPreview">U</span>
+              </div>
+              <div class="profile-summary-copy">
+                <strong id="profileSummaryName">Your name</strong>
+                <span id="profileSummaryUserId">@username</span>
+                <span id="profileSummaryEmail"></span>
+                <span id="profileSummaryMobile"></span>
+                <small id="profileSummaryStatus"></small>
+              </div>
+            </div>
+            <div class="profile-summary-actions">
+              <button id="openProfileEditBtn" class="primary" type="button">Edit profile details</button>
+              <button id="openPasswordChangeBtn" class="secondary" type="button">Change password</button>
+            </div>
+          </section>
+
+          <fieldset class="profile-section profile-settings-card">
+            <legend><span class="profile-section-icon" aria-hidden="true">00</span><span><strong>Appearance</strong><small>Choose the theme for this device</small></span></legend>
+            <label>
+              <span>Color theme</span>
+              <select id="themePreference" name="themePreference">
+                <option value="system">Use device setting</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+              </select>
+            </label>
+            <small class="theme-preference-hint">This preference is saved on this device and does not change your account settings.</small>
+          </fieldset>
+
+          <fieldset class="profile-section profile-settings-card">
+            <legend><span class="profile-section-icon" aria-hidden="true">02</span><span><strong>Privacy &amp; access</strong><small>Choose how your account is protected</small></span></legend>
+            <label class="setting-toggle profile-setting-row">
+              <input id="privacyModeToggle" type="checkbox">
+              <span>
+                <strong>Calculator privacy mode</strong>
+                <small>Show the calculator lock screen before opening your chats.</small>
+              </span>
+            </label>
+            <div class="privacy-grid">
+              <label>
+                <span id="privacyCodeLabel">Set calculator lock code</span>
+                <input id="privacyCodeInput" name="privacyCode" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" placeholder="Enter a new 6-digit code">
+              </label>
+              <small id="privacyCodeStatus" class="privacy-code-status"></small>
+              <label id="privacyCurrentPasswordGroup" class="hidden">
+                <span>Current account password</span>
+                <input id="privacyCurrentPassword" name="privacyCurrentPassword" type="password" maxlength="128" autocomplete="current-password">
+              </label>
+              <label>
+                <span>Auto-lock</span>
+                <select id="privacyAutoLock" name="privacyAutoLock">
+                  <option value="0">Off</option>
+                  <option value="1">After 1 minute</option>
+                  <option value="5">After 5 minutes</option>
+                  <option value="15">After 15 minutes</option>
+                  <option value="30">After 30 minutes</option>
+                </select>
+              </label>
+              <label>
+                <span>Panic shortcut</span>
+                <select id="privacyPanicShortcut" name="privacyPanicShortcut">
+                  <option value="button">Hide button</option>
+                  <option value="double-tap">Hide button + double tap</option>
+                </select>
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset class="profile-section profile-settings-card">
+            <legend><span class="profile-section-icon" aria-hidden="true">03</span><span><strong>Notifications</strong><small>Stay up to date with new messages</small></span></legend>
+            <label class="setting-toggle profile-setting-row">
+              <input id="notificationToggle" type="checkbox">
+              <span>
+                <strong>Push notifications</strong>
+                <small>Receive message and call notifications on this device.</small>
+              </span>
+            </label>
+          </fieldset>
+
+          <fieldset class="profile-section profile-settings-card">
+            <legend><span class="profile-section-icon" aria-hidden="true">04</span><span><strong>Message retention</strong><small>Automatically clear messages from your chats</small></span></legend>
+            <label class="setting-toggle profile-setting-row">
+              <input id="messageAutoDeleteToggle" type="checkbox">
+              <span>
+                <strong>Auto-delete messages</strong>
+                <small>Delete messages automatically after your selected time.</small>
+              </span>
+            </label>
+            <label>
+              <span>Delete after</span>
+              <select id="messageAutoDeleteTtl" name="messageAutoDeleteTtl">
+                <option value="-1">Delete after viewing</option>
+                <option value="1">1 hour</option>
+                <option value="6">6 hours</option>
+                <option value="12">12 hours</option>
+                <option value="24">1 day</option>
+                <option value="48">2 days</option>
+                <option value="72">3 days</option>
+                <option value="168">7 days</option>
+                <option value="720">30 days</option>
+              </select>
+            </label>
+            <small id="messageAutoDeleteHint" class="theme-preference-hint"></small>
+          </fieldset>
+
+          <div class="profile-save-bar">
+            <p id="profileMessage" class="error-text" role="status" aria-live="polite"></p>
+            <button class="primary profile-save-button" type="submit">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h12l3 3v13H4V4h1Z"></path><path d="M8 4v6h8V4M8 20v-6h8v6"></path></svg>
+              Save changes
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section id="profileEditModal" class="modal-layer hidden">
+        <form id="profileEditForm" class="modal-card profile-action-card">
+          <header>
+            <div>
+              <strong>Edit profile details</strong>
+              <small>Update the information people see on your profile.</small>
+            </div>
+            <button id="closeProfileEditBtn" class="icon-button" type="button" title="Close" aria-label="Close profile editor">✕</button>
+          </header>
+          <div class="profile-edit-layout">
+            <div class="profile-avatar-block">
+              <div class="profile-preview">
+                <span class="avatar profile-avatar" id="profileEditAvatarPreview">U</span>
+              </div>
+              <label class="file-input-label profile-photo-button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l1.5-2h7L17 7h3v12H4V7Z"></path><circle cx="12" cy="13" r="3.5"></circle></svg>
+                Change photo
+                <input name="avatar" id="profileAvatarInput" type="file" accept="image/*">
+              </label>
+            </div>
+            <div class="profile-grid">
+              <label>
+                <span>Display name</span>
+                <input name="displayName" id="profileName" autocomplete="name" minlength="2" maxlength="80" required>
+              </label>
+              <label>
+                <span>About</span>
+                <input name="statusText" id="profileStatusInput" maxlength="140" placeholder="What are you up to?">
+              </label>
+            </div>
+          </div>
+          <section class="profile-action-section profile-account-edit-options">
+            <strong>Account details</strong>
+            <small>Change each account detail separately. Sensitive changes require password, email-code, or Google verification.</small>
+            <div id="adminAccountEditNotice" class="profile-account-verification hidden" role="note">
+              <small>These are the admin chat profile details. This dialog needs that profile's password, not your admin password. To change user sign-in details with your admin password, use Admin → Users.</small>
+              <button id="profileAdminUsersBtn" class="secondary" type="button">Open Admin Users</button>
+            </div>
+            <div class="profile-account-edit-row">
+              <span><strong>User ID</strong><small id="editUserIdValue"></small></span>
+              <button class="secondary" type="button" data-account-field="userId">Change user ID</button>
+            </div>
+            <div class="profile-account-edit-row">
+              <span><strong>Mobile number</strong><small id="editMobileValue"></small></span>
+              <button class="secondary" type="button" data-account-field="mobile">Change mobile</button>
+            </div>
+            <div class="profile-account-edit-row">
+              <span><strong>Email address</strong><small id="editEmailValue"></small></span>
+              <button class="secondary" type="button" data-account-field="email">Change email</button>
+            </div>
+            <div class="profile-account-edit-row">
+              <span><strong>Password</strong><small>Update or recover your sign-in password.</small></span>
+              <button id="editChangePasswordBtn" class="secondary" type="button">Change password</button>
+            </div>
+          </section>
+          <p id="profileEditMessage" class="error-text" role="status" aria-live="polite"></p>
+          <footer class="profile-action-footer">
+            <button id="cancelProfileEditBtn" class="secondary" type="button">Cancel</button>
+            <button id="saveProfileEditBtn" class="primary" type="submit">Save name and about</button>
+          </footer>
+        </form>
+      </section>
+
+      <section id="accountFieldModal" class="modal-layer hidden">
+        <form id="accountFieldForm" class="modal-card profile-action-card">
+          <header>
+            <div>
+              <strong id="accountFieldTitle">Change account detail</strong>
+              <small id="accountFieldDescription"></small>
+            </div>
+            <button id="closeAccountFieldBtn" class="icon-button" type="button" title="Close" aria-label="Close account detail editor">✕</button>
+          </header>
+          <div class="profile-action-section">
+            <label>
+              <span id="accountFieldLabel">New value</span>
+              <input id="accountFieldValue" autocomplete="off" required>
+            </label>
+            <label id="accountChangeMethodGroup">
+              <span>Verification method</span>
+              <select id="accountChangeMethod" required></select>
+            </label>
+            <label id="accountChangePasswordGroup" class="hidden">
+              <span>Current profile password</span>
+              <input id="accountChangePassword" type="password" maxlength="128" autocomplete="current-password">
+            </label>
+            <small id="accountChangePasswordHint" class="hidden">This is the selected profile's password, not the administrator password. Admins can update user sign-in details from Admin → Users.</small>
+            <div id="accountChangeOtpPanel" class="profile-account-verification hidden">
+              <small id="accountChangeOtpHint">A code will be sent to your verified email.</small>
+              <label id="accountChangeOtpCodeGroup" class="hidden">
+                <span>Email verification code</span>
+                <input id="accountChangeOtpCode" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code" disabled>
+              </label>
+            </div>
+            <div id="accountChangeGooglePanel" class="profile-account-verification hidden">
+              <small id="accountChangeGoogleHint"></small>
+              <div id="accountChangeGoogleButton" class="google-signin-button"></div>
+            </div>
+          </div>
+          <p id="accountFieldMessage" class="error-text" role="status" aria-live="polite"></p>
+          <footer class="profile-action-footer">
+            <button id="cancelAccountFieldBtn" class="secondary" type="button">Cancel</button>
+            <button id="saveAccountFieldBtn" class="primary" type="submit">Save change</button>
+          </footer>
+        </form>
+      </section>
+
+      <section id="passwordChangeModal" class="modal-layer hidden">
+        <div class="modal-card profile-action-card">
+          <header>
+            <div>
+              <strong>Change password</strong>
+              <small>Keep your account protected with a strong password.</small>
+            </div>
+            <button id="closePasswordChangeBtn" class="icon-button" type="button" title="Close" aria-label="Close password dialog">✕</button>
+          </header>
+          <form id="passwordChangeForm" class="profile-action-section">
+            <div id="passwordChangeFields" class="profile-grid">
+              <label>
+                <span>Current password</span>
+                <input id="passwordCurrent" type="password" autocomplete="current-password" required>
+              </label>
+              <label>
+                <span>New password</span>
+                <input id="passwordNext" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+              </label>
+              <label>
+                <span>Confirm new password</span>
+                <input id="passwordConfirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+              </label>
+            </div>
+            <button id="changePasswordSubmit" class="primary" type="submit">Update password</button>
+          </form>
+          <button id="forgotPasswordBtn" class="text-button profile-forgot-password" type="button">Forgot your current password?</button>
+          <div id="passwordRecoveryPanel" class="profile-action-section hidden">
+            <strong>Recover your password</strong>
+            <small id="passwordRecoveryHint">Choose an available way to verify your account.</small>
+            <div id="passwordRecoveryOtpOption">
+              <button id="sendPasswordResetOtpBtn" class="secondary" type="button">Send a code to my verified email</button>
+              <label id="passwordResetOtpField" class="hidden">
+                <span>Email verification code</span>
+                <input id="passwordResetOtp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code">
+              </label>
+            </div>
+            <div id="passwordRecoveryGoogleOption">
+              <small>Or verify the Google account linked to your verified email:</small>
+              <div id="passwordResetGoogleButton" class="google-signin-button"></div>
+            </div>
+            <label>
+              <span>New password</span>
+              <input id="recoveryPasswordNext" type="password" autocomplete="new-password" minlength="8" maxlength="128">
+            </label>
+            <label>
+              <span>Confirm new password</span>
+              <input id="recoveryPasswordConfirm" type="password" autocomplete="new-password" minlength="8" maxlength="128">
+            </label>
+            <button id="recoverPasswordSubmit" class="primary" type="button">Reset password with email code</button>
+          </div>
+          <p id="passwordChangeMessage" class="error-text" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+
+      <section id="shareModal" class="modal-layer hidden">
+        <div class="modal-card share-card">
+          <header>
+            <strong>Send Shared Content</strong>
+            <button id="closeShareBtn" class="icon-button" type="button" title="Close">✕</button>
+          </header>
+          <div id="sharePreview" class="share-preview"></div>
+          <input id="shareSearchInput" placeholder="Search User ID or Mobile">
+          <div id="shareRecipients" class="share-recipients"></div>
+          <button id="sendShareBtn" class="primary" type="button">Send</button>
+          <p id="shareMessage" class="error-text"></p>
+        </div>
+      </section>
+
+      <section id="callModal" class="modal-layer call-modal-layer hidden" aria-label="Call screen">
+        <div id="callCard" class="modal-card call-card wa-call-card call-mode-voice call-phase-ringing">
+          <div class="wa-call-backdrop" aria-hidden="true"></div>
+
+          <div class="wa-call-topbar">
+            <span id="callTypeBadge" class="wa-call-type-badge">
+              <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+              <span id="callTypeLabel">Voice call</span>
+            </span>
+            <span id="callTimer" class="wa-call-timer hidden" aria-live="off">00:00</span>
+          </div>
+
+          <div class="wa-call-header">
+            <div class="wa-call-avatar-wrap">
+              <span class="wa-call-pulse-ring ring-1" aria-hidden="true"></span>
+              <span class="wa-call-pulse-ring ring-2" aria-hidden="true"></span>
+              <div class="wa-call-avatar" id="callAvatar">U</div>
+            </div>
+            <strong id="callTitle">Metagram</strong>
+            <p id="callStatus" aria-live="polite">Connecting...</p>
+          </div>
+
+          <div id="callVideoGrid" class="call-video-grid hidden">
+            <video id="remoteVideo" class="wa-call-video is-main" autoplay muted playsinline></video>
+            <video id="localVideo" class="wa-call-video is-pip is-mirrored" autoplay muted playsinline></video>
+            <div id="localCameraOffBadge" class="wa-pip-camera-off hidden" aria-hidden="true">
+              <svg class="ui-icon" viewBox="0 0 24 24"><path d="m3 3 18 18"></path><path d="M10.6 6H14a2 2 0 0 1 2 2v3.4l4-2.4v7l-4-2.4v1.4"></path><path d="M16 16a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 1.4-1.9"></path></svg>
+              <span>Camera off</span>
+            </div>
+          </div>
+
+          <audio id="remoteAudio" autoplay playsinline></audio>
+
+          <div id="incomingCallActions" class="call-actions hidden">
+            <div class="wa-call-action-slot">
+              <button id="declineCallBtn" class="wa-call-btn decline" type="button" title="Decline call" aria-label="Decline call">
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15.5c5.4-4 12.6-4 18 0l-2.3 2.8a1.5 1.5 0 0 1-1.9.3l-2.2-1.3a1.5 1.5 0 0 1-.7-1.1l-.2-1.4a13 13 0 0 0-3.4 0l-.2 1.4a1.5 1.5 0 0 1-.7 1.1l-2.2 1.3a1.5 1.5 0 0 1-1.9-.3L3 15.5Z"></path></svg>
+              </button>
+              <span class="wa-call-action-label">Decline</span>
+            </div>
+            <div class="wa-call-action-slot">
+              <button id="acceptCallBtn" class="wa-call-btn accept" type="button" title="Accept call" aria-label="Accept call">
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a14 14 0 0 0 5 5L15 13l5 2v4a1 1 0 0 1-1 1C10 20 4 14 4 5a1 1 0 0 1 1-1Z"></path></svg>
+              </button>
+              <span class="wa-call-action-label">Accept</span>
+            </div>
+          </div>
+
+          <div id="callControlsBar" class="wa-call-controls">
+            <button id="toggleMuteCallBtn" class="wa-call-circle-btn" type="button" title="Mute microphone" aria-label="Mute microphone" aria-pressed="false">
+              <span class="wa-call-btn-icon" aria-hidden="true">
+                <svg class="ui-icon icon-mic-on" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6"></path></svg>
+                <svg class="ui-icon icon-mic-off" viewBox="0 0 24 24"><path d="m3 3 18 18"></path><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.9-.8"></path><path d="M17.5 15.8A7 7 0 0 1 5 11M19 11c0 1-.2 2-.6 2.8M12 18v3m-3 0h6"></path></svg>
+              </span>
+              <span class="wa-call-btn-label">Mute</span>
+            </button>
+
+            <button id="toggleCameraCallBtn" class="wa-call-circle-btn hidden" type="button" title="Turn camera off" aria-label="Turn camera off" aria-pressed="false">
+              <span class="wa-call-btn-icon" aria-hidden="true">
+                <svg class="ui-icon icon-cam-on" viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2.5"></rect><path d="m16 10 5-3v10l-5-3z"></path></svg>
+                <svg class="ui-icon icon-cam-off" viewBox="0 0 24 24"><path d="m3 3 18 18"></path><path d="M10.6 6H14a2 2 0 0 1 2 2v3.4l5-3v10l-5-3v1.4"></path><path d="M16 16a2 2 0 0 1-2 2H5.5A2.5 2.5 0 0 1 3 15.5v-7A2.5 2.5 0 0 1 4.4 6.2"></path></svg>
+              </span>
+              <span class="wa-call-btn-label">Camera</span>
+            </button>
+
+            <button id="switchCallCameraBtn" class="wa-call-circle-btn hidden" type="button" title="Switch camera" aria-label="Switch camera">
+              <span class="wa-call-btn-icon" aria-hidden="true">
+                <svg class="ui-icon" viewBox="0 0 24 24"><path d="M4 7h3l1.5-2h7L17 7h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"></path><path d="M9 12a3 3 0 0 1 5.2-2M15 14a3 3 0 0 1-5.2 2"></path><path d="M14.5 7.5V10H12M9.5 18.5V16H12"></path></svg>
+              </span>
+              <span class="wa-call-btn-label">Flip</span>
+            </button>
+
+            <button id="toggleSpeakerCallBtn" class="wa-call-circle-btn" type="button" title="Speakerphone" aria-label="Speakerphone" aria-pressed="false">
+              <span class="wa-call-btn-icon" aria-hidden="true">
+                <svg class="ui-icon" viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4V5Z"></path><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"></path></svg>
+              </span>
+              <span class="wa-call-btn-label">Speaker</span>
+            </button>
+
+            <button id="toggleCallViewBtn" class="wa-call-circle-btn hidden" type="button" title="Swap view" aria-label="Swap video view" aria-pressed="false">
+              <span class="wa-call-btn-icon" aria-hidden="true">
+                <svg class="ui-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><rect x="13" y="12" width="6" height="6" rx="1"></rect><path d="M8 9h4m0 0-1.5-1.5M12 9l-1.5 1.5M10 13H6m0 0 1.5 1.5M6 13l1.5-1.5"></path></svg>
+              </span>
+              <span class="wa-call-btn-label">Swap</span>
+            </button>
+
+            <button id="endCallBtn" class="wa-call-circle-btn end-call" type="button" title="End call" aria-label="End call">
+              <span class="wa-call-btn-icon" aria-hidden="true">
+                <svg class="ui-icon" viewBox="0 0 24 24"><path d="M3 15.5c5.4-4 12.6-4 18 0l-2.3 2.8a1.5 1.5 0 0 1-1.9.3l-2.2-1.3a1.5 1.5 0 0 1-.7-1.1l-.2-1.4a13 13 0 0 0-3.4 0l-.2 1.4a1.5 1.5 0 0 1-.7 1.1l-2.2 1.3a1.5 1.5 0 0 1-1.9-.3L3 15.5Z"></path></svg>
+              </span>
+              <span class="wa-call-btn-label">End</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section id="videoPreviewModal" class="video-preview-modal hidden" aria-label="Video recording preview">
+        <div class="modal-card video-preview-card">
+          <header>
+            <strong>Video preview</strong>
+            <button id="closeVideoPreviewBtn" class="icon-button" type="button" title="Cancel recording" aria-label="Cancel recording">✕</button>
+          </header>
+          <video id="videoRecordPreview" autoplay muted playsinline></video>
+          <label class="video-camera-picker">
+            <span>Camera</span>
+            <select id="videoCameraSelect" aria-label="Choose recording camera">
+              <option value="environment" selected>Back camera</option>
+              <option value="user">Front camera</option>
+            </select>
+          </label>
+          <div class="video-preview-actions">
+            <span id="videoRecordStatus">Set your camera, then tap Start recording.</span>
+            <div class="video-preview-buttons">
+              <button id="toggleVideoAudioBtn" class="video-record-audio hidden" type="button" aria-label="Pause microphone audio" aria-pressed="false">Pause audio</button>
+              <button id="cancelVideoRecordBtn" class="video-record-cancel" type="button">Cancel</button>
+              <button id="startVideoRecordBtn" class="video-record-start" type="button">Start recording</button>
+              <button id="stopVideoRecordBtn" class="video-record-send hidden" type="button">Stop &amp; Send</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

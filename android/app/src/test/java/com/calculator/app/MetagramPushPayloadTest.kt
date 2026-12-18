@@ -130,11 +130,19 @@ class MetagramPushPayloadTest {
             )
         )
 
-        assertTrue(
+        assertFalse(
             MetagramPushPayload.shouldSuppressForegroundNotification(
                 callIncoming,
                 isAppForeground = true,
                 isInActiveCall = false,
+                isCalculatorLocked = false
+            )
+        )
+        assertTrue(
+            MetagramPushPayload.shouldSuppressForegroundNotification(
+                callIncoming,
+                isAppForeground = true,
+                isInActiveCall = true,
                 isCalculatorLocked = false
             )
         )
@@ -171,13 +179,11 @@ class MetagramPushPayloadTest {
     }
 
     @Test
-    fun `incoming call notification respects disabled notification settings`() {
+    fun `incoming call notification respects disabled settings and allows foreground ringing`() {
         assertFalse(
             MetagramPushPayload.shouldShowIncomingCallNotification(
                 notificationsEnabledSetting = false,
                 payloadAllowsNotification = true,
-                isAppForeground = false,
-                isCalculatorLocked = false,
                 conversationId = "c1"
             )
         )
@@ -185,8 +191,13 @@ class MetagramPushPayloadTest {
             MetagramPushPayload.shouldShowIncomingCallNotification(
                 notificationsEnabledSetting = true,
                 payloadAllowsNotification = false,
-                isAppForeground = true,
-                isCalculatorLocked = true,
+                conversationId = "c1"
+            )
+        )
+        assertTrue(
+            MetagramPushPayload.shouldShowIncomingCallNotification(
+                notificationsEnabledSetting = true,
+                payloadAllowsNotification = true,
                 conversationId = "c1"
             )
         )
@@ -194,29 +205,30 @@ class MetagramPushPayloadTest {
             MetagramPushPayload.shouldShowIncomingCallNotification(
                 notificationsEnabledSetting = true,
                 payloadAllowsNotification = true,
-                isAppForeground = true,
-                isCalculatorLocked = false,
-                conversationId = "c1"
+                conversationId = "c2",
+                isInActiveCall = true,
+                activeCallConversationId = "c1"
             )
         )
         assertTrue(
             MetagramPushPayload.shouldShowIncomingCallNotification(
                 notificationsEnabledSetting = true,
                 payloadAllowsNotification = true,
-                isAppForeground = false,
-                isCalculatorLocked = false,
-                conversationId = "c1"
+                conversationId = "c1",
+                isInActiveCall = true,
+                activeCallConversationId = "c1"
             )
         )
-        assertTrue(
-            MetagramPushPayload.shouldShowIncomingCallNotification(
-                notificationsEnabledSetting = true,
-                payloadAllowsNotification = true,
-                isAppForeground = true,
-                isCalculatorLocked = true,
-                conversationId = "c1"
-            )
-        )
+    }
+
+    @Test
+    fun `versioned notification channels migrate from legacy channels`() {
+        assertEquals("metagram_messages_v2", MetagramNotificationHelper.CHANNEL_MESSAGES)
+        assertEquals("metagram_groups_v2", MetagramNotificationHelper.CHANNEL_GROUPS)
+        assertEquals("metagram_calls_v2", MetagramNotificationHelper.CHANNEL_CALLS)
+        assertEquals("metagram_general_v2", MetagramNotificationHelper.CHANNEL_GENERAL)
+        assertTrue(MetagramNotificationHelper.LEGACY_CHANNEL_IDS.contains("metagram_messages"))
+        assertTrue(MetagramNotificationHelper.LEGACY_CHANNEL_IDS.contains("metagram_calls"))
     }
 
     @Test

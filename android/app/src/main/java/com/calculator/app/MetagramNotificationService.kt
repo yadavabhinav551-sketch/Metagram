@@ -231,6 +231,19 @@ class MetagramNotificationService : Service() {
                 payload.timestampMillis
             )
 
+            if (payload.type == MetagramPushType.CALL_ENDED) {
+                MetagramNotificationHelper.dismissIncomingCallNotification(
+                    applicationContext,
+                    payload.conversationId
+                )
+                if (MetagramAppState.activeCallConversationId == payload.conversationId &&
+                    MetagramAppState.isCalculatorLocked
+                ) {
+                    MetagramAppState.isInCall = false
+                    MetagramAppState.activeCallConversationId = null
+                }
+            }
+
             if (MetagramPushPayload.shouldSuppressForegroundNotification(
                     payload = payload,
                     isAppForeground = MetagramAppState.isForeground,
@@ -247,10 +260,6 @@ class MetagramNotificationService : Service() {
                     MetagramNotificationHelper.showIncomingCallNotification(applicationContext, payload)
                 }
                 MetagramPushType.CALL_ENDED -> {
-                    MetagramNotificationHelper.dismissIncomingCallNotification(
-                        applicationContext,
-                        payload.conversationId
-                    )
                     if (payload.isMissedCallOutcome) {
                         MetagramNotificationHelper.showMissedCallNotification(applicationContext, payload)
                     }

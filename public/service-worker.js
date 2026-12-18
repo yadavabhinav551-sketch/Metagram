@@ -1,4 +1,6 @@
-const CACHE_VERSION = "calculator-pwa-v175-offline-notification-gate";
+const CACHE_VERSION = "calculator-pwa-v178-offline-first";
+const MEDIA_CACHE_VERSION = "metagram-media-cache-v1";
+const MAX_MEDIA_CACHE_ENTRIES = 80;
 const APP_SHELL = [
   "/",
   "/offline.html",
@@ -34,7 +36,11 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE_VERSION).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(
+        keys
+          .filter((key) => key !== CACHE_VERSION && key !== MEDIA_CACHE_VERSION)
+          .map((key) => caches.delete(key))
+      ))
       .then(() => self.clients.claim())
   );
 });
@@ -54,7 +60,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/socket.io/")) {
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/socket.io/") || url.pathname === "/healthz") {
     event.respondWith(fetch(request).catch(() => new Response(JSON.stringify({ error: "Offline" }), {
       status: 503,
       headers: { "Content-Type": "application/json" }
@@ -62,13 +68,22 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (url.pathname.startsWith("/uploads/") || url.pathname.startsWith("/__native_shared_media__/")) {
+  if (url.pathname.startsWith("/__native_shared_media__/")) {
     event.respondWith(fetch(request));
     return;
   }
 
+  if (url.pathname.startsWith("/uploads/")) {
+    if (request.headers.has("range")) {
+      event.respondWith(fetch(request));
+      return;
+    }
+    event.respondWith(cacheMediaOnDemand(request));
+    return;
+  }
+
   if (request.mode === "navigate") {
-    event.respondWith(networkFirst(request, "/offline.html"));
+    event.respondWith(networkFirst(request, "/"));
     return;
   }
 
@@ -87,6 +102,9 @@ self.addEventListener("fetch", (event) => {
 
 self.addEventListener("message", (event) => {
   if (event.data?.type === "SKIP_WAITING") self.skipWaiting();
+  if (event.data?.type === "CLEAR_MEDIA_CACHE") {
+    event.waitUntil(caches.delete(MEDIA_CACHE_VERSION));
+  }
 });
 
 function isStaticAsset(request) {
@@ -100,13 +118,14 @@ function isStaticAsset(request) {
 async function networkFirst(request, fallbackUrl) {
   const cache = await caches.open(CACHE_VERSION);
   const cached = (await cache.match(request, { ignoreSearch: true }))
-    || await caches.match(fallbackUrl, { ignoreSearch: true });
+    || (await cache.match(fallbackUrl, { ignoreSearch: true }))
+    || (await caches.match("/offline.html", { ignoreSearch: true }));
   try {
     let response;
     if (cached) {
       response = await Promise.race([
         fetch(request),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("SW network timeout")), 3500))
+        new Promise((_, reject) => setTimeout(() => reject(new Error("SW network timeout")), 2000))
       ]);
     } else {
       response = await fetch(request);
@@ -121,12 +140,34 @@ async function networkFirst(request, fallbackUrl) {
   }
 }
 
+async function cacheMediaOnDemand(request) {
+  const cache = await caches.open(MEDIA_CACHE_VERSION);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  try {
+    const response = await fetch(request);
+    if (response && response.status === 200) {
+      await cache.put(request, response.clone());
+      const keys = await cache.keys();
+      if (keys.length > MAX_MEDIA_CACHE_ENTRIES) {
+        const overflow = keys.length - MAX_MEDIA_CACHE_ENTRIES;
+        await Promise.all(keys.slice(0, overflow).map((key) => cache.delete(key)));
+      }
+    }
+    return response;
+  } catch {
+    return new Response("", { status: 504, statusText: "Offline" });
+  }
+}
+
 async function staleWhileRevalidate(request) {
   const cache = await caches.open(CACHE_VERSION);
   const cached = await cache.match(request);
   const networkPromise = fetch(request)
     .then((response) => {
-      cache.put(request, response.clone());
+      if (response && response.status === 200) {
+        cache.put(request, response.clone());
+      }
       return response;
     })
     .catch(() => cached);
@@ -139,7 +180,9 @@ async function cacheFirst(request) {
   if (cached) return cached;
   try {
     const response = await fetch(request);
-    cache.put(request, response.clone());
+    if (response && response.status === 200) {
+      cache.put(request, response.clone());
+    }
     return response;
   } catch {
     return caches.match("/offline.html");
