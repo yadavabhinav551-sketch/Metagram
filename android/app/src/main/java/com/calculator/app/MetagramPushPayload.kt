@@ -112,7 +112,7 @@ data class MetagramPushPayload(
                 MetagramPushType.MESSAGE,
                 MetagramPushType.GROUP,
                 MetagramPushType.ADMIN -> !activeConversationId.isNullOrBlank() && activeConversationId == payload.conversationId
-                MetagramPushType.CALL_INCOMING -> true
+                MetagramPushType.CALL_INCOMING -> isInActiveCall
                 MetagramPushType.CALL_ENDED -> !isInActiveCall && payload.isMissedCallOutcome.not()
                 MetagramPushType.GENERAL -> false
             }
@@ -121,13 +121,16 @@ data class MetagramPushPayload(
         fun shouldShowIncomingCallNotification(
             notificationsEnabledSetting: Boolean,
             payloadAllowsNotification: Boolean,
-            isAppForeground: Boolean,
-            isCalculatorLocked: Boolean,
-            conversationId: String
+            conversationId: String,
+            isInActiveCall: Boolean = false,
+            activeCallConversationId: String? = null
         ): Boolean {
             if (!notificationsEnabledSetting || !payloadAllowsNotification) return false
             if (conversationId.isBlank()) return false
-            return !isAppForeground || isCalculatorLocked
+            if (isInActiveCall && !activeCallConversationId.isNullOrBlank() && activeCallConversationId != conversationId) {
+                return false
+            }
+            return true
         }
 
         private fun encodeQuery(value: String): String {

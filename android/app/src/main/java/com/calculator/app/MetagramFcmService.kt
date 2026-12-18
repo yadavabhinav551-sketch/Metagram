@@ -13,9 +13,23 @@ class MetagramFcmService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
         if (message.data.isEmpty()) return
-        if (!MetagramPushTokenManager.isNotificationsEnabled(applicationContext)) return
 
         val payload = MetagramPushPayload.fromMap(message.data)
+        if (payload.type == MetagramPushType.CALL_ENDED) {
+            MetagramNotificationHelper.dismissIncomingCallNotification(
+                applicationContext,
+                payload.conversationId
+            )
+            if (MetagramAppState.activeCallConversationId == payload.conversationId &&
+                MetagramAppState.isCalculatorLocked
+            ) {
+                MetagramAppState.isInCall = false
+                MetagramAppState.activeCallConversationId = null
+            }
+        }
+
+        if (!MetagramPushTokenManager.isNotificationsEnabled(applicationContext)) return
+
         if (MetagramPushPayload.shouldSuppressForegroundNotification(
                 payload = payload,
                 isAppForeground = MetagramAppState.isForeground,
@@ -32,10 +46,6 @@ class MetagramFcmService : FirebaseMessagingService() {
                 MetagramNotificationHelper.showIncomingCallNotification(applicationContext, payload)
             }
             MetagramPushType.CALL_ENDED -> {
-                MetagramNotificationHelper.dismissIncomingCallNotification(
-                    applicationContext,
-                    payload.conversationId
-                )
                 if (payload.isMissedCallOutcome) {
                     MetagramNotificationHelper.showMissedCallNotification(applicationContext, payload)
                 }

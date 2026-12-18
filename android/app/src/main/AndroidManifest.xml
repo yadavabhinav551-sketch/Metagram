@@ -134,7 +134,7 @@
             android:resource="@color/metagram_emerald" />
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
-            android:value="metagram_messages" />
+            android:value="metagram_messages_v2" />
     </application>
 
 </manifest>

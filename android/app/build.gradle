@@ -85,3 +85,42 @@ if (file('google-services.json').exists()) {
 } else {
     logger.lifecycle('google-services.json not found in app/; skipping com.google.gms.google-services plugin.')
 }
+
+def publicWebDir = rootProject.file('../public')
+def socketIoClientFile = rootProject.file('../node_modules/socket.io/client-dist/socket.io.min.js')
+def webShellAssetsDir = file('src/main/assets/web_shell')
+
+tasks.register('syncWebShellAssets') {
+    if (publicWebDir.exists()) {
+        inputs.files(
+            fileTree(publicWebDir) {
+                include 'index.html', 'styles.css', 'app.js', 'offline.html', 'manifest.json', 'icon.svg', 'service-worker.js', 'icons/*.png'
+            }
+        )
+    }
+    if (socketIoClientFile.exists()) {
+        inputs.file(socketIoClientFile)
+    }
+    outputs.dir(webShellAssetsDir)
+    doLast {
+        if (!publicWebDir.exists()) {
+            logger.lifecycle('public/ directory not found; keeping existing assets/web_shell/.')
+            return
+        }
+        copy {
+            from(publicWebDir) {
+                include 'index.html', 'styles.css', 'app.js', 'offline.html', 'manifest.json', 'icon.svg', 'service-worker.js', 'icons/*.png'
+            }
+            into webShellAssetsDir
+        }
+        if (socketIoClientFile.exists()) {
+            copy {
+                from(socketIoClientFile)
+                into file('src/main/assets/web_shell/socket.io')
+                rename { 'socket.io.js' }
+            }
+        }
+    }
+}
+
+preBuild.dependsOn(tasks.named('syncWebShellAssets'))

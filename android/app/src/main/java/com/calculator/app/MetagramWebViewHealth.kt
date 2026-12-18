@@ -49,6 +49,25 @@ object MetagramWebViewHealth {
             !hasInitialLoadFinished
     }
 
+    fun canUseLocalShellFallback(
+        url: String?,
+        alreadyUsingLocalFallback: Boolean,
+        attempts: Int,
+        maxAttempts: Int = 2
+    ): Boolean {
+        if (alreadyUsingLocalFallback || attempts >= maxAttempts) return false
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return true
+        val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+        if (!parsed.scheme.equals("https", ignoreCase = true)) return false
+        if (!parsed.host.equals(MetagramUrlPolicy.PRODUCTION_HOST, ignoreCase = true)) return false
+        return MetagramLocalWebShell.resolveAssetForPath(parsed.path) != null
+    }
+
+    fun isLocalShellFallbackPath(path: String?): Boolean {
+        return MetagramLocalWebShell.resolveAssetForPath(path) != null
+    }
+
     fun parseReadinessResult(rawEvaluateResult: String?): PageReadinessState {
         val normalized = rawEvaluateResult?.trim().orEmpty()
         if (normalized.isEmpty() || normalized == "null" || normalized == "undefined") {

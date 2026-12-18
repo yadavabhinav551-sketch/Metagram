@@ -104,6 +104,14 @@ const state = {
   outboxRetryTimer: null,
   outboxRetryAttempt: 0,
   networkOnline: navigator.onLine !== false,
+  deviceOffline: navigator.onLine === false,
+  serverReachable: navigator.onLine !== false,
+  backendProbeTimer: null,
+  backendProbeAttempt: 0,
+  backendProbeInFlight: false,
+  connectionRestoredUntil: 0,
+  connectionRestoredTimer: null,
+  needsPostOfflineProfileSync: false,
   messageReadTimer: null,
   conversationRefreshTimer: null,
   conversationsRequestId: 0,
@@ -167,8 +175,11 @@ const state = {
     incoming: false,
     active: false,
     muted: false,
+    cameraOff: false,
     speakerOn: false,
-    viewMode: "default"
+    viewMode: "default",
+    durationTimer: null,
+    pipPosition: null
   }
 };
 
@@ -411,19 +422,48 @@ const EMOJI_OPTIONS = [
 ];
 const DEFAULT_REACTION_EMOJIS = ["\u{1F44D}", "\u2764\uFE0F", "\u{1F602}", "\u{1F62E}"];
 const api = async (url, options = {}) => {
+  const { timeoutMs = 8000, signal: externalSignal, headers: customHeaders, ...fetchOptions } = options;
+  if (externalSignal?.aborted) {
+    const aborted = new Error("Request aborted.");
+    aborted.name = "AbortError";
+    aborted.aborted = true;
+    throw aborted;
+  }
+  const hasAbortController = typeof AbortController === "function" && timeoutMs > 0;
+  const controller = hasAbortController ? new AbortController() : null;
+  let timedOut = false;
+  let timeoutId = null;
+  const onExternalAbort = () => {
+    controller?.abort();
+  };
+  if (externalSignal && controller) {
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  if (controller) {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
   try {
     const response = await fetch(url, {
-      ...options,
+      ...fetchOptions,
+      ...(controller ? { signal: controller.signal } : (externalSignal ? { signal: externalSignal } : {})),
       headers: {
         "Content-Type": "application/json",
         ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}),
         ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {}),
         ...(state.emailVerificationToken ? { "X-Email-Verification": state.emailVerificationToken } : {}),
         ...(state.profileContactChangeToken ? { "X-Profile-Contact-Change": state.profileContactChangeToken } : {}),
-        ...(options.headers || {})
+        ...(customHeaders || {})
       }
     });
     const data = await response.json().catch(() => ({}));
+    if (response.status >= 502 && response.status <= 504) {
+      markBackendUnreachable();
+    } else if (response.status > 0 && response.status < 500) {
+      markBackendReachable();
+    }
     if (!response.ok) {
       const error = new Error(data.error || "Request failed.");
       error.status = response.status;
@@ -431,20 +471,90 @@ const api = async (url, options = {}) => {
     }
     return data;
   } catch (error) {
-    if (options.signal?.aborted || (error.name === "AbortError" && options.signal)) {
+    if (externalSignal?.aborted) {
       const aborted = new Error("Request aborted.");
       aborted.name = "AbortError";
       aborted.aborted = true;
       throw aborted;
     }
-    if (error.name === "TimeoutError" || error.name === "AbortError") {
-      throw new Error("The request timed out. If this was an email code request, wait a moment before trying again.");
+    if (timedOut || error.name === "TimeoutError" || error.name === "AbortError") {
+      markBackendUnreachable();
+      const timeoutError = new Error("Unable to reach server right now. Check your connection.");
+      timeoutError.offline = true;
+      timeoutError.timedOut = true;
+      throw timeoutError;
     }
     if (error.status) throw error;
     error.offline = true;
+    markBackendUnreachable();
     throw error;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (externalSignal && controller) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 };
+
+function markBackendUnreachable() {
+  state.deviceOffline = navigator.onLine === false;
+  state.networkOnline = false;
+  state.serverReachable = false;
+  updateNetworkStatusBanner();
+  if (navigator.onLine !== false) {
+    scheduleBackendRecoveryProbe();
+  }
+}
+
+function markBackendReachable() {
+  const wasUnreachable = !state.serverReachable || !state.networkOnline || state.deviceOffline;
+  clearTimeout(state.backendProbeTimer);
+  state.backendProbeTimer = null;
+  state.backendProbeAttempt = 0;
+  state.deviceOffline = false;
+  state.networkOnline = true;
+  state.serverReachable = true;
+  if (isAndroidNativeApp()) {
+    notifyAndroidNativeBridge({ type: "backend_reachable" });
+  }
+  return wasUnreachable;
+}
+
+function scheduleBackendRecoveryProbe(immediate = false) {
+  if (navigator.onLine === false || state.deviceOffline) return;
+  if (state.backendProbeInFlight || state.backendProbeTimer) return;
+  const backoffDelays = [2500, 4000, 7000, 11000, 18000, 30000];
+  const delay = immediate
+    ? 100
+    : backoffDelays[Math.min(state.backendProbeAttempt, backoffDelays.length - 1)];
+  state.backendProbeTimer = setTimeout(async () => {
+    state.backendProbeTimer = null;
+    if (navigator.onLine === false || state.deviceOffline || state.serverReachable) return;
+    state.backendProbeInFlight = true;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 3000) : null;
+    try {
+      const response = await fetch("/healthz", {
+        method: "GET",
+        cache: "no-store",
+        ...(controller ? { signal: controller.signal } : {})
+      });
+      if (response.ok) {
+        markBackendReachable();
+        handleNetworkOnline({ force: true }).catch(() => {});
+        return;
+      }
+    } catch {
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      state.backendProbeInFlight = false;
+    }
+    state.backendProbeAttempt += 1;
+    if (navigator.onLine !== false && !state.serverReachable) {
+      scheduleBackendRecoveryProbe();
+    }
+  }, delay);
+}
 
 function cacheKey(name, tokenOverride = state.token) {
   return tokenOverride ? `${name}:${tokenOverride.slice(0, 24)}` : name;
@@ -1415,6 +1525,7 @@ function showChat() {
   syncProfileIdentity();
   syncPrivacySettings();
   syncMessageAutoDeleteSettings();
+  syncNotificationSettings();
   clearPrivacyAwayLock();
   syncAndroidSystemBars();
   syncNotificationPreferencesToNative();
@@ -1460,7 +1571,17 @@ async function logout() {
   sessionStorage.removeItem("adminReturnUrl");
   clearTimeout(state.outboxRetryTimer);
   state.outboxRetryTimer = null;
+  clearTimeout(state.backendProbeTimer);
+  state.backendProbeTimer = null;
+  clearTimeout(state.connectionRestoredTimer);
+  state.connectionRestoredTimer = null;
+  state.connectionRestoredUntil = 0;
+  state.needsPostOfflineProfileSync = false;
   state.outboxInFlight.clear();
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_MEDIA_CACHE" });
+  } catch {
+  }
   if (previousUserId) {
     const removed = state.offlineOutbox.filter((item) => !item.senderId || item.senderId === previousUserId);
     for (const item of removed) {
@@ -1498,24 +1619,32 @@ function connectSocket() {
     reconnectionDelayMax: 4000
   });
   state.socket.on("connect", () => {
-    state.networkOnline = true;
+    const wasUnreachable = markBackendReachable();
     state.outboxRetryAttempt = 0;
     if (state.activeConversation?.id) {
       state.socket.emit("conversation:join", { conversationId: state.activeConversation.id });
     }
+    if (wasUnreachable && getPendingOutboxItemsForUser().length > 0) {
+      showConnectionRestoredBannerBrief();
+    }
     updateNetworkStatusBanner();
     flushOfflineOutbox().catch(() => {});
-    if (hasConnectedOnce) {
+    if (hasConnectedOnce || state.needsPostOfflineProfileSync) {
+      syncPostOfflineState().catch(() => {});
       scheduleConversationRefresh();
     }
     hasConnectedOnce = true;
   });
   state.socket.on("disconnect", () => {
-    state.networkOnline = navigator.onLine !== false;
+    if (navigator.onLine === false) {
+      state.deviceOffline = true;
+      state.networkOnline = false;
+      state.serverReachable = false;
+    }
     updateNetworkStatusBanner();
   });
   state.socket.on("connect_error", () => {
-    updateNetworkStatusBanner();
+    markBackendUnreachable();
   });
   state.socket.on("app:update", async ({ updateNotify } = {}) => {
     await checkRequiredUpdate(updateNotify);
@@ -1689,6 +1818,8 @@ function connectSocket() {
     $("callStatus").textContent = "Connected. Starting audio...";
     state.call.connectedAt = Date.now();
     persistCallHistory(state.call, "connected");
+    syncCallDurationTimer();
+    syncCallUiState();
     notifyAndroidPushBridge({
       type: "call_state",
       state: "accepted",
@@ -1785,18 +1916,24 @@ async function bootstrap() {
   state.audioStream = null;
   state.recorder = null;
   if (!navigator.onLine && state.user) {
+    state.deviceOffline = true;
     state.networkOnline = false;
+    state.serverReachable = false;
+    state.needsPostOfflineProfileSync = true;
     if (privacyEnabled() && (privacyAwayExpired() || !state.privacyToken)) {
       showCalculatorPrivacy();
       return;
     }
     showChat();
+    ensureTopbarControlsVisible();
+    updateNetworkStatusBanner();
     await loadConversations().catch(() => {});
     await consumePendingLaunchAction();
     return;
   }
   try {
-    const meData = await api("/api/me");
+    const meData = await api("/api/me", { timeoutMs: 4000 });
+    markBackendReachable();
     if (meData.token) {
       updateAuthToken(meData.token);
     }
@@ -1823,6 +1960,7 @@ async function bootstrap() {
     await loadPendingShare();
     await flushOfflineOutbox().catch(() => {});
     ensureTopbarControlsVisible();
+    updateNetworkStatusBanner();
     await consumePendingLaunchAction();
   } catch (error) {
     if (error.status === 401 || error.status === 403) {
@@ -1841,26 +1979,67 @@ async function bootstrap() {
       return;
     }
     state.user = cachedUser;
-    if (error.offline) {
-      state.networkOnline = false;
+    state.needsPostOfflineProfileSync = true;
+    if (error.offline || error.status >= 500) {
+      markBackendUnreachable();
     }
     if (privacyEnabled() && (privacyAwayExpired() || !state.privacyToken)) {
       showCalculatorPrivacy();
       return;
     }
     showChat();
+    ensureTopbarControlsVisible();
+    updateNetworkStatusBanner();
     await loadConversations().catch(() => {});
-    if (navigator.onLine && state.offlineOutbox.length) {
+    if (navigator.onLine && state.serverReachable && state.offlineOutbox.length) {
       flushOfflineOutbox().catch(() => {});
     }
     await consumePendingLaunchAction();
   }
 }
 
+async function syncPostOfflineState() {
+  if (!state.token) return;
+  try {
+    const canContinue = await checkRequiredUpdate();
+    if (!canContinue) return;
+    const meData = await api("/api/me", { timeoutMs: 4500 });
+    markBackendReachable();
+    if (meData.token) {
+      updateAuthToken(meData.token);
+    }
+    if (meData.user) {
+      state.user = meData.user;
+      cacheCurrentUser();
+      syncNotificationPreferencesToNative();
+      notifyAndroidPushBridge({
+        type: "auth",
+        token: state.token,
+        notificationEnabled: state.user?.notificationEnabled !== false
+      });
+      syncSessionToAndroid();
+    }
+    state.needsPostOfflineProfileSync = false;
+  } catch (error) {
+    if (error?.status === 401 || error?.status === 403) {
+      clearNativeSessionBackup();
+      localStorage.removeItem("chatToken");
+      sessionStorage.removeItem("privacyToken");
+      state.token = null;
+      state.privacyToken = null;
+      state.user = null;
+      await showAuth();
+    }
+  }
+}
+
 async function checkRequiredUpdate(updateNotify = null) {
   try {
-    if (!updateNotify && navigator.onLine === false) return true;
-    const config = updateNotify ? { updateNotify } : await api("/api/app-config");
+    if (!updateNotify && navigator.onLine === false) {
+      state.needsPostOfflineProfileSync = true;
+      return true;
+    }
+    const config = updateNotify ? { updateNotify } : await api("/api/app-config", { timeoutMs: 3200 });
     if (config.googleClientId !== undefined) {
       state.googleClientId = config.googleClientId;
       renderGoogleSignInButton();
@@ -2253,9 +2432,16 @@ async function verifyPrivacySession() {
   if (!privacyEnabled()) return true;
   if (!state.privacyToken) return false;
   try {
-    await api("/api/privacy/session", { headers: { "X-Privacy-Token": state.privacyToken } });
+    await api("/api/privacy/session", {
+      timeoutMs: 3500,
+      headers: { "X-Privacy-Token": state.privacyToken }
+    });
     return true;
-  } catch {
+  } catch (error) {
+    if (error?.offline || error?.status >= 500) {
+      state.needsPostOfflineProfileSync = true;
+      return true;
+    }
     sessionStorage.removeItem("privacyToken");
     state.privacyToken = null;
     return false;
@@ -2266,7 +2452,11 @@ async function refreshPrivacyTokenFromCachedPin() {
   const code = getOfflineUnlockCode();
   if (!privacyEnabled() || state.privacyToken || !code) return false;
   try {
-    const data = await api("/api/privacy/unlock", { method: "POST", body: JSON.stringify({ code }) });
+    const data = await api("/api/privacy/unlock", {
+      method: "POST",
+      timeoutMs: 4000,
+      body: JSON.stringify({ code })
+    });
     if (!data.ok || !data.privacyToken) return false;
     state.privacyToken = data.privacyToken;
     sessionStorage.setItem("privacyToken", data.privacyToken);
@@ -2310,12 +2500,16 @@ async function openUnlockedChat() {
     await new Promise((resolve) => setTimeout(resolve, 160));
   }
   showChat();
-  if (navigator.onLine) {
+  ensureTopbarControlsVisible();
+  updateNetworkStatusBanner();
+  if (navigator.onLine !== false && state.serverReachable) {
     if (privacyEnabled() && !state.privacyToken) {
       await refreshPrivacyTokenFromCachedPin().catch(() => false);
     }
     connectSocket();
     flushOfflineOutbox().catch(() => {});
+  } else if (navigator.onLine !== false && !state.serverReachable) {
+    scheduleBackendRecoveryProbe(true);
   }
   await loadConversations().catch(() => {});
   await loadPendingShare().catch(() => {});
@@ -2559,22 +2753,32 @@ function updateCalculatorOutput(displayValue, historyValue = "") {
 }
 
 async function tryPrivacyUnlock(code) {
-  if (!navigator.onLine) {
+  const tryLocalUnlock = async () => {
     if (state.user && !privacyEnabled()) {
       if (code === DEFAULT_CALCULATOR_LOCK_CODE) {
+        state.needsPostOfflineProfileSync = true;
         await openUnlockedChat();
         return { ok: true };
       }
       return { ok: false, reason: "invalid_code" };
     }
     if (privacyEnabled() && getOfflineUnlockCode() === code) {
+      state.needsPostOfflineProfileSync = true;
       await openUnlockedChat();
       return { ok: true };
     }
     return { ok: false, reason: "invalid_code" };
+  };
+  if (!navigator.onLine) {
+    markBackendUnreachable();
+    return tryLocalUnlock();
   }
   try {
-    const data = await api("/api/privacy/unlock", { method: "POST", body: JSON.stringify({ code }) });
+    const data = await api("/api/privacy/unlock", {
+      method: "POST",
+      timeoutMs: 3500,
+      body: JSON.stringify({ code })
+    });
     if (!data.ok || !data.privacyToken) return { ok: false, reason: "invalid_code" };
     if (data.token) {
       updateAuthToken(data.token);
@@ -2592,14 +2796,8 @@ async function tryPrivacyUnlock(code) {
     return { ok: true };
   } catch (error) {
     if (error.offline || error.status >= 500) {
-      if (state.user && !privacyEnabled() && code === DEFAULT_CALCULATOR_LOCK_CODE) {
-        await openUnlockedChat();
-        return { ok: true };
-      }
-      if (privacyEnabled() && getOfflineUnlockCode() === code) {
-        await openUnlockedChat();
-        return { ok: true };
-      }
+      markBackendUnreachable();
+      return tryLocalUnlock();
     }
     if (error.status === 401 || error.status === 403) {
       return { ok: false, reason: "unauthorized" };
@@ -2879,7 +3077,9 @@ async function loadConversations(retryingPrivacy = false) {
   const abortController = typeof AbortController === "function" ? new AbortController() : null;
   state.conversationsAbortController = abortController;
   if (!navigator.onLine) {
+    state.deviceOffline = true;
     state.networkOnline = false;
+    state.serverReachable = false;
     state.conversations = mergeOutboxIntoConversations(loadCachedConversations());
     renderConversations();
     updateNetworkStatusBanner();
@@ -2896,9 +3096,12 @@ async function loadConversations(retryingPrivacy = false) {
       }
     }
     const query = params.toString() ? `?${params.toString()}` : "";
-    const { conversations } = await api(`/api/conversations${query}`, abortController ? { signal: abortController.signal } : {});
+    const { conversations } = await api(`/api/conversations${query}`, {
+      timeoutMs: 6500,
+      ...(abortController ? { signal: abortController.signal } : {})
+    });
     if (requestId !== state.conversationsRequestId) return;
-    state.networkOnline = true;
+    markBackendReachable();
     state.conversations = mergeOutboxIntoConversations(conversations);
     cacheConversations();
     renderConversations();
@@ -2909,16 +3112,15 @@ async function loadConversations(retryingPrivacy = false) {
       if (!retryingPrivacy && navigator.onLine && await refreshPrivacyTokenFromCachedPin().catch(() => false)) {
         return loadConversations(true);
       }
-      if (!navigator.onLine) {
-        state.networkOnline = false;
+      if (!navigator.onLine || !state.serverReachable) {
         state.conversations = mergeOutboxIntoConversations(loadCachedConversations());
         renderConversations();
         updateNetworkStatusBanner();
         return;
       }
     }
-    if (!error.offline && error.status !== 503) throw error;
-    if (error.offline) state.networkOnline = false;
+    if (!error.offline && error.status < 500) throw error;
+    markBackendUnreachable();
     state.conversations = mergeOutboxIntoConversations(loadCachedConversations());
     renderConversations();
     updateNetworkStatusBanner();
@@ -3526,7 +3728,9 @@ async function loadMessages(conversationId, preserveScroll = false, retryingPriv
     if (requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
   }
   if (!navigator.onLine) {
+    state.deviceOffline = true;
     state.networkOnline = false;
+    state.serverReachable = false;
     state.messages = mergeOutboxIntoMessages(conversationId, loadCachedMessages(conversationId));
   } else {
     try {
@@ -3537,11 +3741,12 @@ async function loadMessages(conversationId, preserveScroll = false, retryingPriv
         ? `?viewSessionId=${encodeURIComponent(state.activeViewSessionId)}`
         : "";
       const { messages } = await api(`/api/conversations/${conversationId}/messages${viewSessionQuery}`, {
+        timeoutMs: 6500,
         headers: lockCode ? { "X-Lock-Pin": lockCode } : {},
         ...(abortController ? { signal: abortController.signal } : {})
       });
       if (requestId !== state.messagesRequestId || state.activeConversation?.id !== conversationId) return;
-      state.networkOnline = true;
+      markBackendReachable();
       state.messages = mergeOutboxIntoMessages(conversationId, messages);
       cacheMessages(conversationId);
       loadedFromServer = true;
@@ -3551,15 +3756,14 @@ async function loadMessages(conversationId, preserveScroll = false, retryingPriv
         if (!retryingPrivacy && navigator.onLine && await refreshPrivacyTokenFromCachedPin().catch(() => false)) {
           return loadMessages(conversationId, preserveScroll, true);
         }
-        if (!navigator.onLine) {
-          state.networkOnline = false;
+        if (!navigator.onLine || !state.serverReachable) {
           state.messages = mergeOutboxIntoMessages(conversationId, loadCachedMessages(conversationId));
         } else {
           throw error;
         }
       } else {
-        if (!error.offline && error.status !== 503) throw error;
-        if (error.offline) state.networkOnline = false;
+        if (!error.offline && error.status < 500) throw error;
+        markBackendUnreachable();
         state.messages = mergeOutboxIntoMessages(conversationId, loadCachedMessages(conversationId));
       }
     }
@@ -3739,7 +3943,7 @@ function renderConversations() {
     const secondaryLine = conversation.locked
       ? `${profileStatus ? `${profileStatus} · ` : ""}Locked chat`
       : (lastIsPending
-        ? `<span class="conversation-pending-tag">Queued · ${escapeHtml(last)}</span>`
+        ? `<span class="conversation-pending-tag">Waiting · ${escapeHtml(last)}</span>`
         : escapeHtml(profileStatus || last));
     return `
       <button class="conversation ${state.activeConversation?.id === conversation.id ? "active" : ""}" data-id="${conversation.id}" type="button">
@@ -4209,7 +4413,7 @@ function renderOutgoingStatusMarkup(message, ticks = tickLabel(message)) {
     return `<span class="delivery-failed">Not sent</span><button class="delivery-retry-btn" type="button" data-retry-message="${retryId}">Retry</button>`;
   }
   if (message.pending) {
-    return `<span class="pending-indicator" title="Waiting for network..."><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg></span>`;
+    return `<span class="pending-indicator" title="Waiting for internet connection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg><span class="pending-label">Waiting for internet connection</span></span>`;
   }
   return `<span class="ticks ${ticks === "blue" ? "blue" : ""}">${ticks === "single" ? "&check;" : "&check;&check;"}</span>`;
 }
@@ -4878,7 +5082,10 @@ async function sendPendingShare() {
 
 function tickLabel(message) {
   if (message.pending) return "single";
-  const others = state.activeConversation.participants.filter((id) => id !== state.user.id);
+  const participantIds = Array.isArray(state.activeConversation?.participants)
+    ? state.activeConversation.participants
+    : (state.activeConversation?.members || []).map((member) => member?.id || member).filter(Boolean);
+  const others = participantIds.filter((id) => id !== state.user?.id);
   if (!others.length) return "single";
   if (others.every((id) => message.readBy?.includes(id))) return "blue";
   if (message.deliveryStatusVersion === 1 && others.every((id) => message.deliveredTo?.includes(id))) return "double";
@@ -5058,26 +5265,46 @@ function mergeOutboxIntoConversations(conversations = []) {
   return list;
 }
 
+function showConnectionRestoredBannerBrief() {
+  clearTimeout(state.connectionRestoredTimer);
+  state.connectionRestoredUntil = Date.now() + 3000;
+  updateNetworkStatusBanner();
+  state.connectionRestoredTimer = setTimeout(() => {
+    state.connectionRestoredTimer = null;
+    state.connectionRestoredUntil = 0;
+    updateNetworkStatusBanner();
+  }, 3100);
+}
+
 function updateNetworkStatusBanner() {
   const pendingCount = state.user ? getPendingOutboxItemsForUser().length : 0;
-  const isOffline = state.networkOnline === false || navigator.onLine === false;
+  const isDeviceOffline = state.deviceOffline || navigator.onLine === false;
+  const isServerUnreachable = !isDeviceOffline && (!state.serverReachable || state.networkOnline === false);
+  const showRestoredSync = !isDeviceOffline && !isServerUnreachable && (
+    pendingCount > 0 || state.outboxFlushing || Date.now() < state.connectionRestoredUntil
+  );
   const banners = [$("sidebarNetworkBanner"), $("chatNetworkBanner")].filter(Boolean);
   for (const banner of banners) {
-    if (!state.user || (!isOffline && pendingCount === 0)) {
+    if (!state.user || (!isDeviceOffline && !isServerUnreachable && !showRestoredSync)) {
       banner.classList.add("hidden");
-      banner.classList.remove("offline", "syncing");
+      banner.classList.remove("offline", "connecting", "syncing");
       banner.textContent = "";
       continue;
     }
-    banner.classList.remove("hidden", "offline", "syncing");
-    if (isOffline) {
+    banner.classList.remove("hidden", "offline", "connecting", "syncing");
+    if (isDeviceOffline) {
       banner.classList.add("offline");
-      banner.textContent = "Offline";
+      banner.textContent = pendingCount > 0
+        ? `You're offline. Your saved chats are still available. (${pendingCount} waiting)`
+        : "You're offline. Your saved chats are still available.";
+    } else if (isServerUnreachable) {
+      banner.classList.add("connecting");
+      banner.textContent = pendingCount > 0
+        ? `Connecting to Metagram... (${pendingCount} pending)`
+        : "Connecting to Metagram...";
     } else {
       banner.classList.add("syncing");
-      banner.textContent = state.outboxFlushing
-        ? `Sending ${pendingCount} queued message${pendingCount === 1 ? "" : "s"}...`
-        : `Back online · Syncing ${pendingCount} queued message${pendingCount === 1 ? "" : "s"}...`;
+      banner.textContent = "Connection restored. Syncing pending messages...";
     }
   }
 }
@@ -5135,6 +5362,12 @@ function scheduleConversationRefresh() {
 
 function applyRealtimeMessage(message) {
   if (!message?.id || !message.conversationId) return;
+  if (!message.pending && message.clientMessageId) {
+    const outboxMatch = state.offlineOutbox.find((item) => item.clientMessageId === message.clientMessageId);
+    if (outboxMatch && !outboxMatch.pendingMediaId) {
+      removeFromOfflineOutbox(message.clientMessageId);
+    }
+  }
   const isActiveConversation = state.activeConversation?.id === message.conversationId;
   if (isActiveConversation) {
     const existingIndex = state.messages.findIndex((item) => (
@@ -5149,7 +5382,7 @@ function applyRealtimeMessage(message) {
     recordViewedAfterViewingMessages(message.conversationId);
   } else {
     const conv = state.conversations.find((item) => item.id === message.conversationId);
-    if (conv && !conv.locked && !isAfterViewingConversation(conv)) {
+    if (!conv || (!conv.locked && !isAfterViewingConversation(conv))) {
       const cached = loadCachedMessages(message.conversationId);
       const idx = cached.findIndex((item) => (
         item.id === message.id
@@ -5375,6 +5608,7 @@ async function deliverSingleQueuedMessage(payload) {
   try {
     const restResult = await api(`/api/conversations/${encodeURIComponent(sendPayload.conversationId)}/messages`, {
       method: "POST",
+      timeoutMs: 10000,
       body: JSON.stringify({
         text: sendPayload.text,
         media: sendPayload.media,
@@ -5383,11 +5617,11 @@ async function deliverSingleQueuedMessage(payload) {
         viewSessionId: sendPayload.viewSessionId
       })
     });
-    state.networkOnline = true;
+    markBackendReachable();
     return { ok: true, message: restResult.message };
   } catch (error) {
     if (error.offline || error.status >= 500 || error.status === 429 || error.status === 423) {
-      if (error.offline) state.networkOnline = false;
+      if (error.offline || error.status >= 500) markBackendUnreachable();
       return { ok: false, retryable: true, error: error.message, status: error.status };
     }
     return { ok: false, retryable: false, error: error.message || "Message could not be sent." };
@@ -5407,8 +5641,10 @@ async function flushOfflineOutbox({ force = false } = {}) {
     updateNetworkStatusBanner();
     return;
   }
-  if (!force && navigator.onLine === false) {
+  if (!force && (navigator.onLine === false || state.deviceOffline)) {
+    state.deviceOffline = navigator.onLine === false;
     state.networkOnline = false;
+    state.serverReachable = false;
     updateNetworkStatusBanner();
     return;
   }
@@ -5449,6 +5685,9 @@ async function flushOfflineOutbox({ force = false } = {}) {
           state.outboxRetryAttempt = 0;
           removeFromOfflineOutbox(payload.clientMessageId);
           if (result.message) applyRealtimeMessage(result.message);
+          if (getPendingOutboxItemsForUser().length === 0) {
+            showConnectionRestoredBannerBrief();
+          }
           continue;
         }
 
@@ -5494,7 +5733,7 @@ function notifyNewMessage(message) {
     && !isCalculatorVisible
     && isConversationVisible
     && state.activeConversation?.id === message.conversationId;
-  if (document.visibilityState === "visible" && !isCalculatorVisible && !state.call.active) {
+  if (!isAndroidNativeApp() && document.visibilityState === "visible" && !isCalculatorVisible && !state.call.active) {
     try {
       navigator.vibrate?.(80);
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
@@ -6056,7 +6295,7 @@ async function sendMediaFile(file) {
 }
 
 async function uploadMediaToConversation(file, conversationId, text = "") {
-  if (navigator.onLine === false) {
+  const queueOfflineMediaUpload = async () => {
     const clientMessageId = window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const record = await saveOfflineMediaRecord(clientMessageId, file);
     const pendingMedia = {
@@ -6075,21 +6314,36 @@ async function uploadMediaToConversation(file, conversationId, text = "") {
       text
     });
     return pendingMedia;
+  };
+  if (navigator.onLine === false) {
+    return queueOfflineMediaUpload();
   }
-  const form = new FormData();
-  form.append("file", file);
-  const response = await fetch("/api/upload", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${state.token}`,
-      ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
-    },
-    body: form
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || "Upload failed.");
-  queueMessageForDelivery({ conversationId, media: data.media, text });
-  return data.media;
+  try {
+    const form = new FormData();
+    form.append("file", file);
+    const response = await fetch("/api/upload", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${state.token}`,
+        ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
+      },
+      body: form
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      if (response.status >= 500) {
+        return queueOfflineMediaUpload();
+      }
+      throw new Error(data.error || "Upload failed.");
+    }
+    queueMessageForDelivery({ conversationId, media: data.media, text });
+    return data.media;
+  } catch (error) {
+    if (error.name === "TypeError" || navigator.onLine === false) {
+      return queueOfflineMediaUpload();
+    }
+    throw error;
+  }
 }
 
 async function uploadCallRecording(file, conversationId, callType = "voice") {
@@ -6574,6 +6828,8 @@ function updateCallAudioControlsUi() {
     muteBtn.setAttribute("aria-pressed", String(muted));
     muteBtn.title = muted ? "Unmute microphone" : "Mute microphone";
     muteBtn.setAttribute("aria-label", muted ? "Unmute microphone" : "Mute microphone");
+    const label = muteBtn.querySelector(".wa-call-btn-label");
+    if (label) label.textContent = muted ? "Unmute" : "Mute";
   }
   const speakerBtn = $("toggleSpeakerCallBtn");
   if (speakerBtn) {
@@ -6583,6 +6839,33 @@ function updateCallAudioControlsUi() {
     speakerBtn.title = speakerOn ? "Speakerphone on" : "Speakerphone off";
     speakerBtn.setAttribute("aria-label", speakerOn ? "Turn speakerphone off" : "Turn speakerphone on");
   }
+}
+
+function updateCallCameraControlsUi() {
+  const camBtn = $("toggleCameraCallBtn");
+  const cameraOff = Boolean(state.call.cameraOff);
+  if (camBtn) {
+    camBtn.classList.toggle("active", cameraOff);
+    camBtn.setAttribute("aria-pressed", String(cameraOff));
+    camBtn.title = cameraOff ? "Turn camera on" : "Turn camera off";
+    camBtn.setAttribute("aria-label", cameraOff ? "Turn camera on" : "Turn camera off");
+    const label = camBtn.querySelector(".wa-call-btn-label");
+    if (label) label.textContent = cameraOff ? "Cam off" : "Camera";
+  }
+  const offBadge = $("localCameraOffBadge");
+  if (offBadge) {
+    offBadge.classList.toggle("hidden", !(cameraOff && state.call.type === "video"));
+  }
+}
+
+function toggleCallCamera() {
+  if (!state.call.active || state.call.type !== "video") return;
+  const nextCameraOff = !state.call.cameraOff;
+  state.call.cameraOff = nextCameraOff;
+  state.call.localStream?.getVideoTracks().forEach((track) => {
+    track.enabled = !nextCameraOff;
+  });
+  updateCallCameraControlsUi();
 }
 
 function toggleCallMute() {
@@ -6617,9 +6900,11 @@ async function ensureCallMedia(type = state.call.type) {
   });
   stream.getVideoTracks().forEach((track) => {
     if ("contentHint" in track) track.contentHint = "motion";
+    track.enabled = !state.call.cameraOff;
   });
   state.call.localStream = stream;
   $("localVideo").srcObject = stream;
+  syncCallUiState();
   return stream;
 }
 
@@ -6638,6 +6923,7 @@ async function switchCallCamera(targetFacingMode = null) {
     const newStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: nextFacingMode }, audio: false });
     const [newVideoTrack] = newStream.getVideoTracks();
     if (!newVideoTrack) throw new Error("Camera not available.");
+    newVideoTrack.enabled = !state.call.cameraOff;
     await videoSender.replaceTrack(newVideoTrack);
     const audioTracks = state.call.localStream?.getAudioTracks() || [];
     state.call.localStream = new MediaStream([...audioTracks, newVideoTrack]);
@@ -6654,6 +6940,7 @@ async function switchCallCamera(targetFacingMode = null) {
       const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: previousFacingMode }, audio: false });
       const [fallbackVideoTrack] = fallbackStream.getVideoTracks();
       if (fallbackVideoTrack) {
+        fallbackVideoTrack.enabled = !state.call.cameraOff;
         await videoSender.replaceTrack(fallbackVideoTrack);
         const audioTracks = state.call.localStream?.getAudioTracks() || [];
         state.call.localStream = new MediaStream([...audioTracks, fallbackVideoTrack]);
@@ -6664,6 +6951,7 @@ async function switchCallCamera(targetFacingMode = null) {
     }
   } finally {
     $("switchCallCameraBtn").disabled = false;
+    syncCallUiState();
   }
 }
 
@@ -6825,6 +7113,7 @@ function attachRemoteTrackToCall(track, receiver = null) {
     if (remoteStream.getVideoTracks().length) {
       remoteVideoEl.srcObject = remoteStream;
       remoteVideoEl.play?.().catch(() => {});
+      syncCallUiState();
     }
   }
   if (remoteAudioEl) {
@@ -6872,12 +7161,15 @@ function createPeerConnection(callSessionId = state.call.callSessionId) {
     if (connectionState === "connected") {
       clearTimeout(state.call.disconnectTimer);
       state.call.disconnectTimer = null;
-      $("callStatus").textContent = "Connected.";
+      $("callStatus").textContent = "Connected";
+      syncCallDurationTimer();
+      syncCallUiState();
       startCallRecording();
       return;
     }
     if (connectionState === "disconnected") {
       $("callStatus").textContent = "Reconnecting...";
+      syncCallUiState();
       clearTimeout(state.call.disconnectTimer);
       try {
         peerConnection.restartIce?.();
@@ -6923,21 +7215,27 @@ async function prepareCall({ conversationId, peerId, incoming = false, type = "v
   state.call.shouldRecord = shouldRecord;
   state.call.active = true;
   state.call.muted = false;
+  state.call.cameraOff = false;
   state.call.speakerOn = type === "video";
   state.call.pendingIceCandidates = [];
   state.call.signalChain = Promise.resolve();
   state.call.viewMode = "default";
-  $("callTitle").textContent = type === "video" ? "Video call" : "Voice call";
+  const peer = resolveCallPeer(conversationId, peerId);
+  syncCallPeerHeader(peer, peer?.displayName || peer?.userId || (type === "video" ? "Video call" : "Voice call"));
   $("callModal").classList.remove("hidden");
   $("callVideoGrid").classList.toggle("hidden", type !== "video");
+  $("toggleCameraCallBtn")?.classList.toggle("hidden", type !== "video");
   $("switchCallCameraBtn").classList.toggle("hidden", type !== "video");
   $("toggleCallViewBtn").classList.toggle("hidden", type !== "video");
   updateCallViewMode();
   updateCallAudioControlsUi();
+  updateCallCameraControlsUi();
   $("incomingCallActions").classList.toggle("hidden", !incoming);
   $("endCallBtn").classList.toggle("hidden", incoming);
   $("callBtn").classList.add("active-call");
   $("videoCallBtn").classList.add("active-call");
+  syncCallDurationTimer();
+  syncCallUiState();
   if (!incoming) {
     notifyAndroidPushBridge({
       type: "call_state",
@@ -6964,13 +7262,16 @@ async function prepareCall({ conversationId, peerId, incoming = false, type = "v
 async function startCall(type = "voice") {
   const peer = directPeer();
   if (!peer || !state.activeConversation) return;
-  $("callTitle").textContent = `Calling ${peer.displayName || "User"}`;
+  syncCallPeerHeader(peer, peer.displayName || peer.userId || "User");
   $("callStatus").textContent = "Ringing...";
   await prepareCall({ conversationId: state.activeConversation.id, peerId: peer.id, type, shouldRecord: true });
   state.call.direction = "outgoing";
   state.call.historyId = null;
   state.call.historyState = { id: null, promise: Promise.resolve() };
   state.call.connectedAt = null;
+  syncCallPeerHeader(peer, peer.displayName || peer.userId || "User");
+  syncCallDurationTimer();
+  syncCallUiState();
   persistCallHistory(state.call, "calling");
   state.socket.emit("call:invite", { conversationId: state.activeConversation.id, callType: type });
   armCallRingTimeout();
@@ -7003,18 +7304,24 @@ function showIncomingCall({ conversationId, fromUserId, fromName, callType = "vo
   state.call.pendingIceCandidates = [];
   state.call.signalChain = Promise.resolve();
   state.call.muted = false;
+  state.call.cameraOff = false;
   state.call.speakerOn = callType === "video";
   state.call.active = true;
-  $("callTitle").textContent = `${fromName || "User"} is calling`;
+  const peer = resolveCallPeer(conversationId, fromUserId, fromName);
+  syncCallPeerHeader(peer, fromName || "User");
   $("callStatus").textContent = callType === "video" ? "Incoming video call" : "Incoming voice call";
-  $("callVideoGrid").classList.toggle("hidden", callType !== "video");
+  $("callVideoGrid").classList.add("hidden");
+  $("toggleCameraCallBtn")?.classList.toggle("hidden", callType !== "video");
   $("switchCallCameraBtn").classList.toggle("hidden", callType !== "video");
   $("toggleCallViewBtn").classList.toggle("hidden", callType !== "video");
   updateCallViewMode();
   updateCallAudioControlsUi();
+  updateCallCameraControlsUi();
   $("incomingCallActions").classList.remove("hidden");
   $("endCallBtn").classList.add("hidden");
   $("callModal").classList.remove("hidden");
+  syncCallDurationTimer();
+  syncCallUiState();
   notifyAndroidPushBridge({
     type: "call_state",
     state: "ringing",
@@ -7041,8 +7348,11 @@ async function acceptIncomingCall() {
   $("incomingCallActions").classList.add("hidden");
   $("endCallBtn").classList.remove("hidden");
   $("callStatus").textContent = "Connecting...";
+  syncCallUiState();
   await prepareCall({ conversationId, peerId, incoming: false, type, shouldRecord: false });
   state.call.connectedAt = Date.now();
+  syncCallDurationTimer();
+  syncCallUiState();
   persistCallHistory(state.call, "connected");
   state.socket.emit("call:accept", { conversationId, targetUserId: peerId });
 }
@@ -7369,7 +7679,9 @@ async function handleCallSignal({ conversationId, fromUserId, signal }) {
       if (!state.call.active || state.call.callSessionId !== callSessionId) return;
       await peerConnection.setLocalDescription(answer);
       sendCallSignal({ type: "answer", sdp: peerConnection.localDescription || answer });
-      $("callStatus").textContent = "Connected.";
+      $("callStatus").textContent = "Connected";
+      syncCallDurationTimer();
+      syncCallUiState();
       return;
     }
 
@@ -7377,7 +7689,9 @@ async function handleCallSignal({ conversationId, fromUserId, signal }) {
       if (peerConnection.signalingState !== "have-local-offer") return;
       await peerConnection.setRemoteDescription(new RTCSessionDescription(signal.sdp));
       await flushPendingIceCandidates(peerConnection, callSessionId);
-      $("callStatus").textContent = "Connected.";
+      $("callStatus").textContent = "Connected";
+      syncCallDurationTimer();
+      syncCallUiState();
       return;
     }
 
@@ -7418,6 +7732,7 @@ function endCall(notifyPeer = true, status = null) {
   state.call.localStream?.getTracks().forEach((track) => track.stop());
   state.call.remoteStream?.getTracks().forEach((track) => track.stop());
   if (state.call.recorderAnimation) cancelAnimationFrame(state.call.recorderAnimation);
+  clearInterval(call.durationTimer);
   state.call = {
     callSessionId: (call.callSessionId || 0) + 1,
     peerConnection: null,
@@ -7445,14 +7760,19 @@ function endCall(notifyPeer = true, status = null) {
     incoming: false,
     active: false,
     muted: false,
+    cameraOff: false,
     speakerOn: false,
-    viewMode: "default"
+    viewMode: "default",
+    durationTimer: null,
+    pipPosition: null
   };
   $("remoteAudio").srcObject = null;
   $("remoteVideo").srcObject = null;
   $("remoteVideo").muted = true;
   $("localVideo").srcObject = null;
   $("callVideoGrid").classList.add("hidden");
+  $("toggleCameraCallBtn")?.classList.add("hidden");
+  $("localCameraOffBadge")?.classList.add("hidden");
   $("switchCallCameraBtn").classList.add("hidden");
   $("toggleCallViewBtn").classList.add("hidden");
   $("callModal").classList.add("hidden");
@@ -7460,19 +7780,285 @@ function endCall(notifyPeer = true, status = null) {
   $("endCallBtn").classList.remove("hidden");
   $("callBtn").classList.remove("active-call");
   $("videoCallBtn").classList.remove("active-call");
-  $("callVideoGrid").classList.remove("swap-view");
+  $("callVideoGrid").classList.remove("swap-view", "has-custom-pip");
+  resetCallPipPosition();
+  stopCallDurationTimer();
   updateCallAudioControlsUi();
+  updateCallCameraControlsUi();
+  syncCallUiState();
   renderHeader();
+}
+
+function resolveCallPeer(conversationId, peerId, fallbackName = "") {
+  const conv = state.activeConversation?.id === conversationId
+    ? state.activeConversation
+    : state.conversations.find((item) => item.id === conversationId);
+  if (conv) {
+    const member = conv.members?.find((item) => item.id === peerId) || getOtherMember(conv);
+    if (member) return member;
+  }
+  if (fallbackName) return { id: peerId || "", displayName: fallbackName };
+  return null;
+}
+
+function syncCallPeerHeader(peer, fallbackName = "User") {
+  const resolvedName = peer ? contactDisplayName(peer) : "";
+  const displayName = (resolvedName && resolvedName !== "User")
+    ? resolvedName
+    : (peer?.displayName || peer?.userId || fallbackName || "User");
+  if ($("callTitle")) $("callTitle").textContent = displayName;
+  if ($("callAvatar")) renderAvatarInto($("callAvatar"), peer, displayName);
+}
+
+function formatActiveCallTimer(elapsedMs = 0) {
+  const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function stopCallDurationTimer() {
+  if (state.call.durationTimer) {
+    clearInterval(state.call.durationTimer);
+    state.call.durationTimer = null;
+  }
+  const timerEl = $("callTimer");
+  if (timerEl) {
+    timerEl.textContent = "00:00";
+    timerEl.classList.add("hidden");
+  }
+}
+
+function syncCallDurationTimer() {
+  const timerEl = $("callTimer");
+  if (!state.call.active || !state.call.connectedAt) {
+    stopCallDurationTimer();
+    return;
+  }
+  if (timerEl) {
+    timerEl.textContent = formatActiveCallTimer(Date.now() - state.call.connectedAt);
+    timerEl.classList.remove("hidden");
+  }
+  if (!state.call.durationTimer) {
+    state.call.durationTimer = setInterval(() => {
+      if (!state.call.active || !state.call.connectedAt) {
+        stopCallDurationTimer();
+        return;
+      }
+      const el = $("callTimer");
+      if (el) {
+        el.textContent = formatActiveCallTimer(Date.now() - state.call.connectedAt);
+        el.classList.remove("hidden");
+      }
+    }, 1000);
+  }
+}
+
+function syncCallUiState() {
+  const card = $("callCard");
+  if (!card) return;
+  const isVideo = state.call.type === "video";
+  const hasVideoGrid = isVideo && !$("callVideoGrid")?.classList.contains("hidden");
+  const hasRemoteVideo = Boolean(state.call.remoteStream?.getVideoTracks()?.some((track) => track.readyState === "live"));
+  const incomingVisible = Boolean($("incomingCallActions") && !$("incomingCallActions").classList.contains("hidden"));
+  const statusText = $("callStatus")?.textContent || "";
+  const isReconnecting = /reconnect/i.test(statusText);
+
+  card.classList.toggle("call-mode-video", isVideo);
+  card.classList.toggle("call-mode-voice", !isVideo);
+  card.classList.toggle("call-has-video-stage", hasVideoGrid);
+  card.classList.toggle("call-has-remote-video", hasRemoteVideo);
+  card.classList.toggle("call-phase-incoming", state.call.active && incomingVisible && !state.call.connectedAt);
+  card.classList.toggle("call-phase-ringing", state.call.active && !incomingVisible && !state.call.connectedAt);
+  card.classList.toggle("call-phase-connected", Boolean(state.call.active && state.call.connectedAt));
+  card.classList.toggle("call-state-reconnecting", isReconnecting);
+
+  const typeLabel = $("callTypeLabel");
+  if (typeLabel) {
+    typeLabel.textContent = isVideo ? "Video call" : "Voice call";
+  }
+  const localVideo = $("localVideo");
+  if (localVideo) {
+    localVideo.classList.toggle("is-mirrored", (state.cameraFacingMode || "user") !== "environment");
+  }
+  applyCallPipPosition();
+}
+
+function getActivePipVideo() {
+  const grid = $("callVideoGrid");
+  if (!grid || grid.classList.contains("hidden")) return null;
+  if (grid.classList.contains("swap-view")) return $("remoteVideo");
+  const hasRemoteVideo = Boolean(state.call.remoteStream?.getVideoTracks()?.some((track) => track.readyState === "live"));
+  return hasRemoteVideo || grid.classList.contains("has-custom-pip") ? $("localVideo") : null;
+}
+
+function resetCallPipPosition() {
+  state.call.pipPosition = null;
+  ["localVideo", "remoteVideo", "localCameraOffBadge"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.classList.remove("wa-pip-positioned", "is-dragging");
+    el.style.left = "";
+    el.style.top = "";
+  });
+}
+
+function getCallPipBounds(pipEl) {
+  const grid = $("callVideoGrid");
+  const controls = $("callControlsBar");
+  const header = document.querySelector(".wa-call-header");
+  if (!grid || !pipEl) return null;
+  const gridRect = grid.getBoundingClientRect();
+  if (!gridRect.width || !gridRect.height) return null;
+  const pipRect = pipEl.getBoundingClientRect();
+  const pipW = pipRect.width || 112;
+  const pipH = pipRect.height || 158;
+  const margin = 12;
+  const headerBottom = header ? Math.max(64, header.getBoundingClientRect().bottom - gridRect.top + 8) : 76;
+  const controlsTop = controls && !controls.classList.contains("hidden")
+    ? Math.min(gridRect.height - margin, controls.getBoundingClientRect().top - gridRect.top - margin)
+    : gridRect.height - margin;
+  const minX = margin;
+  const maxX = Math.max(minX, gridRect.width - pipW - margin);
+  const minY = Math.min(headerBottom, Math.max(margin, controlsTop - pipH));
+  const maxY = Math.max(minY, controlsTop - pipH);
+  return { gridW: gridRect.width, gridH: gridRect.height, pipW, pipH, minX, maxX, minY, maxY };
+}
+
+function applyCallPipPosition() {
+  const grid = $("callVideoGrid");
+  const pip = getActivePipVideo();
+  const offBadge = $("localCameraOffBadge");
+  ["localVideo", "remoteVideo"].forEach((id) => {
+    const el = $(id);
+    if (el && el !== pip) {
+      el.classList.remove("wa-pip-positioned", "is-dragging");
+      el.style.left = "";
+      el.style.top = "";
+    }
+  });
+  if (!grid || !pip || !state.call.pipPosition) {
+    if (offBadge) {
+      offBadge.classList.remove("wa-pip-positioned");
+      offBadge.style.left = "";
+      offBadge.style.top = "";
+    }
+    return;
+  }
+  const bounds = getCallPipBounds(pip);
+  if (!bounds) return;
+  const clampedX = Math.min(bounds.maxX, Math.max(bounds.minX, state.call.pipPosition.x));
+  const clampedY = Math.min(bounds.maxY, Math.max(bounds.minY, state.call.pipPosition.y));
+  state.call.pipPosition = { x: clampedX, y: clampedY };
+  pip.classList.add("wa-pip-positioned");
+  pip.style.left = `${clampedX}px`;
+  pip.style.top = `${clampedY}px`;
+  if (offBadge) {
+    if (!grid.classList.contains("swap-view")) {
+      offBadge.classList.add("wa-pip-positioned");
+      offBadge.style.left = `${clampedX}px`;
+      offBadge.style.top = `${clampedY}px`;
+    } else {
+      offBadge.classList.remove("wa-pip-positioned");
+      offBadge.style.left = "";
+      offBadge.style.top = "";
+    }
+  }
+}
+
+function initCallPipDrag() {
+  const grid = $("callVideoGrid");
+  if (!grid || grid.dataset.pipDragReady === "1") return;
+  grid.dataset.pipDragReady = "1";
+  let dragState = null;
+
+  const onPointerDown = (event) => {
+    const target = event.currentTarget;
+    if (target !== getActivePipVideo()) return;
+    const bounds = getCallPipBounds(target);
+    if (!bounds) return;
+    const gridRect = grid.getBoundingClientRect();
+    const elRect = target.getBoundingClientRect();
+    const startLeft = elRect.left - gridRect.left;
+    const startTop = elRect.top - gridRect.top;
+    dragState = {
+      el: target,
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startLeft,
+      startTop,
+      moved: false
+    };
+    grid.classList.add("has-custom-pip");
+    state.call.pipPosition = { x: startLeft, y: startTop };
+    target.classList.add("is-dragging");
+    target.setPointerCapture?.(event.pointerId);
+    applyCallPipPosition();
+    event.preventDefault();
+  };
+
+  const onPointerMove = (event) => {
+    if (!dragState || event.pointerId !== dragState.pointerId) return;
+    const dx = event.clientX - dragState.startClientX;
+    const dy = event.clientY - dragState.startClientY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragState.moved = true;
+    state.call.pipPosition = {
+      x: dragState.startLeft + dx,
+      y: dragState.startTop + dy
+    };
+    applyCallPipPosition();
+  };
+
+  const onPointerEnd = (event) => {
+    if (!dragState || event.pointerId !== dragState.pointerId) return;
+    const target = dragState.el;
+    target.classList.remove("is-dragging");
+    target.releasePointerCapture?.(event.pointerId);
+    const bounds = getCallPipBounds(target);
+    if (bounds && state.call.pipPosition) {
+      const snapX = state.call.pipPosition.x < (bounds.minX + bounds.maxX) / 2 ? bounds.minX : bounds.maxX;
+      const snapY = state.call.pipPosition.y < (bounds.minY + bounds.maxY) / 2 ? bounds.minY : bounds.maxY;
+      state.call.pipPosition = { x: snapX, y: snapY };
+      applyCallPipPosition();
+    }
+    dragState = null;
+  };
+
+  [$("localVideo"), $("remoteVideo")].forEach((videoEl) => {
+    if (!videoEl) return;
+    videoEl.addEventListener("pointerdown", onPointerDown);
+    videoEl.addEventListener("pointermove", onPointerMove);
+    videoEl.addEventListener("pointerup", onPointerEnd);
+    videoEl.addEventListener("pointercancel", onPointerEnd);
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.call.active && state.call.type === "video") {
+      applyCallPipPosition();
+    }
+  });
 }
 
 function updateCallViewMode() {
   const grid = $("callVideoGrid");
-  if (!grid) return;
-  grid.classList.toggle("swap-view", state.call.viewMode === "swapped");
+  const isSwapped = state.call.viewMode === "swapped";
+  if (grid) {
+    grid.classList.toggle("swap-view", isSwapped);
+  }
   const button = $("toggleCallViewBtn");
   if (button) {
-    button.textContent = state.call.viewMode === "swapped" ? "Normal view" : "Swap view";
+    button.classList.toggle("active", isSwapped);
+    button.setAttribute("aria-pressed", String(isSwapped));
+    button.title = isSwapped ? "Normal video view" : "Swap video view";
+    button.setAttribute("aria-label", isSwapped ? "Switch back to normal video view" : "Swap local and remote video view");
+    const label = button.querySelector(".wa-call-btn-label");
+    if (label) label.textContent = isSwapped ? "Normal" : "Swap";
   }
+  applyCallPipPosition();
 }
 
 function escapeHtml(value = "") {
@@ -9156,6 +9742,9 @@ $("cameraSelect").addEventListener("change", () => {
 $("toggleMuteCallBtn")?.addEventListener("click", () => {
   toggleCallMute();
 });
+$("toggleCameraCallBtn")?.addEventListener("click", () => {
+  toggleCallCamera();
+});
 $("toggleSpeakerCallBtn")?.addEventListener("click", () => {
   toggleCallSpeaker();
 });
@@ -9166,6 +9755,7 @@ $("toggleCallViewBtn").addEventListener("click", () => {
   state.call.viewMode = state.call.viewMode === "swapped" ? "default" : "swapped";
   updateCallViewMode();
 });
+initCallPipDrag();
 $("callBtn").addEventListener("click", () => {
   if (!directPeer()) return;
   startCall("voice").catch((error) => {
@@ -9990,9 +10580,16 @@ window.addEventListener("appinstalled", () => {
 });
 
 async function handleNetworkOnline({ force = false } = {}) {
+  state.deviceOffline = false;
   state.networkOnline = true;
+  clearTimeout(state.backendProbeTimer);
+  state.backendProbeTimer = null;
+  const hadPendingOutbox = state.user && getPendingOutboxItemsForUser().length > 0;
   updateNetworkStatusBanner();
   if (!state.token || !state.user) return;
+  if (state.needsPostOfflineProfileSync) {
+    await syncPostOfflineState().catch(() => {});
+  }
   if (privacyEnabled() && !state.privacyToken) {
     await refreshPrivacyTokenFromCachedPin().catch(() => false);
   }
@@ -10002,12 +10599,20 @@ async function handleNetworkOnline({ force = false } = {}) {
   if (state.activeConversation?.id) {
     await loadMessages(state.activeConversation.id, true).catch(() => {});
   }
+  if (hadPendingOutbox && state.serverReachable && getPendingOutboxItemsForUser().length === 0) {
+    showConnectionRestoredBannerBrief();
+  }
+  updateNetworkStatusBanner();
 }
 
 function handleNetworkOffline() {
+  state.deviceOffline = true;
   state.networkOnline = false;
+  state.serverReachable = false;
   clearTimeout(state.outboxRetryTimer);
   state.outboxRetryTimer = null;
+  clearTimeout(state.backendProbeTimer);
+  state.backendProbeTimer = null;
   updateNetworkStatusBanner();
 }
 
@@ -10023,14 +10628,18 @@ window.addEventListener("online", () => {
 window.addEventListener("offline", handleNetworkOffline);
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && navigator.onLine !== false && getPendingOutboxItemsForUser().length) {
-    handleNetworkOnline().catch(() => {});
+  if (document.visibilityState === "visible" && navigator.onLine !== false) {
+    if (!state.serverReachable || state.needsPostOfflineProfileSync || getPendingOutboxItemsForUser().length) {
+      handleNetworkOnline().catch(() => {});
+    }
   }
 });
 
 window.addEventListener("focus", () => {
-  if (navigator.onLine !== false && getPendingOutboxItemsForUser().length) {
-    handleNetworkOnline().catch(() => {});
+  if (navigator.onLine !== false) {
+    if (!state.serverReachable || state.needsPostOfflineProfileSync || getPendingOutboxItemsForUser().length) {
+      handleNetworkOnline().catch(() => {});
+    }
   }
 });
 

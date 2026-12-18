@@ -133,4 +133,56 @@ class MetagramWebViewHealthTest {
         assertFalse(brokenCss.hasCss)
         assertTrue(brokenCss.isBooting)
     }
+
+    @Test
+    fun `local shell fallback activates only for production shell urls within attempt limit`() {
+        assertTrue(
+            MetagramWebViewHealth.canUseLocalShellFallback(
+                url = "https://metagram-wfbe.onrender.com/",
+                alreadyUsingLocalFallback = false,
+                attempts = 0,
+                maxAttempts = 2
+            )
+        )
+        assertTrue(
+            MetagramWebViewHealth.canUseLocalShellFallback(
+                url = "https://metagram-wfbe.onrender.com/?conversationId=abc",
+                alreadyUsingLocalFallback = false,
+                attempts = 1,
+                maxAttempts = 2
+            )
+        )
+        assertFalse(
+            MetagramWebViewHealth.canUseLocalShellFallback(
+                url = "https://metagram-wfbe.onrender.com/",
+                alreadyUsingLocalFallback = true,
+                attempts = 0,
+                maxAttempts = 2
+            )
+        )
+        assertFalse(
+            MetagramWebViewHealth.canUseLocalShellFallback(
+                url = "https://metagram-wfbe.onrender.com/",
+                alreadyUsingLocalFallback = false,
+                attempts = 2,
+                maxAttempts = 2
+            )
+        )
+        assertFalse(
+            MetagramWebViewHealth.canUseLocalShellFallback(
+                url = "https://metagram-wfbe.onrender.com/google-auth.html",
+                alreadyUsingLocalFallback = false,
+                attempts = 0,
+                maxAttempts = 2
+            )
+        )
+        assertFalse(
+            MetagramWebViewHealth.canUseLocalShellFallback(
+                url = "https://evil.example.com/",
+                alreadyUsingLocalFallback = false,
+                attempts = 0,
+                maxAttempts = 2
+            )
+        )
+    }
 }

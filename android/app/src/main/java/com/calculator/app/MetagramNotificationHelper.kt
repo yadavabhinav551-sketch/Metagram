@@ -19,13 +19,20 @@ import androidx.core.content.ContextCompat
 import org.json.JSONObject
 
 object MetagramNotificationHelper {
-    const val CHANNEL_MESSAGES = "metagram_messages"
-    const val CHANNEL_GROUPS = "metagram_groups"
-    const val CHANNEL_CALLS = "metagram_calls"
+    const val CHANNEL_MESSAGES = "metagram_messages_v2"
+    const val CHANNEL_GROUPS = "metagram_groups_v2"
+    const val CHANNEL_CALLS = "metagram_calls_v2"
     const val CHANNEL_DOWNLOADS = "metagram_downloads"
-    const val CHANNEL_GENERAL = "metagram_general"
+    const val CHANNEL_GENERAL = "metagram_general_v2"
     const val CHANNEL_BACKGROUND_SYNC = "metagram_background_sync"
     const val NOTIFICATION_ID_FOREGROUND_SYNC = 9002
+
+    internal val LEGACY_CHANNEL_IDS = listOf(
+        "metagram_messages",
+        "metagram_groups",
+        "metagram_calls",
+        "metagram_general"
+    )
 
     const val EXTRA_DEEP_LINK_URL = "extra_deep_link_url"
     const val EXTRA_CALL_CONVERSATION_ID = "extra_call_conversation_id"
@@ -37,8 +44,10 @@ object MetagramNotificationHelper {
     private const val GROUP_MESSAGES = "com.calculator.app.GROUP_MESSAGES"
     private const val SUMMARY_MESSAGES_ID = 9001
     private const val DEDUP_WINDOW_MS = 5 * 60 * 1000L
+    private const val INCOMING_CALL_DEDUP_WINDOW_MS = 25_000L
     private const val MAX_DEDUP_KEYS = 120
     private val recentNotificationKeys = LinkedHashMap<String, Long>(128, 0.75f, true)
+    private val activeIncomingCallDedup = LinkedHashMap<String, Long>(16, 0.75f, true)
 
     @Synchronized
     private fun markSeenIfFresh(key: String, now: Long = System.currentTimeMillis()): Boolean {
@@ -60,6 +69,48 @@ object MetagramNotificationHelper {
         return true
     }
 
+    @Synchronized
+    private fun markIncomingCallIfFresh(
+        conversationId: String,
+        senderId: String,
+        now: Long = System.currentTimeMillis()
+    ): Boolean {
+        val iterator = activeIncomingCallDedup.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (now - entry.value > INCOMING_CALL_DEDUP_WINDOW_MS) {
+                iterator.remove()
+            }
+        }
+        val key = "$conversationId:$senderId"
+        if (activeIncomingCallDedup.containsKey(key)) {
+            return false
+        }
+        activeIncomingCallDedup[key] = now
+        return true
+    }
+
+    @Synchronized
+    private fun clearIncomingCallDedup(conversationId: String?) {
+        if (conversationId.isNullOrBlank()) {
+            activeIncomingCallDedup.clear()
+            return
+        }
+        val prefix = "$conversationId:"
+        val iterator = activeIncomingCallDedup.entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next().key.startsWith(prefix)) {
+                iterator.remove()
+            }
+        }
+    }
+
+    @Synchronized
+    fun clearDedupCache() {
+        recentNotificationKeys.clear()
+        activeIncomingCallDedup.clear()
+    }
+
     fun payloadFromJson(json: JSONObject): MetagramPushPayload {
         val map = linkedMapOf<String, String>()
         val keys = json.keys()
@@ -76,6 +127,18 @@ object MetagramNotificationHelper {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        for (legacyId in LEGACY_CHANNEL_IDS) {
+            if (manager.getNotificationChannel(legacyId) != null) {
+                manager.deleteNotificationChannel(legacyId)
+            }
+        }
+
+        val notificationSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val notificationAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
         val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         val ringtoneAttributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
@@ -90,6 +153,7 @@ object MetagramNotificationHelper {
             ).apply {
                 description = context.getString(R.string.channel_messages_desc)
                 enableVibration(true)
+                setSound(notificationSoundUri, notificationAttributes)
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             },
             NotificationChannel(
@@ -99,6 +163,7 @@ object MetagramNotificationHelper {
             ).apply {
                 description = context.getString(R.string.channel_groups_desc)
                 enableVibration(true)
+                setSound(notificationSoundUri, notificationAttributes)
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             },
             NotificationChannel(
@@ -125,6 +190,8 @@ object MetagramNotificationHelper {
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
                 description = context.getString(R.string.channel_general_desc)
+                enableVibration(true)
+                setSound(notificationSoundUri, notificationAttributes)
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             },
             NotificationChannel(
@@ -323,11 +390,18 @@ object MetagramNotificationHelper {
             .setShowWhen(true)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setGroup(GROUP_MESSAGES)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicFallback)
             .setContentIntent(buildConversationDeepLinkIntent(context, payload.conversationId))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .apply {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
+                    setDefaults(NotificationCompat.DEFAULT_VIBRATE)
+                }
+            }
             .build()
 
         val summaryNotification = NotificationCompat.Builder(context, channelId)
@@ -337,6 +411,7 @@ object MetagramNotificationHelper {
             .setContentText(payload.body)
             .setGroup(GROUP_MESSAGES)
             .setGroupSummary(true)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicFallback)
@@ -358,9 +433,8 @@ object MetagramNotificationHelper {
     ) {
         if (!MetagramPushTokenManager.isNotificationsEnabled(context)) return
         if (!hasNotificationPermission(context)) return
-        val dedupBucket = payload.timestampMillis / 15_000L
-        val dedupKey = "call_in:${payload.conversationId}:${payload.senderId}:$dedupBucket"
-        if (!markSeenIfFresh(dedupKey)) return
+        if (payload.conversationId.isBlank()) return
+        if (!markIncomingCallIfFresh(payload.conversationId, payload.senderId)) return
         ensureNotificationChannels(context)
 
         val caller = Person.Builder()
@@ -408,7 +482,14 @@ object MetagramNotificationHelper {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicFallback)
             .setContentIntent(contentPendingIntent)
+            .apply {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
+                    setDefaults(NotificationCompat.DEFAULT_VIBRATE)
+                }
+            }
             .build()
+        notification.flags = notification.flags or Notification.FLAG_INSISTENT
 
         try {
             NotificationManagerCompat.from(context).notify(
@@ -421,6 +502,7 @@ object MetagramNotificationHelper {
 
     fun dismissIncomingCallNotification(context: Context, conversationId: String?) {
         if (conversationId.isNullOrBlank()) return
+        clearIncomingCallDedup(conversationId)
         NotificationManagerCompat.from(context).cancel(callNotificationId(conversationId))
     }
 
@@ -439,14 +521,14 @@ object MetagramNotificationHelper {
             context.getString(R.string.call_missed_voice, payload.senderName)
         }
 
-        val publicFallback = NotificationCompat.Builder(context, CHANNEL_CALLS)
+        val publicFallback = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(context.getString(R.string.app_name))
             .setContentText(context.getString(R.string.call_missed_title))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
 
-        val notification = NotificationCompat.Builder(context, CHANNEL_CALLS)
+        val notification = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(ContextCompat.getColor(context, R.color.metagram_emerald))
             .setContentTitle(context.getString(R.string.call_missed_title))
@@ -459,6 +541,12 @@ object MetagramNotificationHelper {
             .setPublicVersion(publicFallback)
             .setContentIntent(buildConversationDeepLinkIntent(context, payload.conversationId))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .apply {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
+                    setDefaults(NotificationCompat.DEFAULT_VIBRATE)
+                }
+            }
             .build()
 
         try {
@@ -478,6 +566,7 @@ object MetagramNotificationHelper {
     }
 
     fun cancelAllChatAndCallNotifications(context: Context) {
+        clearIncomingCallDedup(null)
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && manager != null) {
             manager.activeNotifications
