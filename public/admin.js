@@ -26,7 +26,12 @@ const adminState = {
   overviewQueued: false,
   overviewRetryTimer: null,
   overviewRetryAttempt: 0,
-  transcriptRequestSeq: 0
+  transcriptRequestSeq: 0,
+  appUpdates: {
+    settings: { autoRelease: false, defaultMode: "optional", googlePlayPublishingEnabled: false, ciWebhookConfigured: false },
+    activeRelease: null,
+    builds: []
+  }
 };
 
 const $ = (id) => document.getElementById(id);
@@ -36,7 +41,8 @@ const ADMIN_SECTIONS = {
   conversations: { title: "Conversations", description: "Find chats and review their transcripts." },
   activity: { title: "Activity & media", description: "Recent status updates and shared media usage." },
   groups: { title: "Groups", description: "Organize members and manage group spaces." },
-  settings: { title: "Settings", description: "Configure access, appearance and platform data." }
+  settings: { title: "Settings", description: "Configure access, appearance and platform data." },
+  "app-updates": { title: "App Updates", description: "Manage automated GitHub Actions Android builds and release rollouts." }
 };
 
 function showAdminSection(sectionName, persist = true) {
@@ -54,6 +60,9 @@ function showAdminSection(sectionName, persist = true) {
   $("adminPageTitle").textContent = ADMIN_SECTIONS[section].title;
   $("adminPageDescription").textContent = ADMIN_SECTIONS[section].description;
   if (persist) localStorage.setItem("adminSection", section);
+  if (section === "app-updates" && adminState.token) {
+    loadAppUpdates().catch(() => {});
+  }
 }
 
 function setAdminTheme(theme, persist = true) {
@@ -251,6 +260,7 @@ async function loadOverview({ silent = false } = {}) {
       renderAdminCredentials();
       renderStats();
       renderConversationInfo(adminState.conversations.find((item) => item.id === adminState.activeConversationId));
+      loadAppUpdates().catch(() => {});
       return data;
     } catch (error) {
       if (adminState.hasLoadedOverview && !silent) {
@@ -1131,6 +1141,13 @@ function connectAdminSocket() {
   adminState.socket.on("admin:status-deleted", () => loadOverview().catch(() => {}));
   adminState.socket.on("admin:user-removed", () => loadOverview().catch(() => {}));
   adminState.socket.on("admin:restore", () => loadOverview().catch(() => {}));
+  adminState.socket.on("admin:app-builds-updated", (payload) => {
+    if (payload && typeof payload === "object") {
+      applyAppUpdatesPayload(payload);
+    } else {
+      loadAppUpdates().catch(() => {});
+    }
+  });
   adminState.socket.on("presence", (presence = []) => {
     const presenceById = new Map(presence.map((item) => [item.id, item]));
     adminState.users = adminState.users.map((user) => ({ ...user, ...(presenceById.get(user.id) || {}) }));
@@ -1785,6 +1802,200 @@ window.addEventListener("offline", () => {
       showRetry: true,
       showSignIn: false
     });
+  }
+});
+
+function applyAppUpdatesPayload(payload) {
+  if (!payload || typeof payload !== "object") return;
+  adminState.appUpdates = {
+    settings: payload.settings || { autoRelease: false, defaultMode: "optional", googlePlayPublishingEnabled: false, ciWebhookConfigured: false },
+    activeRelease: payload.activeRelease || null,
+    builds: Array.isArray(payload.builds) ? payload.builds : []
+  };
+  renderAppUpdates();
+}
+
+async function loadAppUpdates() {
+  if (!adminState.token) return null;
+  const payload = await adminApi("/api/admin/app-updates");
+  applyAppUpdatesPayload(payload);
+  return payload;
+}
+
+function renderAppUpdates() {
+  const data = adminState.appUpdates || {};
+  const settings = data.settings || {};
+  const active = data.activeRelease && data.activeRelease.enabled ? data.activeRelease : null;
+  const builds = Array.isArray(data.builds) ? data.builds : [];
+
+  if ($("appUpdatesNavCount")) {
+    $("appUpdatesNavCount").textContent = String(builds.length);
+  }
+  if ($("autoReleaseToggle")) {
+    $("autoReleaseToggle").checked = Boolean(settings.autoRelease);
+  }
+  if ($("autoReleaseModeSelect")) {
+    $("autoReleaseModeSelect").value = settings.defaultMode === "mandatory" ? "mandatory" : "optional";
+  }
+  if ($("appUpdatesWebhookStatus")) {
+    $("appUpdatesWebhookStatus").textContent = settings.ciWebhookConfigured
+      ? "CI build webhook secret is configured. Verified main builds register automatically."
+      : "CI_BUILD_WEBHOOK_SECRET is not set on Render yet. Configure it on both Render and GitHub Secrets to register CI builds automatically.";
+  }
+
+  const banner = $("appActiveReleaseBanner");
+  const titleEl = $("appActiveReleaseTitle");
+  const detailsEl = $("appActiveReleaseDetails");
+  const disableBtn = $("disableActiveReleaseBtn");
+  if (banner && titleEl && detailsEl && disableBtn) {
+    banner.classList.toggle("is-active", Boolean(active));
+    disableBtn.disabled = !active;
+    if (active) {
+      const modeLabel = active.mode === "mandatory" ? "Mandatory" : "Optional";
+      const releasedAt = active.releasedAt ? new Date(active.releasedAt).toLocaleString() : "just now";
+      titleEl.textContent = `v${active.versionName} (build ${active.versionCode}) · ${modeLabel}`;
+      const noteText = active.notes ? ` · Notes: ${active.notes}` : "";
+      detailsEl.textContent = `Pushed ${releasedAt} by ${active.releasedBy || "admin"} · APK SHA-256 ${String(active.apkSha256 || "").slice(0, 12)}…${noteText}`;
+    } else {
+      titleEl.textContent = "No active release";
+      detailsEl.textContent = "No signed APK update is currently pushed to Android users.";
+    }
+  }
+
+  const listEl = $("appBuildHistoryList");
+  if (!listEl) return;
+  if (!builds.length) {
+    listEl.innerHTML = `<div class="app-build-card"><strong>No CI builds registered yet</strong><small class="settings-note">Push to main or run the Android Release Build workflow on GitHub Actions to generate signed APK/AAB artifacts.</small></div>`;
+    return;
+  }
+
+  listEl.innerHTML = builds.map((build) => {
+    const isActive = Boolean(active && active.buildId === build.buildId);
+    const builtAt = build.builtAt ? new Date(build.builtAt).toLocaleString() : "Unknown";
+    const apkSize = formatFileSize(build.apkSizeBytes || 0);
+    const aabSize = build.aabSizeBytes ? formatFileSize(build.aabSizeBytes) : "—";
+    const activeBadge = isActive
+      ? `<span class="app-build-badge active">Active · ${active.mode === "mandatory" ? "Mandatory" : "Optional"}</span>`
+      : "";
+    const aabLink = build.aabUrl
+      ? `<a class="admin-media-link" href="${escapeHtml(build.aabUrl)}" target="_blank" rel="noopener noreferrer">Download AAB (${escapeHtml(aabSize)})</a>`
+      : "";
+    return `
+      <article class="app-build-card ${isActive ? "is-active-build" : ""}">
+        <div class="app-build-head">
+          <strong>v${escapeHtml(build.versionName)} · build ${escapeHtml(String(build.versionCode))}</strong>
+          <div class="app-build-badges">
+            ${activeBadge}
+            <span class="app-build-badge verified">Cert Verified</span>
+            <span class="app-build-badge">${escapeHtml(build.branch || "main")} · ${escapeHtml(build.shortSha || "ci")}</span>
+          </div>
+        </div>
+        <div class="app-build-meta">
+          <span>Built: ${escapeHtml(builtAt)} · Tag: <code>${escapeHtml(build.tagName || "")}</code></span>
+          <span>APK: <code>${escapeHtml(build.apkFileName || "")}</code> (${escapeHtml(apkSize)}) · SHA-256: <code>${escapeHtml(String(build.apkSha256 || "").slice(0, 16))}…</code></span>
+          <span>Cert SHA-256: <code>${escapeHtml(String(build.signingCertSha256 || "").slice(0, 16))}…</code></span>
+        </div>
+        <div class="app-build-actions">
+          <button type="button" data-release-build="${escapeHtml(build.buildId)}" data-release-mode="optional">Release Optional</button>
+          <button type="button" class="primary" data-release-build="${escapeHtml(build.buildId)}" data-release-mode="mandatory">Release Mandatory</button>
+          <a class="admin-media-link" href="${escapeHtml(build.apkUrl)}" target="_blank" rel="noopener noreferrer">Download APK</a>
+          ${aabLink}
+        </div>
+      </article>
+    `;
+  }).join("");
+}
+
+$("autoReleaseToggle")?.addEventListener("change", async (event) => {
+  const autoRelease = event.target.checked;
+  $("appUpdatesMessage").textContent = "Saving Auto Release preference…";
+  try {
+    const payload = await adminApi("/api/admin/app-updates/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ autoRelease })
+    });
+    applyAppUpdatesPayload(payload);
+    $("appUpdatesMessage").textContent = autoRelease
+      ? "Auto Release enabled: new verified main builds will roll out automatically."
+      : "Auto Release disabled: new CI builds will wait for manual release approval.";
+  } catch (error) {
+    event.target.checked = !autoRelease;
+    $("appUpdatesMessage").textContent = error.message;
+  }
+});
+
+$("autoReleaseModeSelect")?.addEventListener("change", async (event) => {
+  const defaultMode = event.target.value === "mandatory" ? "mandatory" : "optional";
+  $("appUpdatesMessage").textContent = "Updating default Auto Release mode…";
+  try {
+    const payload = await adminApi("/api/admin/app-updates/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ defaultMode })
+    });
+    applyAppUpdatesPayload(payload);
+    $("appUpdatesMessage").textContent = `Default Auto Release mode set to ${defaultMode}.`;
+  } catch (error) {
+    $("appUpdatesMessage").textContent = error.message;
+    renderAppUpdates();
+  }
+});
+
+$("refreshAppBuildsBtn")?.addEventListener("click", async () => {
+  const btn = $("refreshAppBuildsBtn");
+  btn.disabled = true;
+  $("appUpdatesMessage").textContent = "Refreshing CI build history…";
+  try {
+    await loadAppUpdates();
+    $("appUpdatesMessage").textContent = "Build history refreshed.";
+  } catch (error) {
+    $("appUpdatesMessage").textContent = error.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("disableActiveReleaseBtn")?.addEventListener("click", async () => {
+  const btn = $("disableActiveReleaseBtn");
+  if (!confirm("Disable the active Android update release? Users will no longer be prompted for this build.")) return;
+  btn.disabled = true;
+  $("appUpdatesMessage").textContent = "Disabling active release…";
+  try {
+    const payload = await adminApi("/api/admin/app-updates/disable", {
+      method: "POST",
+      body: "{}"
+    });
+    applyAppUpdatesPayload(payload);
+    $("appUpdatesMessage").textContent = "Active release disabled.";
+  } catch (error) {
+    $("appUpdatesMessage").textContent = error.message;
+    btn.disabled = false;
+  }
+});
+
+$("appBuildHistoryList")?.addEventListener("click", async (event) => {
+  const btn = event.target.closest("[data-release-build]");
+  if (!btn) return;
+  const buildId = btn.dataset.releaseBuild;
+  const mode = btn.dataset.releaseMode === "mandatory" ? "mandatory" : "optional";
+  const build = (adminState.appUpdates?.builds || []).find((item) => item.buildId === buildId);
+  const label = build ? `v${build.versionName} (build ${build.versionCode})` : buildId;
+  if (mode === "mandatory" && !confirm(`Push MANDATORY update for ${label}? Users on older versions will be required to update before continuing.`)) {
+    return;
+  }
+  btn.disabled = true;
+  $("appUpdatesMessage").textContent = `Releasing ${label} (${mode})…`;
+  try {
+    const notes = $("appReleaseNotesInput")?.value?.trim() || "";
+    const payload = await adminApi("/api/admin/app-updates/release", {
+      method: "POST",
+      body: JSON.stringify({ buildId, mode, notes })
+    });
+    applyAppUpdatesPayload(payload);
+    $("appUpdatesMessage").textContent = `Released ${label} as ${mode}.`;
+  } catch (error) {
+    $("appUpdatesMessage").textContent = error.message;
+  } finally {
+    btn.disabled = false;
   }
 });
 

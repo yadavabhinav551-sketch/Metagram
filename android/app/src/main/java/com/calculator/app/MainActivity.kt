@@ -131,6 +131,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var downloadHelper: MetagramDownloadHelper
     private lateinit var networkMonitor: MetagramNetworkMonitor
     private lateinit var audioHelper: MetagramAudioHelper
+    private lateinit var appUpdateManager: MetagramAppUpdateManager
 
     private val backgroundExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -500,6 +501,9 @@ class MainActivity : AppCompatActivity() {
                 forceLocalShellFallback = false
                 localShellFallbackAttempts = 0
                 MetagramNotificationService.syncServiceState(applicationContext)
+                if (::appUpdateManager.isInitialized && !isCalculatorLocked) {
+                    appUpdateManager.checkForUpdates()
+                }
                 if (MetagramWebViewHealth.isAdminUrl(currentUrl)) {
                     if (errorOverlay.visibility == View.VISIBLE || hasMainFrameError || adminRetryRunnable != null || !hasInitialLoadFinished) {
                         adminLoadRetryAttempts = 0
@@ -537,6 +541,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
         networkMonitor.start()
+
+        appUpdateManager = MetagramAppUpdateManager(
+            activity = this,
+            backgroundExecutor = backgroundExecutor,
+            mainHandler = mainHandler,
+            isCalculatorLocked = { isCalculatorLocked },
+            isOnline = { networkMonitor.isOnline() },
+            onOverlayVisibilityChanged = { open -> setWebNativeOverlayOpen(open) }
+        )
+        appUpdateManager.register()
 
         retryButton.setOnClickListener {
             retryCurrentPage()
@@ -2498,6 +2512,9 @@ class MainActivity : AppCompatActivity() {
         requestNotificationPermissionIfNeeded(interactive = false)
         flushPendingBrowserShare()
         flushPendingGoogleAuthResult()
+        if (::appUpdateManager.isInitialized) {
+            appUpdateManager.checkForUpdates(force = true)
+        }
     }
 
     private fun dispatchBrowserShareToWebView(payload: JSONObject) {
@@ -2794,6 +2811,9 @@ class MainActivity : AppCompatActivity() {
         MetagramAppState.isCalculatorLocked = true
         MetagramAppState.activeConversationId = null
         pendingUnlockCode = null
+        if (::appUpdateManager.isInitialized) {
+            appUpdateManager.onCalculatorLocked()
+        }
         if (!MetagramAppState.isInCall) {
             updateLockScreenCallVisibility(false)
         }
@@ -3316,6 +3336,9 @@ class MainActivity : AppCompatActivity() {
         flushPendingGoogleAuthResult()
         scheduleCustomTabGoogleAuthRelayCheckIfNeeded()
         MetagramNotificationService.syncServiceState(applicationContext)
+        if (::appUpdateManager.isInitialized && !isCalculatorLocked) {
+            appUpdateManager.checkForUpdates()
+        }
     }
 
     override fun onPause() {
@@ -3393,6 +3416,9 @@ class MainActivity : AppCompatActivity() {
         }
         mainHandler.removeCallbacksAndMessages(null)
         networkMonitor.stop()
+        if (::appUpdateManager.isInitialized) {
+            appUpdateManager.unregister()
+        }
         downloadHelper.unregister()
         audioHelper.abandonFocus()
         popupDialog?.dismiss()

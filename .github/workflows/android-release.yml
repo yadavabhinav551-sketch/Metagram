@@ -207,28 +207,58 @@ jobs:
             sha256sum "$APK_NAME" "$AAB_NAME" > checksums.sha256
           )
 
-          cat > "${OUT_DIR}/build-metadata.json" <<EOF
-          {
-            "applicationId": "com.calculator.app",
-            "versionCode": ${VERSION_CODE},
-            "versionName": "${VERSION_NAME}",
-            "branch": "${{ github.ref_name }}",
-            "commitSha": "${{ github.sha }}",
-            "shortSha": "${{ steps.version.outputs.short_sha }}",
-            "runId": "${{ github.run_id }}",
-            "runNumber": ${GITHUB_RUN_NUMBER},
-            "tagName": "${{ steps.version.outputs.tag_name }}",
-            "builtAt": "${{ steps.version.outputs.built_at }}",
-            "apkFileName": "${APK_NAME}",
-            "apkSha256": "${APK_SHA256}",
-            "apkSizeBytes": ${APK_SIZE},
-            "aabFileName": "${AAB_NAME}",
-            "aabSha256": "${AAB_SHA256}",
-            "aabSizeBytes": ${AAB_SIZE},
-            "signingCertSha256": "${CERT_SHA256}",
-            "googlePlayPublishingEnabled": false
+          TAG_NAME="${{ steps.version.outputs.tag_name }}"
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/${APK_NAME}"
+          AAB_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/${AAB_NAME}"
+
+          VERSION_CODE="$VERSION_CODE" \
+          VERSION_NAME="$VERSION_NAME" \
+          BRANCH_NAME="${{ github.ref_name }}" \
+          COMMIT_SHA="${{ github.sha }}" \
+          SHORT_SHA="${{ steps.version.outputs.short_sha }}" \
+          RUN_ID="${{ github.run_id }}" \
+          RUN_NUMBER="$GITHUB_RUN_NUMBER" \
+          TAG_NAME="$TAG_NAME" \
+          BUILT_AT="${{ steps.version.outputs.built_at }}" \
+          APK_NAME="$APK_NAME" \
+          APK_URL="$APK_URL" \
+          APK_SHA256="$APK_SHA256" \
+          APK_SIZE="$APK_SIZE" \
+          AAB_NAME="$AAB_NAME" \
+          AAB_URL="$AAB_URL" \
+          AAB_SHA256="$AAB_SHA256" \
+          AAB_SIZE="$AAB_SIZE" \
+          CERT_SHA256="$CERT_SHA256" \
+          RELEASE_NOTES="${{ inputs.release_notes }}" \
+          OUT_DIR="$OUT_DIR" \
+          python3 -c '
+          import json, os
+          payload = {
+              "applicationId": "com.calculator.app",
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION_NAME"],
+              "branch": os.environ["BRANCH_NAME"],
+              "commitSha": os.environ["COMMIT_SHA"],
+              "shortSha": os.environ["SHORT_SHA"],
+              "runId": os.environ["RUN_ID"],
+              "runNumber": int(os.environ["RUN_NUMBER"]),
+              "tagName": os.environ["TAG_NAME"],
+              "builtAt": os.environ["BUILT_AT"],
+              "apkFileName": os.environ["APK_NAME"],
+              "apkUrl": os.environ["APK_URL"],
+              "apkSha256": os.environ["APK_SHA256"],
+              "apkSizeBytes": int(os.environ["APK_SIZE"]),
+              "aabFileName": os.environ["AAB_NAME"],
+              "aabUrl": os.environ["AAB_URL"],
+              "aabSha256": os.environ["AAB_SHA256"],
+              "aabSizeBytes": int(os.environ["AAB_SIZE"]),
+              "signingCertSha256": os.environ["CERT_SHA256"],
+              "googlePlayPublishingEnabled": False,
+              "releaseNotes": os.environ.get("RELEASE_NOTES", "").strip()[:400],
           }
-          EOF
+          with open(os.path.join(os.environ["OUT_DIR"], "build-metadata.json"), "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, indent=2)
+          '
 
           echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
@@ -252,15 +282,14 @@ jobs:
             ${{ steps.artifacts.outputs.out_dir }}/build-metadata.json
 
       # Google Play publishing is intentionally disabled until the app is created on Play Console.
-      # Backend build registration webhook is disabled until backend routes are explicitly approved.
-      - name: Register build with Metagram backend (gated on future backend approval)
-        if: vars.ENABLE_BACKEND_BUILD_WEBHOOK == 'true' && secrets.CI_BUILD_WEBHOOK_URL != '' && secrets.CI_BUILD_WEBHOOK_SECRET != ''
+      - name: Register build with Metagram backend
+        if: vars.ENABLE_BACKEND_BUILD_WEBHOOK != 'false' && secrets.CI_BUILD_WEBHOOK_SECRET != ''
         env:
-          WEBHOOK_URL: ${{ secrets.CI_BUILD_WEBHOOK_URL }}
+          WEBHOOK_URL: ${{ secrets.CI_BUILD_WEBHOOK_URL || 'https://metagram-wfbe.onrender.com/api/ci/app-builds' }}
           WEBHOOK_SECRET: ${{ secrets.CI_BUILD_WEBHOOK_SECRET }}
         shell: bash
         run: |
-          curl --fail --silent --show-error --max-time 20 \
+          curl --fail --silent --show-error --max-time 25 \
             -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             -H "Authorization: Bearer ${WEBHOOK_SECRET}" \
