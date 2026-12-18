@@ -52,5 +52,23 @@
     <string name="call_missed_title">Missed call</string>
     <string name="call_missed_voice">Missed voice call from %1$s</string>
     <string name="call_missed_video">Missed video call from %1$s</string>
+    <string name="call_incoming_badge">Metagram Call</string>
+    <string name="call_ringing_subtext">Ringing…</string>
+    <string name="call_caller_avatar_desc">Caller profile photo</string>
+    <string name="call_privacy_lock_note">Passcode required after answering</string>
     <string name="notification_summary_messages">%1$d new messages</string>
+    <string name="app_update_optional_title">Update available (v%1$s)</string>
+    <string name="app_update_mandatory_title">Update required (v%1$s)</string>
+    <string name="app_update_default_notes">A new verified version of the app is ready to install.</string>
+    <string name="app_update_now">Update Now</string>
+    <string name="app_update_later">Later</string>
+    <string name="app_update_downloading">Downloading update…</string>
+    <string name="app_update_verifying">Verifying signature and checksum…</string>
+    <string name="app_update_installing">Preparing installer…</string>
+    <string name="app_update_cancel">Cancel</string>
+    <string name="app_update_unknown_sources_title">Allow app updates</string>
+    <string name="app_update_unknown_sources_message">Enable \"Allow from this source\" in Settings so this verified update can be installed without losing your data.</string>
+    <string name="app_update_retry">Retry</string>
+    <string name="app_update_cert_mismatch_title">Signature update notice</string>
+    <string name="app_update_cert_mismatch_message">This device currently has an older test-signed build installed. Uninstall the old build once and install the new production release APK to receive future updates seamlessly.</string>
 </resources>

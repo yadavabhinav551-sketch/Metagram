@@ -1,4 +1,4 @@
-const CACHE_VERSION = "calculator-pwa-v178-offline-first";
+const CACHE_VERSION = "calculator-pwa-v180-admin-reliability";
 const MEDIA_CACHE_VERSION = "metagram-media-cache-v1";
 const MAX_MEDIA_CACHE_ENTRIES = 80;
 const APP_SHELL = [
@@ -83,6 +83,10 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (request.mode === "navigate") {
+    if (url.pathname.startsWith("/vault-")) {
+      event.respondWith(networkFirstAdmin(request));
+      return;
+    }
     event.respondWith(networkFirst(request, "/"));
     return;
   }
@@ -138,6 +142,25 @@ async function networkFirst(request, fallbackUrl) {
   } catch {
     return cached;
   }
+}
+
+async function networkFirstAdmin(request) {
+  const cache = await caches.open(CACHE_VERSION);
+  try {
+    const response = await fetch(request);
+    if (response && response.ok) {
+      cache.put(request, response.clone());
+      return response;
+    }
+    if (response && response.status < 500) {
+      return response;
+    }
+  } catch {
+  }
+  const cached = (await cache.match(request, { ignoreSearch: true }))
+    || (await cache.match("/admin.html", { ignoreSearch: true }));
+  if (cached) return cached;
+  return new Response("Offline", { status: 503, statusText: "Service Unavailable" });
 }
 
 async function cacheMediaOnDemand(request) {

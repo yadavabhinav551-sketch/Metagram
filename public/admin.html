@@ -17,10 +17,10 @@
     </script>
     <link rel="preload" href="/styles.css?v=admin-login-on-main-form-56" as="style">
     <link rel="stylesheet" href="/styles.css?v=admin-login-on-main-form-56">
-    <link rel="stylesheet" href="/admin.css?v=admin-console-redesign-8">
+    <link rel="stylesheet" href="/admin.css?v=admin-console-redesign-11">
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script src="/socket.io/socket.io.js" defer></script>
-    <script src="/admin.js?v=admin-console-redesign-8" defer></script>
+    <script src="/admin.js?v=admin-console-redesign-11" defer></script>
   </head>
   <body class="admin-page">
     <main class="admin-shell">
@@ -59,6 +59,19 @@
         </div>
       </section>
 
+      <section id="adminInitialLoading" class="admin-initial-loading hidden" aria-live="polite">
+        <div class="admin-connecting-card panel">
+          <div class="admin-spinner" aria-hidden="true"></div>
+          <span class="eyebrow">METAGRAM / ADMIN</span>
+          <h2 id="adminInitialLoadingTitle">Connecting to Admin Console…</h2>
+          <p id="adminInitialLoadingText">Restoring your secure session and loading live platform data.</p>
+          <div class="admin-connecting-actions">
+            <button id="adminInitialRetryBtn" class="primary" type="button">Retry now</button>
+            <button id="adminInitialLogoutBtn" type="button">Sign out</button>
+          </div>
+        </div>
+      </section>
+
       <section id="adminApp" class="admin-app hidden">
         <aside class="admin-sidebar">
           <a class="admin-brand" href="/vault-6388391842" aria-label="Metagram Admin home">
@@ -88,6 +101,9 @@
             <button class="admin-nav-item" type="button" data-admin-section="settings">
               <span class="nav-index">06</span><span>Settings</span>
             </button>
+            <button class="admin-nav-item" type="button" data-admin-section="app-updates">
+              <span class="nav-index">07</span><span>App Updates</span><span id="appUpdatesNavCount" class="nav-count">0</span>
+            </button>
           </nav>
           <div class="sidebar-footer">
             <span class="sidebar-status-dot"></span>
@@ -113,6 +129,17 @@
               <button class="header-action logout-action" id="adminLogoutBtn" type="button">Log out</button>
             </div>
           </header>
+
+          <div id="adminConnectionBanner" class="admin-connection-banner hidden" role="status" aria-live="polite">
+            <div class="admin-connection-banner-body">
+              <span class="admin-spinner admin-spinner-sm" aria-hidden="true"></span>
+              <span id="adminConnectionBannerText">Connecting to server…</span>
+            </div>
+            <div class="admin-connection-banner-actions">
+              <button id="adminBannerRetryBtn" type="button">Retry</button>
+              <button id="adminBannerSignInBtn" class="hidden" type="button">Sign in again</button>
+            </div>
+          </div>
 
           <main class="admin-content">
             <section class="admin-view" data-admin-view="overview">
@@ -330,6 +357,69 @@
                       <button id="cleanupBothClustersBtn" class="danger-action" type="button">Clean both clusters</button>
                     </div>
                   </div>
+                </section>
+              </div>
+            </section>
+
+            <section class="admin-view" data-admin-view="app-updates" hidden>
+              <div class="view-intro">
+                <div>
+                  <span class="eyebrow">APP UPDATE MANAGER</span>
+                  <h2>Android Releases</h2>
+                  <p>Manage signed GitHub Actions APK/AAB builds and control when users receive optional or mandatory updates.</p>
+                </div>
+                <span class="app-update-channel-pill">Play Store publishing disabled · Direct APK active</span>
+              </div>
+              <p id="appUpdatesMessage" class="settings-message" role="status" aria-live="polite"></p>
+
+              <section id="appActiveReleaseBanner" class="panel app-release-banner">
+                <div class="app-release-banner-body">
+                  <span class="eyebrow">ACTIVE RELEASE</span>
+                  <h3 id="appActiveReleaseTitle">No active release</h3>
+                  <p id="appActiveReleaseDetails">No signed APK update is currently pushed to Android users.</p>
+                </div>
+                <div class="app-release-banner-actions">
+                  <button id="disableActiveReleaseBtn" class="danger-action" type="button" disabled>Disable active release</button>
+                </div>
+              </section>
+
+              <div class="app-updates-grid">
+                <section class="panel settings-card">
+                  <div class="section-heading">
+                    <div>
+                      <h3>Automation &amp; release controls</h3>
+                      <p>Builds are generated automatically on GitHub Actions; choose whether new builds roll out automatically or wait for manual approval.</p>
+                    </div>
+                  </div>
+                  <div class="app-update-controls">
+                    <label class="setting-toggle">
+                      <input id="autoReleaseToggle" type="checkbox">
+                      <span><strong>Auto Release new main builds</strong><small>When enabled, newly verified CI builds automatically become the active Android release.</small></span>
+                    </label>
+                    <label class="app-update-field">
+                      <span>Default mode for Auto Release</span>
+                      <select id="autoReleaseModeSelect">
+                        <option value="optional">Optional (Update Now / Later)</option>
+                        <option value="mandatory">Mandatory (Must update to continue)</option>
+                      </select>
+                    </label>
+                    <label class="app-update-field">
+                      <span>Release notes for manual push <small>(optional)</small></span>
+                      <input id="appReleaseNotesInput" maxlength="400" placeholder="What changed in this update?">
+                    </label>
+                    <small id="appUpdatesWebhookStatus" class="settings-note"></small>
+                  </div>
+                </section>
+
+                <section class="panel content-panel">
+                  <div class="section-heading">
+                    <div>
+                      <h3>CI Build History</h3>
+                      <p>Verified production-signed builds registered by GitHub Actions (manual uploads disabled).</p>
+                    </div>
+                    <button id="refreshAppBuildsBtn" type="button">Refresh</button>
+                  </div>
+                  <div id="appBuildHistoryList" class="app-build-list"></div>
                 </section>
               </div>
             </section>

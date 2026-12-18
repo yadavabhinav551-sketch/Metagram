@@ -49,6 +49,42 @@ object MetagramWebViewHealth {
             !hasInitialLoadFinished
     }
 
+    fun isAdminPath(path: String?): Boolean {
+        val cleanPath = path?.trim().orEmpty()
+        return cleanPath.startsWith("/vault-", ignoreCase = true)
+    }
+
+    fun isAdminUrl(url: String?): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val parsed = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+        if (!parsed.host.equals(MetagramUrlPolicy.PRODUCTION_HOST, ignoreCase = true)) return false
+        return isAdminPath(parsed.path)
+    }
+
+    fun isTransientAdminHttpStatus(statusCode: Int): Boolean {
+        return statusCode == 408 || statusCode == 429 || statusCode in 500..599
+    }
+
+    fun shouldAutoRetryAdminLoad(
+        url: String?,
+        isOnline: Boolean,
+        attempts: Int,
+        maxAttempts: Int = 4
+    ): Boolean {
+        if (!isOnline || attempts >= maxAttempts) return false
+        return isAdminUrl(url)
+    }
+
+    fun adminRetryDelayMs(attempt: Int): Long {
+        return when (attempt.coerceAtLeast(0)) {
+            0 -> 1_500L
+            1 -> 3_000L
+            2 -> 6_000L
+            else -> 10_000L
+        }
+    }
+
     fun canUseLocalShellFallback(
         url: String?,
         alreadyUsingLocalFallback: Boolean,

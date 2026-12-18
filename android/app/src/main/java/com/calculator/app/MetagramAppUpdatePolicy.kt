@@ -1,0 +1,149 @@
+package com.calculator.app
+
+import java.net.URI
+import java.util.Locale
+
+object MetagramAppUpdatePolicy {
+    const val EXPECTED_APP_ID = "com.calculator.app"
+    const val PRODUCTION_CERT_SHA256 =
+        "807b4f7198e088aa30d3ab22286bcb0b810ba84427035c86f5dc179be34c362d"
+    const val PLAY_STORE_INSTALLER = "com.android.vending"
+    const val MANIFEST_URL = "${MetagramUrlPolicy.PRODUCTION_ORIGIN}/api/app-update/manifest"
+
+    val ALLOWED_APK_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        MetagramUrlPolicy.PRODUCTION_HOST
+    )
+
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+
+    enum class UpdateChannel {
+        PLAY_STORE,
+        DIRECT_APK
+    }
+
+    enum class UpdateMode {
+        OPTIONAL,
+        MANDATORY;
+
+        companion object {
+            fun fromWire(value: String?): UpdateMode {
+                return if (value?.trim()?.lowercase(Locale.US) == "mandatory") {
+                    MANDATORY
+                } else {
+                    OPTIONAL
+                }
+            }
+        }
+    }
+
+    data class DirectUpdateManifest(
+        val enabled: Boolean,
+        val applicationId: String,
+        val versionCode: Long,
+        val versionName: String,
+        val mode: UpdateMode,
+        val notes: String,
+        val apkFileName: String,
+        val apkUrl: String,
+        val apkSha256: String,
+        val apkSizeBytes: Long,
+        val signingCertSha256: String,
+        val tagName: String?,
+        val releasedAt: String?,
+        val googlePlayEnabled: Boolean
+    )
+
+    sealed class DirectUpdateDecision {
+        data object None : DirectUpdateDecision()
+        data class Prompt(val manifest: DirectUpdateManifest) : DirectUpdateDecision()
+    }
+
+    fun normalizeSha256Hex(raw: String?): String {
+        return raw.orEmpty()
+            .replace(":", "")
+            .replace(" ", "")
+            .trim()
+            .lowercase(Locale.US)
+    }
+
+    fun isValidSha256Hex(raw: String?): Boolean {
+        return SHA256_HEX_REGEX.matches(normalizeSha256Hex(raw))
+    }
+
+    fun resolveUpdateChannel(installerPackageName: String?): UpdateChannel {
+        return if (installerPackageName?.trim()?.lowercase(Locale.US) == PLAY_STORE_INSTALLER) {
+            UpdateChannel.PLAY_STORE
+        } else {
+            UpdateChannel.DIRECT_APK
+        }
+    }
+
+    fun isAllowedApkDownloadUrl(rawUrl: String?): Boolean {
+        val clean = rawUrl?.trim().orEmpty()
+        if (clean.isEmpty() || clean.any { it.isWhitespace() }) return false
+        return try {
+            val uri = URI(clean)
+            val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
+            val host = uri.host?.lowercase(Locale.US) ?: return false
+            if (scheme != "https") return false
+            if (!uri.userInfo.isNullOrEmpty()) return false
+            if (uri.path.orEmpty().contains("..")) return false
+            host in ALLOWED_APK_HOSTS
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun evaluateDirectUpdate(
+        manifest: DirectUpdateManifest?,
+        installedVersionCode: Long,
+        installedPackageName: String,
+        dismissedOptionalVersionCode: Long?
+    ): DirectUpdateDecision {
+        if (manifest == null || !manifest.enabled) return DirectUpdateDecision.None
+        if (manifest.applicationId != installedPackageName) return DirectUpdateDecision.None
+        if (manifest.versionCode <= 0L || manifest.versionCode <= installedVersionCode) {
+            return DirectUpdateDecision.None
+        }
+        if (manifest.versionName.isBlank()) return DirectUpdateDecision.None
+        if (normalizeSha256Hex(manifest.signingCertSha256) != PRODUCTION_CERT_SHA256) {
+            return DirectUpdateDecision.None
+        }
+        if (!isValidSha256Hex(manifest.apkSha256)) return DirectUpdateDecision.None
+        if (!isAllowedApkDownloadUrl(manifest.apkUrl)) return DirectUpdateDecision.None
+        if (manifest.mode == UpdateMode.OPTIONAL && dismissedOptionalVersionCode == manifest.versionCode) {
+            return DirectUpdateDecision.None
+        }
+        return DirectUpdateDecision.Prompt(manifest)
+    }
+
+    fun canUpgradeInstalledPackageWithCert(
+        installedCertSha256s: List<String>,
+        archiveCertSha256: String?
+    ): Boolean {
+        val normalizedArchive = normalizeSha256Hex(archiveCertSha256)
+        if (normalizedArchive != PRODUCTION_CERT_SHA256) return false
+        val normalizedInstalled = installedCertSha256s
+            .map(::normalizeSha256Hex)
+            .filter(::isValidSha256Hex)
+        if (normalizedInstalled.isEmpty()) return true
+        return normalizedArchive in normalizedInstalled
+    }
+
+    fun sanitizeApkFileName(rawName: String?, versionCode: Long): String {
+        val candidate = rawName.orEmpty()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim('.')
+        val ensured = if (candidate.endsWith(".apk", ignoreCase = true) && candidate.length > 4) {
+            candidate
+        } else {
+            "Metagram-b$versionCode.apk"
+        }
+        return ensured
+    }
+}

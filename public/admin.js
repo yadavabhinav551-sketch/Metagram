@@ -20,7 +20,18 @@ const adminState = {
   showHiddenConversations: false,
   conversationSearch: "",
   recordingFilterUserId: "",
-  accountEdit: null
+  accountEdit: null,
+  hasLoadedOverview: false,
+  overviewInFlight: null,
+  overviewQueued: false,
+  overviewRetryTimer: null,
+  overviewRetryAttempt: 0,
+  transcriptRequestSeq: 0,
+  appUpdates: {
+    settings: { autoRelease: false, defaultMode: "optional", googlePlayPublishingEnabled: false, ciWebhookConfigured: false },
+    activeRelease: null,
+    builds: []
+  }
 };
 
 const $ = (id) => document.getElementById(id);
@@ -30,7 +41,8 @@ const ADMIN_SECTIONS = {
   conversations: { title: "Conversations", description: "Find chats and review their transcripts." },
   activity: { title: "Activity & media", description: "Recent status updates and shared media usage." },
   groups: { title: "Groups", description: "Organize members and manage group spaces." },
-  settings: { title: "Settings", description: "Configure access, appearance and platform data." }
+  settings: { title: "Settings", description: "Configure access, appearance and platform data." },
+  "app-updates": { title: "App Updates", description: "Manage automated GitHub Actions Android builds and release rollouts." }
 };
 
 function showAdminSection(sectionName, persist = true) {
@@ -48,6 +60,9 @@ function showAdminSection(sectionName, persist = true) {
   $("adminPageTitle").textContent = ADMIN_SECTIONS[section].title;
   $("adminPageDescription").textContent = ADMIN_SECTIONS[section].description;
   if (persist) localStorage.setItem("adminSection", section);
+  if (section === "app-updates" && adminState.token) {
+    loadAppUpdates().catch(() => {});
+  }
 }
 
 function setAdminTheme(theme, persist = true) {
@@ -81,27 +96,110 @@ $("adminThemeToggle").addEventListener("click", () => {
 
 setAdminTheme(document.documentElement.dataset.adminTheme || "dark", false);
 
-const adminApi = async (url, options = {}) => {
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...(adminState.token ? { Authorization: `Bearer ${adminState.token}` } : {}),
-      ...(options.headers || {})
-    }
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(data.error || "Request failed.");
-    error.diagnostic = data.diagnostic || null;
-    throw error;
+const ADMIN_RETRY_DELAYS_MS = [1200, 2500, 5000];
+const ADMIN_BOOTSTRAP_RETRY_DELAYS_MS = [1500, 3000, 6000, 10000, 15000];
+
+function delayMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function showAdminInitialLoading(title, text) {
+  $("adminLogin")?.classList.add("hidden");
+  $("adminApp")?.classList.add("hidden");
+  $("adminInitialLoading")?.classList.remove("hidden");
+  if ($("adminInitialLoadingTitle") && title) $("adminInitialLoadingTitle").textContent = title;
+  if ($("adminInitialLoadingText") && text) $("adminInitialLoadingText").textContent = text;
+}
+
+function showAdminLoginScreen(errorMessage = "") {
+  clearOverviewRetryTimer();
+  adminState.hasLoadedOverview = false;
+  $("adminInitialLoading")?.classList.add("hidden");
+  $("adminApp")?.classList.add("hidden");
+  $("adminLogin")?.classList.remove("hidden");
+  if ($("adminError")) $("adminError").textContent = errorMessage;
+}
+
+function setAdminConnectionBanner({ visible = false, text = "", isError = false, showRetry = true, showSignIn = false } = {}) {
+  const banner = $("adminConnectionBanner");
+  if (!banner) return;
+  banner.classList.toggle("hidden", !visible);
+  banner.classList.toggle("is-error", Boolean(isError));
+  if ($("adminConnectionBannerText") && text) {
+    $("adminConnectionBannerText").textContent = text;
   }
-  return data;
+  $("adminBannerRetryBtn")?.classList.toggle("hidden", !showRetry);
+  $("adminBannerSignInBtn")?.classList.toggle("hidden", !showSignIn);
+}
+
+function clearOverviewRetryTimer() {
+  if (adminState.overviewRetryTimer) {
+    clearTimeout(adminState.overviewRetryTimer);
+    adminState.overviewRetryTimer = null;
+  }
+}
+
+const adminApi = async (url, options = {}) => {
+  const method = String(options.method || "GET").toUpperCase();
+  const timeoutMs = Number(options.timeoutMs || 15_000);
+  const maxRetries = options.retry === false
+    ? 0
+    : (typeof options.maxRetries === "number" ? options.maxRetries : (method === "GET" ? ADMIN_RETRY_DELAYS_MS.length : 0));
+
+  for (let attempt = 0; ; attempt += 1) {
+    const controller = !options.signal && typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const response = await fetch(url, {
+        ...options,
+        ...(controller ? { signal: controller.signal } : {}),
+        headers: {
+          "Content-Type": "application/json",
+          ...(adminState.token ? { Authorization: `Bearer ${adminState.token}` } : {}),
+          ...(options.headers || {})
+        }
+      });
+      if (timeoutId) clearTimeout(timeoutId);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(data.error || `Request failed (${response.status}).`);
+        error.status = response.status;
+        error.isAuthError = response.status === 401 || response.status === 403;
+        error.isTransient = !error.isAuthError && (response.status >= 500 || response.status === 408 || response.status === 429);
+        error.diagnostic = data.diagnostic || null;
+        if (error.isTransient && attempt < maxRetries) {
+          await delayMs(ADMIN_RETRY_DELAYS_MS[Math.min(attempt, ADMIN_RETRY_DELAYS_MS.length - 1)]);
+          continue;
+        }
+        throw error;
+      }
+      return data;
+    } catch (error) {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (error?.status) throw error;
+      const isTimeout = error?.name === "AbortError" || error?.name === "TimeoutError";
+      const networkError = new Error(
+        isTimeout
+          ? "Request timed out while waiting for the server."
+          : "Unable to reach the server. Check your internet connection."
+      );
+      networkError.isNetworkError = !isTimeout;
+      networkError.isTimeout = isTimeout;
+      networkError.isTransient = true;
+      networkError.isAuthError = false;
+      if (attempt < maxRetries && !options.signal?.aborted) {
+        await delayMs(ADMIN_RETRY_DELAYS_MS[Math.min(attempt, ADMIN_RETRY_DELAYS_MS.length - 1)]);
+        continue;
+      }
+      throw networkError;
+    }
+  }
 };
 
 function showAdminApp() {
-  $("adminLogin").classList.add("hidden");
-  $("adminApp").classList.remove("hidden");
+  $("adminInitialLoading")?.classList.add("hidden");
+  $("adminLogin")?.classList.add("hidden");
+  $("adminApp")?.classList.remove("hidden");
   showAdminSection(localStorage.getItem("adminSection") || "overview", false);
   $("exportLink").setAttribute("href", `/api/admin/export?token=${encodeURIComponent(adminState.token)}`);
   $("backupLink").setAttribute("href", `/api/admin/backup?token=${encodeURIComponent(adminState.token)}`);
@@ -129,27 +227,131 @@ function showInstallHelp() {
   alert("Chrome menu open karo, phir Install app ya Add to Home screen par tap karo. Admin app direct admin section se open hoga.");
 }
 
-async function loadOverview() {
-  const data = await adminApi("/api/admin/overview");
-  adminState.credentials = data.credentials || { loginId: "", email: "" };
-  adminState.users = data.users;
-  adminState.conversations = data.conversations;
-  adminState.statuses = data.statuses || [];
-  adminState.groups = data.groups;
-  adminState.stats = data.stats;
-  adminState.settings = data.settings || { secretCodeLoginEnabled: false, emailOtpEnabled: true, signupMode: "google_and_otp", updateNotify: { enabled: false, version: 1, message: "" } };
-  $("usersNavCount").textContent = String(adminState.stats.totalUsers || 0);
-  $("chatsNavCount").textContent = String(adminState.stats.totalConversations || 0);
-  $("usersViewCount").textContent = `${adminState.stats.totalUsers || 0} accounts`;
-  renderUsers();
-  renderConversations();
-  renderStatuses();
-  renderMediaUsage();
-  renderGroupsAndMembers();
-  renderSettings();
-  renderAdminCredentials();
-  renderStats();
-  renderConversationInfo(adminState.conversations.find((item) => item.id === adminState.activeConversationId));
+async function loadOverview({ silent = false } = {}) {
+  if (adminState.overviewInFlight) {
+    adminState.overviewQueued = true;
+    return adminState.overviewInFlight;
+  }
+  const runPromise = (async () => {
+    try {
+      const data = await adminApi("/api/admin/overview", {
+        maxRetries: adminState.hasLoadedOverview ? 1 : 0
+      });
+      adminState.hasLoadedOverview = true;
+      adminState.overviewRetryAttempt = 0;
+      clearOverviewRetryTimer();
+      setAdminConnectionBanner({ visible: false });
+      adminState.credentials = data.credentials || { loginId: "", email: "" };
+      adminState.users = data.users;
+      adminState.conversations = data.conversations;
+      adminState.statuses = data.statuses || [];
+      adminState.groups = data.groups;
+      adminState.stats = data.stats;
+      adminState.settings = data.settings || { secretCodeLoginEnabled: false, emailOtpEnabled: true, signupMode: "google_and_otp", updateNotify: { enabled: false, version: 1, message: "" } };
+      $("usersNavCount").textContent = String(adminState.stats.totalUsers || 0);
+      $("chatsNavCount").textContent = String(adminState.stats.totalConversations || 0);
+      $("usersViewCount").textContent = `${adminState.stats.totalUsers || 0} accounts`;
+      renderUsers();
+      renderConversations();
+      renderStatuses();
+      renderMediaUsage();
+      renderGroupsAndMembers();
+      renderSettings();
+      renderAdminCredentials();
+      renderStats();
+      renderConversationInfo(adminState.conversations.find((item) => item.id === adminState.activeConversationId));
+      loadAppUpdates().catch(() => {});
+      return data;
+    } catch (error) {
+      if (adminState.hasLoadedOverview && !silent) {
+        if (error.isAuthError) {
+          adminState.socket?.disconnect();
+          adminState.token = null;
+          localStorage.removeItem("adminToken");
+          setAdminConnectionBanner({
+            visible: true,
+            isError: true,
+            text: error.message || "Your admin session has expired. Sign in again to continue.",
+            showRetry: false,
+            showSignIn: true
+          });
+        } else if (error.isTransient) {
+          scheduleBackgroundOverviewRecovery(error);
+        }
+      }
+      throw error;
+    } finally {
+      adminState.overviewInFlight = null;
+      if (adminState.overviewQueued) {
+        adminState.overviewQueued = false;
+        loadOverview({ silent: true }).catch(() => {});
+      }
+    }
+  })();
+  adminState.overviewInFlight = runPromise;
+  return runPromise;
+}
+
+function scheduleBackgroundOverviewRecovery(error) {
+  if (!adminState.token || !adminState.hasLoadedOverview) return;
+  clearOverviewRetryTimer();
+  const attempt = adminState.overviewRetryAttempt;
+  const delay = ADMIN_BOOTSTRAP_RETRY_DELAYS_MS[Math.min(attempt, ADMIN_BOOTSTRAP_RETRY_DELAYS_MS.length - 1)];
+  adminState.overviewRetryAttempt = attempt + 1;
+  const offline = navigator.onLine === false;
+  setAdminConnectionBanner({
+    visible: true,
+    isError: false,
+    text: offline
+      ? "Offline — preserving your workspace. Reconnecting when internet returns…"
+      : `${error?.message || "Server temporarily unreachable."} Retrying in ${Math.round(delay / 1000)}s…`,
+    showRetry: true,
+    showSignIn: false
+  });
+  adminState.overviewRetryTimer = setTimeout(() => {
+    loadOverview().catch(() => {});
+  }, delay);
+}
+
+async function initializeAdminSession() {
+  if (!adminState.token) {
+    showAdminLoginScreen("");
+    return;
+  }
+  clearOverviewRetryTimer();
+  if (!adminState.hasLoadedOverview) {
+    showAdminInitialLoading(
+      "Connecting to Admin Console…",
+      "Restoring your secure session and loading live platform data."
+    );
+  }
+  try {
+    await loadOverview({ silent: true });
+    showAdminApp();
+    connectAdminSocket();
+  } catch (error) {
+    if (error.isAuthError) {
+      adminState.socket?.disconnect();
+      adminState.token = null;
+      localStorage.removeItem("adminToken");
+      showAdminLoginScreen(error.message || "Your admin session has expired. Please sign in again.");
+      return;
+    }
+    const attempt = adminState.overviewRetryAttempt;
+    const delay = ADMIN_BOOTSTRAP_RETRY_DELAYS_MS[Math.min(attempt, ADMIN_BOOTSTRAP_RETRY_DELAYS_MS.length - 1)];
+    adminState.overviewRetryAttempt = attempt + 1;
+    const offline = navigator.onLine === false;
+    showAdminInitialLoading(
+      offline ? "Waiting for internet connection…" : "Waking up server…",
+      offline
+        ? "Your admin session is preserved. Admin Console will load automatically when connectivity returns."
+        : `${error.message || "The server is waking up or temporarily unreachable."} Retrying automatically in ${Math.round(delay / 1000)}s…`
+    );
+    clearOverviewRetryTimer();
+    adminState.overviewRetryTimer = setTimeout(() => {
+      initializeAdminSession();
+    }, delay);
+  }
 }
 
 function renderStats() {
@@ -625,8 +827,10 @@ function renderGroupsAndMembers() {
 }
 
 async function loadTranscript(conversationId) {
+  const requestSeq = ++adminState.transcriptRequestSeq;
   adminState.activeConversationId = conversationId;
   const conversation = adminState.conversations.find((item) => item.id === conversationId);
+  if (!conversation) return;
   const title = conversation.group?.name || conversation.members.filter(Boolean).map((user) => user.displayName).join(" ↔ ");
   $("transcriptTitle").textContent = title || "Transcript";
   $("clearTranscriptBtn").disabled = false;
@@ -660,6 +864,7 @@ async function loadTranscript(conversationId) {
   }
 
   const { messages } = await adminApi(`/api/admin/conversations/${conversationId}/messages`);
+  if (requestSeq !== adminState.transcriptRequestSeq || adminState.activeConversationId !== conversationId) return;
   const filteredMessages = messages.filter((message) => {
     const bothParticipantsVisible = message.adminOnly && message.media?.kind === "video";
     if (adminState.viewPerspectiveUserId && message.senderId) {
@@ -854,19 +1059,76 @@ async function updateUser(id, patch) {
 }
 
 function connectAdminSocket() {
+  if (!adminState.token) return;
   adminState.socket?.disconnect();
-  adminState.socket = io({ auth: { token: adminState.token } });
-  adminState.socket.on("connect", () => adminState.socket.emit("admin:join"));
+  let hadConnectedOnce = false;
+  let hadSocketDisconnect = false;
+  let socketErrorCount = 0;
+  adminState.socket = io({
+    auth: { token: adminState.token },
+    reconnectionDelay: 1000,
+    reconnectionDelayMax: 10000
+  });
+  adminState.socket.on("connect", () => {
+    hadConnectedOnce = true;
+    socketErrorCount = 0;
+    adminState.socket.emit("admin:join");
+    if (hadSocketDisconnect || adminState.overviewRetryTimer) {
+      hadSocketDisconnect = false;
+      setAdminConnectionBanner({ visible: false });
+      loadOverview().catch(() => {});
+    }
+  });
+  adminState.socket.on("disconnect", (reason) => {
+    if (reason === "io client disconnect") return;
+    hadSocketDisconnect = true;
+    if (adminState.hasLoadedOverview) {
+      setAdminConnectionBanner({
+        visible: true,
+        isError: false,
+        text: navigator.onLine === false
+          ? "Offline — preserving your workspace. Reconnecting when internet returns…"
+          : "Live connection interrupted. Reconnecting automatically…",
+        showRetry: true,
+        showSignIn: false
+      });
+    }
+  });
+  adminState.socket.on("connect_error", (err) => {
+    socketErrorCount += 1;
+    hadSocketDisconnect = true;
+    if (!adminState.hasLoadedOverview) return;
+    const msg = String(err?.message || "").toLowerCase();
+    if (msg.includes("auth") || msg.includes("unauthorized") || msg.includes("admin")) {
+      setAdminConnectionBanner({
+        visible: true,
+        isError: true,
+        text: "Your admin session has expired. Sign in again to continue.",
+        showRetry: false,
+        showSignIn: true
+      });
+    } else if (hadConnectedOnce || socketErrorCount >= 2 || navigator.onLine === false) {
+      setAdminConnectionBanner({
+        visible: true,
+        isError: false,
+        text: navigator.onLine === false
+          ? "Offline — preserving your workspace. Reconnecting when internet returns…"
+          : "Server temporarily unreachable. Retrying connection automatically…",
+        showRetry: true,
+        showSignIn: false
+      });
+    }
+  });
   adminState.socket.on("admin:message", async () => {
-    await loadOverview();
-    if (adminState.activeConversationId) await loadTranscript(adminState.activeConversationId);
+    await loadOverview().catch(() => {});
+    if (adminState.activeConversationId) await loadTranscript(adminState.activeConversationId).catch(() => {});
   });
   adminState.socket.on("admin:conversation-cleared", async ({ conversationId }) => {
-    await loadOverview();
-    if (adminState.activeConversationId === conversationId) await loadTranscript(conversationId);
+    await loadOverview().catch(() => {});
+    if (adminState.activeConversationId === conversationId) await loadTranscript(conversationId).catch(() => {});
   });
   adminState.socket.on("admin:conversation-hidden", async ({ conversationId }) => {
-    await loadOverview();
+    await loadOverview().catch(() => {});
     if (adminState.activeConversationId === conversationId) {
       adminState.activeConversationId = null;
       $("transcriptTitle").textContent = "Transcript";
@@ -879,6 +1141,13 @@ function connectAdminSocket() {
   adminState.socket.on("admin:status-deleted", () => loadOverview().catch(() => {}));
   adminState.socket.on("admin:user-removed", () => loadOverview().catch(() => {}));
   adminState.socket.on("admin:restore", () => loadOverview().catch(() => {}));
+  adminState.socket.on("admin:app-builds-updated", (payload) => {
+    if (payload && typeof payload === "object") {
+      applyAppUpdatesPayload(payload);
+    } else {
+      loadAppUpdates().catch(() => {});
+    }
+  });
   adminState.socket.on("presence", (presence = []) => {
     const presenceById = new Map(presence.map((item) => [item.id, item]));
     adminState.users = adminState.users.map((user) => ({ ...user, ...(presenceById.get(user.id) || {}) }));
@@ -888,16 +1157,20 @@ function connectAdminSocket() {
 
 $("adminLoginForm").addEventListener("submit", async (event) => {
   event.preventDefault();
+  const submitButton = event.currentTarget.querySelector('button[type="submit"]');
+  if (submitButton) submitButton.disabled = true;
+  $("adminError").textContent = "";
   try {
     const body = Object.fromEntries(new FormData(event.target));
-    const { token } = await adminApi("/api/admin/login", { method: "POST", body: JSON.stringify(body) });
+    const { token } = await adminApi("/api/admin/login", { method: "POST", body: JSON.stringify(body), retry: false });
     adminState.token = token;
+    adminState.overviewRetryAttempt = 0;
     localStorage.setItem("adminToken", token);
-    showAdminApp();
-    connectAdminSocket();
-    await loadOverview();
+    await initializeAdminSession();
   } catch (error) {
     $("adminError").textContent = error.message;
+  } finally {
+    if (submitButton) submitButton.disabled = false;
   }
 });
 
@@ -1121,16 +1394,43 @@ $("cleanupAppClusterBtn").addEventListener("click", async () => cleanupClusterDa
 $("cleanupAdminClusterBtn").addEventListener("click", async () => cleanupClusterData("admin", "cleanupAdminClusterBtn"));
 $("cleanupBothClustersBtn").addEventListener("click", async () => cleanupClusterData("both", "cleanupBothClustersBtn"));
 
-$("adminLogoutBtn").addEventListener("click", () => {
+function performAdminLogout(message = "") {
+  clearOverviewRetryTimer();
   adminState.socket?.disconnect();
+  adminState.socket = null;
   adminState.token = null;
+  adminState.hasLoadedOverview = false;
+  adminState.overviewRetryAttempt = 0;
   localStorage.removeItem("adminToken");
   sessionStorage.removeItem("adminUserMode");
   sessionStorage.removeItem("adminReturnUrl");
-  $("adminApp").classList.add("hidden");
-  $("adminLogin").classList.remove("hidden");
+  setAdminConnectionBanner({ visible: false });
   $("adminLoginForm").reset();
-  $("adminError").textContent = "";
+  showAdminLoginScreen(message);
+}
+
+$("adminLogoutBtn").addEventListener("click", () => performAdminLogout(""));
+$("adminInitialLogoutBtn")?.addEventListener("click", () => performAdminLogout(""));
+$("adminBannerSignInBtn")?.addEventListener("click", () => performAdminLogout("Your admin session has expired. Please sign in again."));
+
+$("adminInitialRetryBtn")?.addEventListener("click", () => {
+  adminState.overviewRetryAttempt = 0;
+  initializeAdminSession();
+});
+
+$("adminBannerRetryBtn")?.addEventListener("click", () => {
+  adminState.overviewRetryAttempt = 0;
+  setAdminConnectionBanner({
+    visible: true,
+    isError: false,
+    text: "Retrying connection to server…",
+    showRetry: false,
+    showSignIn: false
+  });
+  loadOverview().catch(() => {});
+  if (adminState.socket && !adminState.socket.connected) {
+    adminState.socket.connect();
+  }
 });
 
 $("adminUserModeBtn").addEventListener("click", async (event) => {
@@ -1461,26 +1761,246 @@ function formatFileSize(bytes = 0) {
   return `${size.toFixed(size >= 10 || index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
-fetch("/api/app-config")
-  .then((response) => {
-    if (!response.ok) throw new Error("Could not load Google sign-in configuration.");
-    return response.json();
-  })
+adminApi("/api/app-config")
   .then((config) => {
     adminState.googleClientId = config.googleClientId || "";
     if (adminState.credentialMethod === "google") renderAdminGoogleCredentialButton();
   })
   .catch((error) => {
-    $("adminGoogleCredentialStatus").textContent = error.message;
+    if ($("adminGoogleCredentialStatus")) {
+      $("adminGoogleCredentialStatus").textContent = error.message;
+    }
   });
 
+window.addEventListener("online", () => {
+  if (!adminState.token) return;
+  adminState.overviewRetryAttempt = 0;
+  if (!adminState.hasLoadedOverview) {
+    initializeAdminSession();
+  } else {
+    setAdminConnectionBanner({
+      visible: true,
+      isError: false,
+      text: "Connection restored. Syncing admin data…",
+      showRetry: false,
+      showSignIn: false
+    });
+    loadOverview().catch(() => {});
+    if (adminState.socket && !adminState.socket.connected) {
+      adminState.socket.connect();
+    }
+  }
+});
+
+window.addEventListener("offline", () => {
+  if (!adminState.token) return;
+  if (adminState.hasLoadedOverview) {
+    setAdminConnectionBanner({
+      visible: true,
+      isError: false,
+      text: "Offline — preserving your workspace. Reconnecting when internet returns…",
+      showRetry: true,
+      showSignIn: false
+    });
+  }
+});
+
+function applyAppUpdatesPayload(payload) {
+  if (!payload || typeof payload !== "object") return;
+  adminState.appUpdates = {
+    settings: payload.settings || { autoRelease: false, defaultMode: "optional", googlePlayPublishingEnabled: false, ciWebhookConfigured: false },
+    activeRelease: payload.activeRelease || null,
+    builds: Array.isArray(payload.builds) ? payload.builds : []
+  };
+  renderAppUpdates();
+}
+
+async function loadAppUpdates() {
+  if (!adminState.token) return null;
+  const payload = await adminApi("/api/admin/app-updates");
+  applyAppUpdatesPayload(payload);
+  return payload;
+}
+
+function renderAppUpdates() {
+  const data = adminState.appUpdates || {};
+  const settings = data.settings || {};
+  const active = data.activeRelease && data.activeRelease.enabled ? data.activeRelease : null;
+  const builds = Array.isArray(data.builds) ? data.builds : [];
+
+  if ($("appUpdatesNavCount")) {
+    $("appUpdatesNavCount").textContent = String(builds.length);
+  }
+  if ($("autoReleaseToggle")) {
+    $("autoReleaseToggle").checked = Boolean(settings.autoRelease);
+  }
+  if ($("autoReleaseModeSelect")) {
+    $("autoReleaseModeSelect").value = settings.defaultMode === "mandatory" ? "mandatory" : "optional";
+  }
+  if ($("appUpdatesWebhookStatus")) {
+    $("appUpdatesWebhookStatus").textContent = settings.ciWebhookConfigured
+      ? "CI build webhook secret is configured. Verified main builds register automatically."
+      : "CI_BUILD_WEBHOOK_SECRET is not set on Render yet. Configure it on both Render and GitHub Secrets to register CI builds automatically.";
+  }
+
+  const banner = $("appActiveReleaseBanner");
+  const titleEl = $("appActiveReleaseTitle");
+  const detailsEl = $("appActiveReleaseDetails");
+  const disableBtn = $("disableActiveReleaseBtn");
+  if (banner && titleEl && detailsEl && disableBtn) {
+    banner.classList.toggle("is-active", Boolean(active));
+    disableBtn.disabled = !active;
+    if (active) {
+      const modeLabel = active.mode === "mandatory" ? "Mandatory" : "Optional";
+      const releasedAt = active.releasedAt ? new Date(active.releasedAt).toLocaleString() : "just now";
+      titleEl.textContent = `v${active.versionName} (build ${active.versionCode}) · ${modeLabel}`;
+      const noteText = active.notes ? ` · Notes: ${active.notes}` : "";
+      detailsEl.textContent = `Pushed ${releasedAt} by ${active.releasedBy || "admin"} · APK SHA-256 ${String(active.apkSha256 || "").slice(0, 12)}…${noteText}`;
+    } else {
+      titleEl.textContent = "No active release";
+      detailsEl.textContent = "No signed APK update is currently pushed to Android users.";
+    }
+  }
+
+  const listEl = $("appBuildHistoryList");
+  if (!listEl) return;
+  if (!builds.length) {
+    listEl.innerHTML = `<div class="app-build-card"><strong>No CI builds registered yet</strong><small class="settings-note">Push to main or run the Android Release Build workflow on GitHub Actions to generate signed APK/AAB artifacts.</small></div>`;
+    return;
+  }
+
+  listEl.innerHTML = builds.map((build) => {
+    const isActive = Boolean(active && active.buildId === build.buildId);
+    const builtAt = build.builtAt ? new Date(build.builtAt).toLocaleString() : "Unknown";
+    const apkSize = formatFileSize(build.apkSizeBytes || 0);
+    const aabSize = build.aabSizeBytes ? formatFileSize(build.aabSizeBytes) : "—";
+    const activeBadge = isActive
+      ? `<span class="app-build-badge active">Active · ${active.mode === "mandatory" ? "Mandatory" : "Optional"}</span>`
+      : "";
+    const aabLink = build.aabUrl
+      ? `<a class="admin-media-link" href="${escapeHtml(build.aabUrl)}" target="_blank" rel="noopener noreferrer">Download AAB (${escapeHtml(aabSize)})</a>`
+      : "";
+    return `
+      <article class="app-build-card ${isActive ? "is-active-build" : ""}">
+        <div class="app-build-head">
+          <strong>v${escapeHtml(build.versionName)} · build ${escapeHtml(String(build.versionCode))}</strong>
+          <div class="app-build-badges">
+            ${activeBadge}
+            <span class="app-build-badge verified">Cert Verified</span>
+            <span class="app-build-badge">${escapeHtml(build.branch || "main")} · ${escapeHtml(build.shortSha || "ci")}</span>
+          </div>
+        </div>
+        <div class="app-build-meta">
+          <span>Built: ${escapeHtml(builtAt)} · Tag: <code>${escapeHtml(build.tagName || "")}</code></span>
+          <span>APK: <code>${escapeHtml(build.apkFileName || "")}</code> (${escapeHtml(apkSize)}) · SHA-256: <code>${escapeHtml(String(build.apkSha256 || "").slice(0, 16))}…</code></span>
+          <span>Cert SHA-256: <code>${escapeHtml(String(build.signingCertSha256 || "").slice(0, 16))}…</code></span>
+        </div>
+        <div class="app-build-actions">
+          <button type="button" data-release-build="${escapeHtml(build.buildId)}" data-release-mode="optional">Release Optional</button>
+          <button type="button" class="primary" data-release-build="${escapeHtml(build.buildId)}" data-release-mode="mandatory">Release Mandatory</button>
+          <a class="admin-media-link" href="${escapeHtml(build.apkUrl)}" target="_blank" rel="noopener noreferrer">Download APK</a>
+          ${aabLink}
+        </div>
+      </article>
+    `;
+  }).join("");
+}
+
+$("autoReleaseToggle")?.addEventListener("change", async (event) => {
+  const autoRelease = event.target.checked;
+  $("appUpdatesMessage").textContent = "Saving Auto Release preference…";
+  try {
+    const payload = await adminApi("/api/admin/app-updates/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ autoRelease })
+    });
+    applyAppUpdatesPayload(payload);
+    $("appUpdatesMessage").textContent = autoRelease
+      ? "Auto Release enabled: new verified main builds will roll out automatically."
+      : "Auto Release disabled: new CI builds will wait for manual release approval.";
+  } catch (error) {
+    event.target.checked = !autoRelease;
+    $("appUpdatesMessage").textContent = error.message;
+  }
+});
+
+$("autoReleaseModeSelect")?.addEventListener("change", async (event) => {
+  const defaultMode = event.target.value === "mandatory" ? "mandatory" : "optional";
+  $("appUpdatesMessage").textContent = "Updating default Auto Release mode…";
+  try {
+    const payload = await adminApi("/api/admin/app-updates/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ defaultMode })
+    });
+    applyAppUpdatesPayload(payload);
+    $("appUpdatesMessage").textContent = `Default Auto Release mode set to ${defaultMode}.`;
+  } catch (error) {
+    $("appUpdatesMessage").textContent = error.message;
+    renderAppUpdates();
+  }
+});
+
+$("refreshAppBuildsBtn")?.addEventListener("click", async () => {
+  const btn = $("refreshAppBuildsBtn");
+  btn.disabled = true;
+  $("appUpdatesMessage").textContent = "Refreshing CI build history…";
+  try {
+    await loadAppUpdates();
+    $("appUpdatesMessage").textContent = "Build history refreshed.";
+  } catch (error) {
+    $("appUpdatesMessage").textContent = error.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("disableActiveReleaseBtn")?.addEventListener("click", async () => {
+  const btn = $("disableActiveReleaseBtn");
+  if (!confirm("Disable the active Android update release? Users will no longer be prompted for this build.")) return;
+  btn.disabled = true;
+  $("appUpdatesMessage").textContent = "Disabling active release…";
+  try {
+    const payload = await adminApi("/api/admin/app-updates/disable", {
+      method: "POST",
+      body: "{}"
+    });
+    applyAppUpdatesPayload(payload);
+    $("appUpdatesMessage").textContent = "Active release disabled.";
+  } catch (error) {
+    $("appUpdatesMessage").textContent = error.message;
+    btn.disabled = false;
+  }
+});
+
+$("appBuildHistoryList")?.addEventListener("click", async (event) => {
+  const btn = event.target.closest("[data-release-build]");
+  if (!btn) return;
+  const buildId = btn.dataset.releaseBuild;
+  const mode = btn.dataset.releaseMode === "mandatory" ? "mandatory" : "optional";
+  const build = (adminState.appUpdates?.builds || []).find((item) => item.buildId === buildId);
+  const label = build ? `v${build.versionName} (build ${build.versionCode})` : buildId;
+  if (mode === "mandatory" && !confirm(`Push MANDATORY update for ${label}? Users on older versions will be required to update before continuing.`)) {
+    return;
+  }
+  btn.disabled = true;
+  $("appUpdatesMessage").textContent = `Releasing ${label} (${mode})…`;
+  try {
+    const notes = $("appReleaseNotesInput")?.value?.trim() || "";
+    const payload = await adminApi("/api/admin/app-updates/release", {
+      method: "POST",
+      body: JSON.stringify({ buildId, mode, notes })
+    });
+    applyAppUpdatesPayload(payload);
+    $("appUpdatesMessage").textContent = `Released ${label} as ${mode}.`;
+  } catch (error) {
+    $("appUpdatesMessage").textContent = error.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 if (adminState.token) {
-  showAdminApp();
-  connectAdminSocket();
-  loadOverview().catch(() => {
-    localStorage.removeItem("adminToken");
-    location.reload();
-  });
+  initializeAdminSession();
 }
 
 window.addEventListener("beforeinstallprompt", (event) => {

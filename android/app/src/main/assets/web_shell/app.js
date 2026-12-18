@@ -98,6 +98,7 @@ const state = {
   privacyAwayStartedAt: Number(localStorage.getItem("privacyAwayStartedAt") || 0),
   calculatorAdvancedMode: false,
   outboxInFlight: new Set(),
+  mediaUploadProgress: new Map(),
   outboxFlushing: false,
   outboxFlushPromise: null,
   outboxNeedsReflush: false,
@@ -696,9 +697,36 @@ function conversationsCacheSuffix(view = state.conversationView) {
   return view === "archived" ? "cachedConversations:archived" : "cachedConversations";
 }
 
+function syncPeerAvatarsToAndroid(conversations = state.conversations) {
+  if (!isAndroidNativeApp() || !Array.isArray(conversations) || !conversations.length) return;
+  const avatars = {};
+  for (const conv of conversations) {
+    if (!conv || typeof conv !== "object") continue;
+    if (conv.id && conv.group?.avatarUrl) {
+      avatars[`conv:${conv.id}`] = conv.group.avatarUrl;
+    }
+    for (const member of conv.members || []) {
+      if (member?.id && member.avatarUrl && member.id !== state.user?.id) {
+        avatars[member.id] = member.avatarUrl;
+      }
+    }
+    const other = conv.peer || (!conv.group ? getOtherMember(conv) : null);
+    if (other?.id && other.avatarUrl && other.id !== state.user?.id) {
+      avatars[other.id] = other.avatarUrl;
+      if (conv.id && !conv.group) {
+        avatars[`conv:${conv.id}`] = other.avatarUrl;
+      }
+    }
+  }
+  if (Object.keys(avatars).length > 0) {
+    notifyAndroidPushBridge({ type: "peer_avatars", avatars });
+  }
+}
+
 function cacheConversations(view = state.conversationView) {
   if (view === "starred" || view === "status") return;
   writeJson(cacheKey(conversationsCacheSuffix(view)), state.conversations);
+  syncPeerAvatarsToAndroid(state.conversations);
 }
 
 function loadCachedConversations(view = state.conversationView) {
@@ -1884,9 +1912,13 @@ async function consumePendingLaunchAction() {
   const action = state.pendingLaunchAction;
   if (!action || !state.user || (privacyEnabled() && !state.privacyToken && navigator.onLine)) return;
   state.pendingLaunchAction = null;
-  await openConversationById(action.conversationId).catch(() => {});
   if (action.type === "call" && action.fromUserId) {
+    if (!state.socket) connectSocket();
+    else if (!state.socket.connected) state.socket.connect();
     handleNativeCallAction(action);
+    openConversationById(action.conversationId).catch(() => {});
+  } else {
+    await openConversationById(action.conversationId).catch(() => {});
   }
   if (location.search.includes("conversationId=")) {
     history.replaceState(null, "", `/?conversationId=${encodeURIComponent(action.conversationId)}`);
@@ -3940,10 +3972,22 @@ function renderConversations() {
         ? `[${conversation.lastMessage.media.kind || "file"}]${conversation.lastMessage.media.originalName ? ` ${conversation.lastMessage.media.originalName}` : ""}`
         : conversation.lastMessage?.text || "No messages yet");
     const lastIsPending = Boolean(conversation.lastMessage?.pending);
+    const pendingUploadState = lastIsPending && conversation.lastMessage?.media
+      ? getMediaUploadDisplayState(conversation.lastMessage)
+      : null;
+    const pendingPrefix = pendingUploadState
+      ? (pendingUploadState.phase === "uploading"
+        ? `Uploading ${pendingUploadState.percent}%`
+        : pendingUploadState.phase === "sending" || pendingUploadState.phase === "finalizing"
+          ? "Sending"
+          : pendingUploadState.phase === "preparing"
+            ? "Preparing"
+            : "Waiting")
+      : "Waiting";
     const secondaryLine = conversation.locked
       ? `${profileStatus ? `${profileStatus} · ` : ""}Locked chat`
       : (lastIsPending
-        ? `<span class="conversation-pending-tag">Waiting · ${escapeHtml(last)}</span>`
+        ? `<span class="conversation-pending-tag">${escapeHtml(pendingPrefix)} · ${escapeHtml(last)}</span>`
         : escapeHtml(profileStatus || last));
     return `
       <button class="conversation ${state.activeConversation?.id === conversation.id ? "active" : ""}" data-id="${conversation.id}" type="button">
@@ -4379,10 +4423,10 @@ function renderMessages({ preserveScroll = true } = {}) {
     const starred = (state.user.starredMessageIds || []).includes(message.id);
     return `
       ${dateDivider}
-      <article class="message ${own ? "own" : ""} ${message.pending ? "pending" : ""} ${selected ? "selected" : ""} ${searchHit ? "search-hit" : ""} ${currentHit ? "current-hit" : ""}" data-message="${message.id}">
+      <article class="message ${own ? "own" : ""} ${message.pending ? "pending" : ""} ${selected ? "selected" : ""} ${searchHit ? "search-hit" : ""} ${currentHit ? "current-hit" : ""}" data-message="${message.id}" ${message.clientMessageId ? `data-client-message-id="${escapeHtml(message.clientMessageId)}"` : ""}>
         ${state.selectionMode ? `<label class="message-select"><input type="checkbox" data-select-message="${message.id}" ${selected ? "checked" : ""}> Select</label>` : ""}
         ${renderReplyPreview(message.replyTo)}
-        ${renderMedia(message.media)}
+        ${renderMedia(message.media, message)}
         ${message.text ? `<p>${renderMessageText(message.text, state.messageSearch.query)}</p>` : ""}
         ${renderReactions(message)}
         <footer>
@@ -4408,12 +4452,31 @@ function renderMessages({ preserveScroll = true } = {}) {
 }
 
 function renderOutgoingStatusMarkup(message, ticks = tickLabel(message)) {
+  const clientIdAttr = message.clientMessageId ? ` data-upload-footer-for="${escapeHtml(message.clientMessageId)}"` : "";
   if (message.deliveryFailed) {
     const retryId = escapeHtml(message.clientMessageId || message.id);
     return `<span class="delivery-failed">Not sent</span><button class="delivery-retry-btn" type="button" data-retry-message="${retryId}">Retry</button>`;
   }
   if (message.pending) {
-    return `<span class="pending-indicator" title="Waiting for internet connection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg><span class="pending-label">Waiting for internet connection</span></span>`;
+    const uploadState = message.media ? getMediaUploadDisplayState(message) : null;
+    if (uploadState) {
+      const activeUploadClass = ["preparing", "uploading", "finalizing", "sending"].includes(uploadState.phase)
+        ? " uploading-state"
+        : "";
+      const footerLabel = uploadState.phase === "preparing"
+        ? "Preparing upload..."
+        : uploadState.phase === "uploading"
+          ? `Uploading ${uploadState.percent}%`
+          : uploadState.phase === "finalizing"
+            ? "Finalizing upload..."
+            : uploadState.phase === "sending"
+              ? "Sending message..."
+              : uploadState.phase === "waiting"
+                ? (navigator.onLine === false ? "Waiting for internet connection" : "Queued for upload...")
+                : "Uploading...";
+      return `<span class="pending-indicator${activeUploadClass}"${clientIdAttr} title="${escapeHtml(footerLabel)}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg><span class="pending-label">${escapeHtml(footerLabel)}</span></span>`;
+    }
+    return `<span class="pending-indicator"${clientIdAttr} title="Waiting for internet connection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 2"></path></svg><span class="pending-label">Waiting for internet connection</span></span>`;
   }
   return `<span class="ticks ${ticks === "blue" ? "blue" : ""}">${ticks === "single" ? "&check;" : "&check;&check;"}</span>`;
 }
@@ -4841,11 +4904,284 @@ async function shareMessageOutside(messageId) {
   });
 }
 
-function renderMedia(media) {
+const MEDIA_UPLOAD_RING_CIRCUMFERENCE = 2 * Math.PI * 19;
+
+function computeMediaUploadProgressLabel(phase, percent = 0) {
+  if (phase === "preparing") return "Preparing...";
+  if (phase === "uploading") return `Uploading ${percent}%`;
+  if (phase === "finalizing") return "Upload complete · Finalizing...";
+  if (phase === "sending") return "Upload complete · Sending...";
+  if (phase === "failed") return "Upload failed · Tap Retry";
+  if (phase === "waiting") {
+    return navigator.onLine === false ? "Waiting for internet connection" : "Queued for upload...";
+  }
+  return "Uploading...";
+}
+
+function getMediaUploadDisplayState(message) {
+  if (!message || !message.media) return null;
+  const key = message.clientMessageId || message.media.pendingMediaId || "";
+  const tracked = key ? state.mediaUploadProgress.get(key) : null;
+  if (tracked) {
+    const phase = message.deliveryFailed ? "failed" : tracked.phase;
+    const percent = Math.max(0, Math.min(99, Number(tracked.percent || 0)));
+    const indeterminate = Boolean(tracked.indeterminate || phase === "preparing");
+    const percentText = phase === "failed"
+      ? "!"
+      : phase === "preparing" || (indeterminate && percent === 0)
+        ? "..."
+        : `${percent}%`;
+    return {
+      key,
+      phase,
+      percent,
+      indeterminate,
+      percentText,
+      label: tracked.label || computeMediaUploadProgressLabel(phase, percent)
+    };
+  }
+  if (message.deliveryFailed && (message.media.pendingMediaId || message.media.pendingUpload)) {
+    return {
+      key,
+      phase: "failed",
+      percent: 0,
+      indeterminate: false,
+      percentText: "!",
+      label: computeMediaUploadProgressLabel("failed", 0)
+    };
+  }
+  if (message.pending && (message.media.pendingMediaId || message.media.pendingUpload)) {
+    const isOffline = navigator.onLine === false || state.deviceOffline;
+    return {
+      key,
+      phase: "waiting",
+      percent: 0,
+      indeterminate: false,
+      percentText: "0%",
+      label: isOffline ? "Waiting for internet connection" : "Queued for upload..."
+    };
+  }
+  return null;
+}
+
+function setMediaUploadProgress(clientMessageId, nextState) {
+  if (!clientMessageId) return;
+  const prev = state.mediaUploadProgress.get(clientMessageId);
+  const phase = nextState?.phase || prev?.phase || "preparing";
+  const percent = nextState?.percent !== undefined
+    ? Math.max(0, Math.min(99, Math.round(Number(nextState.percent) || 0)))
+    : (prev?.percent || 0);
+  const indeterminate = Boolean(nextState?.indeterminate);
+  const label = nextState?.label || computeMediaUploadProgressLabel(phase, percent);
+  const updated = {
+    phase,
+    percent,
+    indeterminate,
+    label,
+    updatedAt: Date.now()
+  };
+  state.mediaUploadProgress.set(clientMessageId, updated);
+  updateMediaUploadProgressDom(clientMessageId);
+  if (!prev || prev.phase !== phase) {
+    if (state.conversationView === "active") renderConversations();
+  }
+}
+
+function clearMediaUploadProgress(clientMessageId) {
+  if (!clientMessageId) return;
+  if (state.mediaUploadProgress.delete(clientMessageId)) {
+    if (state.conversationView === "active") renderConversations();
+  }
+}
+
+function updateMediaUploadProgressDom(clientMessageId) {
+  const messagesEl = $("messages");
+  if (!messagesEl || !clientMessageId) return;
+  const tracked = state.mediaUploadProgress.get(clientMessageId);
+  if (!tracked) return;
+  const escapedId = CSS.escape(clientMessageId);
+  const percent = Math.max(0, Math.min(99, Number(tracked.percent || 0)));
+  const dashRatio = tracked.indeterminate && percent === 0 ? 0.25 : Math.max(0.03, percent / 100);
+  const offset = (MEDIA_UPLOAD_RING_CIRCUMFERENCE * (1 - dashRatio)).toFixed(2);
+  const percentText = tracked.phase === "failed"
+    ? "!"
+    : tracked.phase === "preparing" || (tracked.indeterminate && percent === 0)
+      ? "..."
+      : `${percent}%`;
+  const card = messagesEl.querySelector(`[data-upload-card-for="${escapedId}"]`);
+  if (card) {
+    card.dataset.phase = tracked.phase;
+    card.dataset.indeterminate = String(Boolean(tracked.indeterminate || tracked.phase === "preparing"));
+    const fill = card.querySelector(".media-upload-ring-fill");
+    if (fill) fill.setAttribute("stroke-dashoffset", offset);
+    const pctEl = card.querySelector(".media-upload-percent");
+    if (pctEl) pctEl.textContent = percentText;
+    const pillEl = card.querySelector(".media-upload-pill, .media-upload-inline-sub");
+    if (pillEl) pillEl.textContent = tracked.label;
+  }
+  const footerIndicator = messagesEl.querySelector(`[data-upload-footer-for="${escapedId}"]`);
+  if (footerIndicator) {
+    const activeUpload = ["preparing", "uploading", "finalizing", "sending"].includes(tracked.phase);
+    footerIndicator.classList.toggle("uploading-state", activeUpload);
+    const footerText = tracked.phase === "preparing"
+      ? "Preparing upload..."
+      : tracked.phase === "uploading"
+        ? `Uploading ${percent}%`
+        : tracked.phase === "finalizing"
+          ? "Finalizing upload..."
+          : tracked.phase === "sending"
+            ? "Sending message..."
+            : tracked.label;
+    footerIndicator.title = footerText;
+    const labelEl = footerIndicator.querySelector(".pending-label");
+    if (labelEl) labelEl.textContent = footerText;
+  }
+}
+
+function renderMediaUploadRingSvg(uploadState) {
+  const dashRatio = uploadState.indeterminate && uploadState.percent === 0
+    ? 0.25
+    : Math.max(0.03, uploadState.percent / 100);
+  const dashOffset = (MEDIA_UPLOAD_RING_CIRCUMFERENCE * (1 - dashRatio)).toFixed(2);
+  return `
+    <div class="media-upload-ring-wrap">
+      <svg class="media-upload-ring" viewBox="0 0 44 44" aria-hidden="true">
+        <circle class="media-upload-ring-track" cx="22" cy="22" r="19"></circle>
+        <circle class="media-upload-ring-fill" cx="22" cy="22" r="19" stroke-dasharray="${MEDIA_UPLOAD_RING_CIRCUMFERENCE.toFixed(2)}" stroke-dashoffset="${dashOffset}"></circle>
+      </svg>
+      <span class="media-upload-percent">${escapeHtml(uploadState.percentText)}</span>
+    </div>`;
+}
+
+function renderMediaUploadOverlay(uploadState) {
+  if (!uploadState) return "";
+  const attr = uploadState.key ? ` data-upload-card-for="${escapeHtml(uploadState.key)}"` : "";
+  return `
+    <div class="media-upload-overlay"${attr} data-phase="${escapeHtml(uploadState.phase)}" data-indeterminate="${String(Boolean(uploadState.indeterminate))}">
+      ${renderMediaUploadRingSvg(uploadState)}
+      <span class="media-upload-pill">${escapeHtml(uploadState.label)}</span>
+    </div>`;
+}
+
+function renderMediaUploadInline(uploadState, title) {
+  if (!uploadState) return "";
+  const attr = uploadState.key ? ` data-upload-card-for="${escapeHtml(uploadState.key)}"` : "";
+  return `
+    <div class="media-upload-inline"${attr} data-phase="${escapeHtml(uploadState.phase)}" data-indeterminate="${String(Boolean(uploadState.indeterminate))}">
+      ${renderMediaUploadRingSvg(uploadState)}
+      <div class="media-upload-inline-meta">
+        <span class="media-upload-inline-title">${escapeHtml(title || "Attachment")}</span>
+        <span class="media-upload-inline-sub">${escapeHtml(uploadState.label)}</span>
+      </div>
+    </div>`;
+}
+
+function uploadMediaWithProgress(blob, fileName, { onStateChange } = {}) {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    let uploadBytesCompleted = false;
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    try {
+      xhr.open("POST", "/api/upload", true);
+      xhr.timeout = 120000;
+      if (state.token) xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
+      if (state.privacyToken) xhr.setRequestHeader("X-Privacy-Token", state.privacyToken);
+
+      onStateChange?.({ phase: "preparing", percent: 0, indeterminate: true, label: "Preparing..." });
+
+      xhr.upload.onprogress = (event) => {
+        if (uploadBytesCompleted) return;
+        if (event.lengthComputable && event.total > 0) {
+          const pct = Math.min(99, Math.max(1, Math.round((event.loaded / event.total) * 100)));
+          onStateChange?.({
+            phase: "uploading",
+            percent: pct,
+            indeterminate: false,
+            label: `Uploading ${pct}%`
+          });
+        } else {
+          onStateChange?.({
+            phase: "uploading",
+            percent: 0,
+            indeterminate: true,
+            label: "Uploading..."
+          });
+        }
+      };
+
+      xhr.upload.onload = () => {
+        uploadBytesCompleted = true;
+        onStateChange?.({
+          phase: "finalizing",
+          percent: 99,
+          indeterminate: true,
+          label: "Upload complete · Finalizing..."
+        });
+      };
+
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch {}
+        if (xhr.status >= 200 && xhr.status < 300 && data.media) {
+          onStateChange?.({
+            phase: "sending",
+            percent: 99,
+            indeterminate: true,
+            label: "Upload complete · Sending..."
+          });
+          finish({ ok: true, media: data.media });
+          return;
+        }
+        const retryable = xhr.status === 0 || xhr.status >= 500 || xhr.status === 429 || xhr.status === 423;
+        finish({
+          ok: false,
+          retryable,
+          status: xhr.status,
+          error: data.error || `Upload failed (${xhr.status || "error"}).`
+        });
+      };
+
+      xhr.onerror = () => {
+        finish({ ok: false, retryable: true, offline: true, error: "Network error during upload" });
+      };
+      xhr.ontimeout = () => {
+        finish({ ok: false, retryable: true, timedOut: true, error: "Upload timed out" });
+      };
+      xhr.onabort = () => {
+        finish({ ok: false, retryable: true, aborted: true, error: "Upload interrupted" });
+      };
+
+      const form = new FormData();
+      form.append("file", blob, fileName || "attachment");
+      xhr.send(form);
+    } catch (error) {
+      finish({ ok: false, retryable: true, offline: true, error: error?.message || "Upload failed" });
+    }
+  });
+}
+
+function renderMedia(media, message = null) {
   if (!media) return "";
   const previewUrl = media.url || (media.pendingMediaId ? offlineMediaPreviewUrls.get(media.pendingMediaId) : "") || "";
   const meta = media.size ? `<small>${escapeHtml(formatFileSize(media.size))}</small>` : "";
+  const uploadState = message ? getMediaUploadDisplayState(message) : null;
   if (!previewUrl) {
+    if (uploadState) {
+      return `
+        <div class="media-card">
+          ${renderMediaUploadInline(uploadState, media.originalName || "Attachment")}
+          ${meta}
+        </div>
+      `;
+    }
     return `
       <div class="media-card">
         <span>${escapeHtml(media.originalName || "Queued attachment (waiting for network)")}</span>
@@ -4856,7 +5192,10 @@ function renderMedia(media) {
   if (media.kind === "image") {
     return `
       <div class="media-card image-card">
-        <img class="message-image" src="${previewUrl}" alt="${escapeHtml(media.originalName)}">
+        <div class="media-visual-wrap">
+          <img class="message-image" src="${previewUrl}" alt="${escapeHtml(media.originalName)}">
+          ${renderMediaUploadOverlay(uploadState)}
+        </div>
         ${media.url ? `<a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName || "Image")}</a>` : `<small>${escapeHtml(media.originalName || "Image")}</small>`}
         ${meta}
       </div>
@@ -4866,6 +5205,7 @@ function renderMedia(media) {
     const mimeType = escapeHtml(mediaSourceMimeType(media, "audio"));
     return `
       <div class="media-card">
+        ${uploadState ? renderMediaUploadInline(uploadState, media.originalName || (media.kind === "voice" ? "Voice message" : "Audio")) : ""}
         <audio controls preload="metadata"><source src="${previewUrl}" type="${mimeType}"></audio>
         ${media.url ? `<a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName)}</a>` : `<small>${escapeHtml(media.originalName || "Audio")}</small>`}
         ${meta}
@@ -4876,8 +5216,19 @@ function renderMedia(media) {
     const mimeType = escapeHtml(mediaSourceMimeType(media, "video"));
     return `
       <div class="media-card">
-        <video class="message-video" controls preload="metadata"><source src="${previewUrl}" type="${mimeType}"></video>
+        <div class="media-visual-wrap">
+          <video class="message-video" controls preload="metadata"><source src="${previewUrl}" type="${mimeType}"></video>
+          ${renderMediaUploadOverlay(uploadState)}
+        </div>
         ${media.url ? `<a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName)}</a>` : `<small>${escapeHtml(media.originalName || "Video")}</small>`}
+        ${meta}
+      </div>
+    `;
+  }
+  if (uploadState) {
+    return `
+      <div class="media-card">
+        ${renderMediaUploadInline(uploadState, media.originalName || "Document")}
         ${meta}
       </div>
     `;
@@ -5363,6 +5714,7 @@ function scheduleConversationRefresh() {
 function applyRealtimeMessage(message) {
   if (!message?.id || !message.conversationId) return;
   if (!message.pending && message.clientMessageId) {
+    clearMediaUploadProgress(message.clientMessageId);
     const outboxMatch = state.offlineOutbox.find((item) => item.clientMessageId === message.clientMessageId);
     if (outboxMatch && !outboxMatch.pendingMediaId) {
       removeFromOfflineOutbox(message.clientMessageId);
@@ -5474,8 +5826,10 @@ function queueMessageForDelivery(payload, { optimistic = true } = {}) {
     queuedAt
   };
   if (!String(queuedMessage.text || "").trim() && !queuedMessage.media && !queuedMessage.pendingMediaId) return;
-  state.offlineOutbox.push(queuedMessage);
-  saveOfflineOutbox();
+  if (!state.offlineOutbox.some((item) => item.clientMessageId === clientMessageId)) {
+    state.offlineOutbox.push(queuedMessage);
+    saveOfflineOutbox();
+  }
   if (optimistic && state.activeConversation?.id === queuedMessage.conversationId) {
     addLocalOutgoingMessage(queuedMessage);
   }
@@ -5491,9 +5845,17 @@ function removeFromOfflineOutbox(clientMessageId) {
   saveOfflineOutbox();
 }
 
-function markOutgoingMessageFailed(clientMessageId) {
+function markOutgoingMessageFailed(clientMessageId, errorText = "") {
   const message = state.messages.find((item) => item.clientMessageId === clientMessageId || item.id === clientMessageId);
   if (!message) return;
+  if (message.media) {
+    setMediaUploadProgress(clientMessageId, {
+      phase: "failed",
+      percent: 0,
+      indeterminate: false,
+      label: errorText ? `Failed: ${errorText}` : "Upload failed · Tap Retry"
+    });
+  }
   message.pending = false;
   message.deliveryFailed = true;
   cacheMessages(message.conversationId);
@@ -5503,10 +5865,25 @@ function markOutgoingMessageFailed(clientMessageId) {
 function retryFailedMessage(idOrClientMessageId) {
   const msg = state.messages.find((item) => item.clientMessageId === idOrClientMessageId || item.id === idOrClientMessageId);
   if (!msg) return;
-  const newClientId = window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  msg.clientMessageId = newClientId;
+  const clientId = msg.clientMessageId || window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  msg.clientMessageId = clientId;
   msg.deliveryFailed = false;
   msg.pending = true;
+  if (msg.media) {
+    const initialPhase = msg.media?.url
+      ? "sending"
+      : (navigator.onLine === false ? "waiting" : "preparing");
+    setMediaUploadProgress(clientId, {
+      phase: initialPhase,
+      percent: initialPhase === "sending" ? 99 : 0,
+      indeterminate: initialPhase !== "waiting",
+      label: initialPhase === "sending"
+        ? "Sending message..."
+        : initialPhase === "waiting"
+          ? "Waiting for internet connection"
+          : "Preparing..."
+    });
+  }
   cacheMessages(msg.conversationId);
   renderMessages({ preserveScroll: true });
   queueMessageForDelivery({
@@ -5516,7 +5893,7 @@ function retryFailedMessage(idOrClientMessageId) {
     pendingMediaId: msg.media?.pendingMediaId || null,
     replyToId: msg.replyTo?.id || null,
     replyToSnapshot: msg.replyTo || null,
-    clientMessageId: newClientId,
+    clientMessageId: clientId,
     localId: msg.id
   }, { optimistic: false });
 }
@@ -5550,39 +5927,58 @@ async function deliverSingleQueuedMessage(payload) {
     clientMessageId: payload.clientMessageId,
     viewSessionId: isConversationVisibleOpen ? (state.activeViewSessionId || "") : ""
   };
+  const cleanupMediaId = payload.pendingMediaId || payload.media?.pendingMediaId || payload.uploadedMediaId || "";
+  if (cleanupMediaId) {
+    payload.uploadedMediaId = cleanupMediaId;
+  }
 
   if (payload.pendingMediaId && !sendPayload.media) {
     const record = await getOfflineMediaRecord(payload.pendingMediaId);
     if (!record?.blob) {
       return { ok: false, retryable: false, error: "Offline attachment is no longer available." };
     }
-    const form = new FormData();
-    form.append("file", record.blob, record.name || "attachment");
-    try {
-      const uploadResponse = await fetch("/api/upload", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${state.token}`,
-          ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
-        },
-        body: form
-      });
-      const uploadData = await uploadResponse.json().catch(() => ({}));
-      if (!uploadResponse.ok) {
-        return {
-          ok: false,
-          retryable: uploadResponse.status >= 500 || uploadResponse.status === 429,
-          error: uploadData.error || "Upload failed."
-        };
+    const uploadResult = await uploadMediaWithProgress(record.blob, record.name || "attachment", {
+      onStateChange: (progressState) => {
+        setMediaUploadProgress(payload.clientMessageId, progressState);
       }
-      sendPayload.media = uploadData.media;
-      payload.media = uploadData.media;
-      delete payload.pendingMediaId;
-      saveOfflineOutbox();
-      deleteOfflineMediaRecord(record.id).catch(() => {});
-    } catch (error) {
-      return { ok: false, retryable: true, offline: true, error: error.message || "Network unavailable" };
+    });
+    if (!uploadResult?.ok || !uploadResult.media) {
+      if (uploadResult?.retryable) {
+        setMediaUploadProgress(payload.clientMessageId, {
+          phase: "waiting",
+          percent: 0,
+          indeterminate: false,
+          label: navigator.onLine === false ? "Waiting for internet connection" : "Connection interrupted · Retrying..."
+        });
+      }
+      return {
+        ok: false,
+        retryable: Boolean(uploadResult?.retryable),
+        offline: Boolean(uploadResult?.offline),
+        status: uploadResult?.status,
+        error: uploadResult?.error || "Upload failed."
+      };
     }
+    sendPayload.media = uploadResult.media;
+    payload.media = {
+      ...uploadResult.media,
+      pendingMediaId: cleanupMediaId
+    };
+    payload.uploadedMediaId = cleanupMediaId;
+    delete payload.pendingMediaId;
+    saveOfflineOutbox();
+    const localMsg = state.messages.find((item) => item.clientMessageId === payload.clientMessageId);
+    if (localMsg) {
+      localMsg.media = payload.media;
+      cacheMessages(localMsg.conversationId);
+    }
+  } else if (sendPayload.media) {
+    setMediaUploadProgress(payload.clientMessageId, {
+      phase: "sending",
+      percent: 99,
+      indeterminate: true,
+      label: "Sending message..."
+    });
   }
 
   const socket = state.socket;
@@ -5602,6 +5998,14 @@ async function deliverSingleQueuedMessage(payload) {
   }
 
   if (navigator.onLine === false) {
+    if (sendPayload.media) {
+      setMediaUploadProgress(payload.clientMessageId, {
+        phase: "waiting",
+        percent: 99,
+        indeterminate: false,
+        label: "Upload complete · Waiting for internet..."
+      });
+    }
     return { ok: false, retryable: true, offline: true };
   }
 
@@ -5622,6 +6026,14 @@ async function deliverSingleQueuedMessage(payload) {
   } catch (error) {
     if (error.offline || error.status >= 500 || error.status === 429 || error.status === 423) {
       if (error.offline || error.status >= 500) markBackendUnreachable();
+      if (sendPayload.media) {
+        setMediaUploadProgress(payload.clientMessageId, {
+          phase: "waiting",
+          percent: 99,
+          indeterminate: false,
+          label: "Waiting to send message..."
+        });
+      }
       return { ok: false, retryable: true, error: error.message, status: error.status };
     }
     return { ok: false, retryable: false, error: error.message || "Message could not be sent." };
@@ -5683,7 +6095,12 @@ async function flushOfflineOutbox({ force = false } = {}) {
 
         if (result?.ok) {
           state.outboxRetryAttempt = 0;
+          const cleanupMediaId = payload.uploadedMediaId || payload.pendingMediaId || payload.media?.pendingMediaId;
+          clearMediaUploadProgress(payload.clientMessageId);
           removeFromOfflineOutbox(payload.clientMessageId);
+          if (cleanupMediaId) {
+            deleteOfflineMediaRecord(cleanupMediaId).catch(() => {});
+          }
           if (result.message) applyRealtimeMessage(result.message);
           if (getPendingOutboxItemsForUser().length === 0) {
             showConnectionRestoredBannerBrief();
@@ -5693,8 +6110,7 @@ async function flushOfflineOutbox({ force = false } = {}) {
 
         if (result?.retryable === false) {
           removeFromOfflineOutbox(payload.clientMessageId);
-          markOutgoingMessageFailed(payload.clientMessageId);
-          if (payload.pendingMediaId) deleteOfflineMediaRecord(payload.pendingMediaId).catch(() => {});
+          markOutgoingMessageFailed(payload.clientMessageId, result.error || "");
           showAppMessage("Message not sent", result.error || "Please check the chat and try again.")
             .catch((error) => console.error("Could not display message delivery error:", error));
           continue;
@@ -6236,114 +6652,45 @@ async function sendMediaFile(file) {
   if (state.activeConversation?.blockedByMe || state.activeConversation?.blockedMe) throw new Error("Unblock this user before sending media.");
   const conversationId = state.activeConversation.id;
   const replyToId = state.replyToMessageId;
-  const queueOfflineMedia = async () => {
-    const clientMessageId = window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const pendingMediaId = clientMessageId;
-    const record = await saveOfflineMediaRecord(pendingMediaId, file);
-    queueMessageForDelivery({
-      conversationId,
-      pendingMediaId,
-      clientMessageId,
-      media: {
-        kind: record.kind,
-        originalName: record.name,
-        mimeType: record.type,
-        size: record.size,
-        pendingMediaId,
-        pendingUpload: true
-      },
-      replyToId
-    });
-    clearReplyComposer();
-  };
-  if (navigator.onLine === false) {
-    await queueOfflineMedia();
-    return;
-  }
-  try {
-    const form = new FormData();
-    form.append("file", file);
-    const response = await fetch("/api/upload", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${state.token}`,
-        ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
-      },
-      body: form
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      if (response.status >= 500) {
-        await queueOfflineMedia();
-        return;
-      }
-      throw new Error(data.error || "Upload failed.");
-    }
-    queueMessageForDelivery({
-      conversationId,
-      media: data.media,
-      replyToId
-    });
-    clearReplyComposer();
-  } catch (error) {
-    if (error.name === "TypeError" || navigator.onLine === false) {
-      await queueOfflineMedia();
-      return;
-    }
-    throw error;
-  }
+  clearReplyComposer();
+  return uploadMediaToConversation(file, conversationId, "", replyToId);
 }
 
-async function uploadMediaToConversation(file, conversationId, text = "") {
-  const queueOfflineMediaUpload = async () => {
-    const clientMessageId = window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const record = await saveOfflineMediaRecord(clientMessageId, file);
-    const pendingMedia = {
-      kind: record.kind,
-      originalName: record.name,
-      mimeType: record.type,
-      size: record.size,
-      pendingMediaId: clientMessageId,
-      pendingUpload: true
-    };
-    queueMessageForDelivery({
-      conversationId,
-      pendingMediaId: clientMessageId,
-      clientMessageId,
-      media: pendingMedia,
-      text
-    });
-    return pendingMedia;
-  };
-  if (navigator.onLine === false) {
-    return queueOfflineMediaUpload();
-  }
+async function uploadMediaToConversation(file, conversationId, text = "", replyToId = null) {
+  const clientMessageId = window.crypto?.randomUUID?.() || `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const pendingMediaId = clientMessageId;
+  const isOffline = navigator.onLine === false || state.deviceOffline;
+  setMediaUploadProgress(clientMessageId, {
+    phase: isOffline ? "waiting" : "preparing",
+    percent: 0,
+    indeterminate: !isOffline,
+    label: isOffline ? "Waiting for internet connection" : "Preparing..."
+  });
+  let record;
   try {
-    const form = new FormData();
-    form.append("file", file);
-    const response = await fetch("/api/upload", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${state.token}`,
-        ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
-      },
-      body: form
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      if (response.status >= 500) {
-        return queueOfflineMediaUpload();
-      }
-      throw new Error(data.error || "Upload failed.");
-    }
-    queueMessageForDelivery({ conversationId, media: data.media, text });
-    return data.media;
+    record = await saveOfflineMediaRecord(pendingMediaId, file);
   } catch (error) {
-    if (error.name === "TypeError" || navigator.onLine === false) {
-      return queueOfflineMediaUpload();
-    }
+    clearMediaUploadProgress(clientMessageId);
     throw error;
   }
+  const pendingMedia = {
+    kind: record.kind,
+    originalName: record.name,
+    mimeType: record.type,
+    size: record.size,
+    pendingMediaId,
+    pendingUpload: true
+  };
+  queueMessageForDelivery({
+    conversationId,
+    pendingMediaId,
+    uploadedMediaId: pendingMediaId,
+    clientMessageId,
+    media: pendingMedia,
+    text,
+    replyToId
+  });
+  return pendingMedia;
 }
 
 async function uploadCallRecording(file, conversationId, callType = "voice") {
@@ -6498,10 +6845,8 @@ async function startVoiceRecording() {
     if (!state.call.active) notifyAndroidPushBridge({ type: "audio_idle" });
     if (cancelled) return;
     try {
-      setUploadStatus("Sending voice message...");
       await sendMediaFile(createRecordingFile(chunks, recorder, "audio"));
-      setUploadStatus("Voice message sent.");
-      setTimeout(() => setUploadStatus(""), 1600);
+      setUploadStatus("");
     } catch (error) {
       setUploadStatus("");
       alert(error.message);
@@ -6675,10 +7020,8 @@ async function startVideoRecording() {
     }
     try {
       const file = createRecordingFile(chunks, recorder, "video");
-      setUploadStatus("Uploading recorded video...");
       await sendMediaFile(file);
-      setUploadStatus("Video sent.");
-      setTimeout(() => setUploadStatus(""), 1600);
+      setUploadStatus("");
     } catch (error) {
       setUploadStatus("");
       alert(error.message);
@@ -7328,11 +7671,36 @@ function showIncomingCall({ conversationId, fromUserId, fromName, callType = "vo
     conversationId,
     senderId: fromUserId || "",
     senderName: fromName || "User",
+    senderAvatar: peer?.avatarUrl || "",
     callType: callType === "video" ? "video" : "voice",
     notificationEnabled: state.user?.notificationEnabled !== false
   });
   persistCallHistory(state.call, "calling");
   armCallRingTimeout();
+}
+
+async function waitForSocketConnected(timeoutMs = 5000) {
+  if (!state.socket) connectSocket();
+  else if (!state.socket.connected) state.socket.connect();
+  if (state.socket?.connected) return state.socket;
+  return new Promise((resolve) => {
+    const socket = state.socket;
+    if (!socket) {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.off("connect", onConnect);
+      resolve(socket);
+    };
+    const onConnect = () => finish();
+    const timer = setTimeout(finish, timeoutMs);
+    socket.on("connect", onConnect);
+  });
 }
 
 async function acceptIncomingCall() {
@@ -7349,12 +7717,14 @@ async function acceptIncomingCall() {
   $("endCallBtn").classList.remove("hidden");
   $("callStatus").textContent = "Connecting...";
   syncCallUiState();
+  const socketReadyPromise = waitForSocketConnected(5000);
   await prepareCall({ conversationId, peerId, incoming: false, type, shouldRecord: false });
+  const socket = await socketReadyPromise;
   state.call.connectedAt = Date.now();
   syncCallDurationTimer();
   syncCallUiState();
   persistCallHistory(state.call, "connected");
-  state.socket.emit("call:accept", { conversationId, targetUserId: peerId });
+  socket?.emit("call:accept", { conversationId, targetUserId: peerId });
 }
 
 function isAndroidNativeApp() {
@@ -7396,6 +7766,8 @@ function notifyAndroidPushBridge(payload) {
 
 function handleNativeCallAction({ conversationId, fromUserId, fromName = "User", callType = "voice", callAction = "" }) {
   if (!conversationId || !fromUserId || !state.user) return;
+  if (!state.socket) connectSocket();
+  else if (!state.socket.connected) state.socket.connect();
   if (callAction === "decline") {
     if (state.call.active && state.call.conversationId === conversationId) {
       state.socket?.emit("call:reject", { conversationId, targetUserId: fromUserId });
@@ -7418,7 +7790,10 @@ function handleNativeCallAction({ conversationId, fromUserId, fromName = "User",
     showIncomingCall({ conversationId, fromUserId, fromName, callType });
   }
   if (callAction === "accept") {
-    acceptIncomingCall().catch(() => {});
+    acceptIncomingCall().catch((error) => {
+      endCall(true);
+      if (error?.message) alert(error.message);
+    });
   }
 }
 
@@ -9591,14 +9966,11 @@ $("fileInput").addEventListener("change", async (event) => {
   if (!state.activeConversation || !event.target.files.length) return;
   const files = Array.from(event.target.files);
   $("attachBtn").disabled = true;
-  $("messageForm").classList.add("uploading");
   try {
-    for (const [index, file] of files.entries()) {
-      setUploadStatus(`Uploading ${index + 1}/${files.length}: ${file.name}`);
+    for (const file of files) {
       await sendMediaFile(file);
     }
-    setUploadStatus("Media sent.");
-    setTimeout(() => setUploadStatus(""), 1600);
+    setUploadStatus("");
   } catch (error) {
     setUploadStatus("");
     alert(error.message);
@@ -10450,8 +10822,15 @@ $("messages").addEventListener("click", async (event) => {
   const id = button.dataset.deleteForMe;
   const targetMessage = state.messages.find((message) => message.id === id);
   if (targetMessage?.pending || targetMessage?.deliveryFailed || String(id).startsWith("pending-")) {
-    if (targetMessage?.clientMessageId) removeFromOfflineOutbox(targetMessage.clientMessageId);
-    if (targetMessage?.media?.pendingMediaId) deleteOfflineMediaRecord(targetMessage.media.pendingMediaId).catch(() => {});
+    const outboxMatch = targetMessage?.clientMessageId
+      ? state.offlineOutbox.find((item) => item.clientMessageId === targetMessage.clientMessageId)
+      : null;
+    const mediaRecordId = targetMessage?.media?.pendingMediaId || outboxMatch?.pendingMediaId || outboxMatch?.uploadedMediaId;
+    if (targetMessage?.clientMessageId) {
+      clearMediaUploadProgress(targetMessage.clientMessageId);
+      removeFromOfflineOutbox(targetMessage.clientMessageId);
+    }
+    if (mediaRecordId) deleteOfflineMediaRecord(mediaRecordId).catch(() => {});
     state.messages = state.messages.filter((message) => message.id !== id);
     state.reactionPickerMessageId = null;
     state.deleteOptionsMessageId = null;

@@ -78,6 +78,12 @@ const SIGNUP_MODE_GOOGLE_AND_OTP = "google_and_otp";
 const LEGACY_DEFAULT_ADMIN_LOGIN = "6388391842";
 const LEGACY_DEFAULT_ADMIN_PASSWORD = "123456";
 const MIGRATED_DEFAULT_ADMIN_PASSWORD = "1234546";
+const CI_BUILD_WEBHOOK_SECRET = String(process.env.CI_BUILD_WEBHOOK_SECRET || "").trim();
+const EXPECTED_ANDROID_APP_ID = "com.calculator.app";
+const PRODUCTION_ANDROID_CERT_SHA256 = "807b4f7198e088aa30d3ab22286bcb0b810ba84427035c86f5dc179be34c362d";
+const ALLOWED_GITHUB_RELEASE_PREFIX = "https://github.com/yadavabhinav551-sketch/Metagram/releases/download/";
+const ALLOWED_RENDER_UPDATE_PREFIX = "https://metagram-wfbe.onrender.com/";
+const MAX_REGISTERED_APP_BUILDS = 50;
 const DEFAULT_ANIMATIONS = Object.freeze({
   enabled: true,
   ambient: true,
@@ -89,6 +95,199 @@ const hiddenSecretRecoveryCodes = new Map();
 const hiddenSecretRecoveryRequests = new Map();
 const HIDDEN_SECRET_OTP_TTL_MS = 10 * 60 * 1000;
 const HIDDEN_SECRET_OTP_REQUEST_INTERVAL_MS = 60 * 1000;
+
+function normalizeSha256Hex(value) {
+  const clean = String(value || "").replace(/[:\s]/g, "").trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(clean) ? clean : "";
+}
+
+function isSafeArtifactSegment(value) {
+  const segment = String(value || "").trim();
+  return Boolean(segment) && !segment.includes("/") && !segment.includes("\\") && !segment.includes("..") && !/\s/.test(segment);
+}
+
+function isAllowedAndroidReleaseUrl(rawUrl, expectedExtension = "") {
+  try {
+    const raw = String(rawUrl || "").trim();
+    if (!raw || /\s/.test(raw)) return false;
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false;
+    const normalized = parsed.toString();
+    const allowedPrefix = normalized.startsWith(ALLOWED_GITHUB_RELEASE_PREFIX)
+      || normalized.startsWith(ALLOWED_RENDER_UPDATE_PREFIX);
+    if (!allowedPrefix) return false;
+    if (parsed.pathname.includes("..")) return false;
+    if (expectedExtension && !parsed.pathname.toLowerCase().endsWith(expectedExtension)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeAppBuildRecord(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const applicationId = String(raw.applicationId || "").trim();
+  const versionCode = Number(raw.versionCode);
+  const versionName = String(raw.versionName || "").trim().slice(0, 64);
+  const apkFileName = String(raw.apkFileName || "").trim();
+  const tagName = String(raw.tagName || "").trim();
+  const apkSha256 = normalizeSha256Hex(raw.apkSha256);
+  const signingCertSha256 = normalizeSha256Hex(raw.signingCertSha256);
+  if (
+    applicationId !== EXPECTED_ANDROID_APP_ID
+    || !Number.isInteger(versionCode)
+    || versionCode <= 0
+    || !versionName
+    || !isSafeArtifactSegment(apkFileName)
+    || !apkFileName.toLowerCase().endsWith(".apk")
+    || !isSafeArtifactSegment(tagName)
+    || !apkSha256
+    || signingCertSha256 !== PRODUCTION_ANDROID_CERT_SHA256
+  ) {
+    return null;
+  }
+  const constructedApkUrl = `${ALLOWED_GITHUB_RELEASE_PREFIX}${encodeURIComponent(tagName)}/${encodeURIComponent(apkFileName)}`;
+  const apkUrl = raw.apkUrl ? String(raw.apkUrl).trim() : constructedApkUrl;
+  if (!isAllowedAndroidReleaseUrl(apkUrl, ".apk")) return null;
+
+  const aabFileName = isSafeArtifactSegment(raw.aabFileName) && String(raw.aabFileName).toLowerCase().endsWith(".aab")
+    ? String(raw.aabFileName).trim()
+    : "";
+  const constructedAabUrl = aabFileName
+    ? `${ALLOWED_GITHUB_RELEASE_PREFIX}${encodeURIComponent(tagName)}/${encodeURIComponent(aabFileName)}`
+    : "";
+  const aabUrlCandidate = raw.aabUrl ? String(raw.aabUrl).trim() : constructedAabUrl;
+  const aabUrl = aabUrlCandidate && isAllowedAndroidReleaseUrl(aabUrlCandidate, ".aab") ? aabUrlCandidate : "";
+  const aabSha256 = normalizeSha256Hex(raw.aabSha256);
+  const shortSha = String(raw.shortSha || raw.commitSha || "").trim().slice(0, 12);
+  const runId = String(raw.runId || "").trim().slice(0, 40);
+  const buildId = String(raw.buildId || `b${versionCode}-${(runId || shortSha || "ci").replace(/[^a-zA-Z0-9_-]/g, "")}`).trim().slice(0, 80);
+
+  return {
+    buildId,
+    applicationId,
+    versionCode,
+    versionName,
+    branch: String(raw.branch || "main").trim().slice(0, 64),
+    commitSha: String(raw.commitSha || "").trim().slice(0, 64),
+    shortSha,
+    runId,
+    runNumber: Number.isInteger(Number(raw.runNumber)) && Number(raw.runNumber) > 0 ? Number(raw.runNumber) : null,
+    tagName,
+    builtAt: raw.builtAt ? new Date(raw.builtAt).toISOString() : new Date().toISOString(),
+    registeredAt: raw.registeredAt ? new Date(raw.registeredAt).toISOString() : new Date().toISOString(),
+    apkFileName,
+    apkUrl,
+    apkSha256,
+    apkSizeBytes: Number.isFinite(Number(raw.apkSizeBytes)) && Number(raw.apkSizeBytes) > 0 ? Number(raw.apkSizeBytes) : 0,
+    aabFileName,
+    aabUrl,
+    aabSha256,
+    aabSizeBytes: Number.isFinite(Number(raw.aabSizeBytes)) && Number(raw.aabSizeBytes) > 0 ? Number(raw.aabSizeBytes) : 0,
+    signingCertSha256,
+    googlePlayPublishingEnabled: false,
+    releaseNotes: String(raw.releaseNotes || "").trim().slice(0, 400)
+  };
+}
+
+function normalizeActiveAppRelease(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const versionCode = Number(raw.versionCode);
+  const versionName = String(raw.versionName || "").trim().slice(0, 64);
+  const apkSha256 = normalizeSha256Hex(raw.apkSha256);
+  const signingCertSha256 = normalizeSha256Hex(raw.signingCertSha256);
+  const apkUrl = String(raw.apkUrl || "").trim();
+  if (
+    !Number.isInteger(versionCode)
+    || versionCode <= 0
+    || !versionName
+    || !apkSha256
+    || signingCertSha256 !== PRODUCTION_ANDROID_CERT_SHA256
+    || !isAllowedAndroidReleaseUrl(apkUrl, ".apk")
+  ) {
+    return null;
+  }
+  return {
+    enabled: raw.enabled !== false,
+    buildId: String(raw.buildId || "").trim().slice(0, 80),
+    versionCode,
+    versionName,
+    mode: raw.mode === "mandatory" ? "mandatory" : "optional",
+    notes: String(raw.notes || "").trim().slice(0, 400),
+    apkFileName: String(raw.apkFileName || "").trim().slice(0, 120),
+    apkUrl,
+    apkSha256,
+    apkSizeBytes: Number.isFinite(Number(raw.apkSizeBytes)) && Number(raw.apkSizeBytes) > 0 ? Number(raw.apkSizeBytes) : 0,
+    signingCertSha256,
+    tagName: String(raw.tagName || "").trim().slice(0, 80),
+    releasedAt: raw.releasedAt ? new Date(raw.releasedAt).toISOString() : new Date().toISOString(),
+    releasedBy: String(raw.releasedBy || "admin").trim().slice(0, 40)
+  };
+}
+
+function normalizeAppUpdateManager(raw = {}) {
+  const deduped = new Map();
+  for (const item of Array.isArray(raw?.builds) ? raw.builds : []) {
+    const normalized = normalizeAppBuildRecord(item);
+    if (normalized) deduped.set(normalized.buildId, normalized);
+  }
+  const builds = Array.from(deduped.values())
+    .sort((a, b) => (b.versionCode - a.versionCode) || (new Date(b.builtAt) - new Date(a.builtAt)))
+    .slice(0, MAX_REGISTERED_APP_BUILDS);
+  return {
+    autoRelease: Boolean(raw?.autoRelease),
+    defaultMode: raw?.defaultMode === "mandatory" ? "mandatory" : "optional",
+    googlePlayPublishingEnabled: false,
+    builds,
+    activeRelease: normalizeActiveAppRelease(raw?.activeRelease)
+  };
+}
+
+function buildPublicAppUpdateManifest(appUpdateManager) {
+  const manager = normalizeAppUpdateManager(appUpdateManager);
+  const active = manager.activeRelease;
+  if (!active || !active.enabled) {
+    return {
+      enabled: false,
+      applicationId: EXPECTED_ANDROID_APP_ID,
+      googlePlayEnabled: false
+    };
+  }
+  return {
+    enabled: true,
+    applicationId: EXPECTED_ANDROID_APP_ID,
+    buildId: active.buildId,
+    versionCode: active.versionCode,
+    versionName: active.versionName,
+    mode: active.mode,
+    notes: active.notes,
+    apkFileName: active.apkFileName,
+    apkUrl: active.apkUrl,
+    apkSha256: active.apkSha256,
+    apkSizeBytes: active.apkSizeBytes,
+    signingCertSha256: active.signingCertSha256,
+    tagName: active.tagName,
+    releasedAt: active.releasedAt,
+    googlePlayEnabled: false
+  };
+}
+
+function verifyCiBuildWebhookAuth(req) {
+  if (!CI_BUILD_WEBHOOK_SECRET) {
+    return { ok: false, status: 503, error: "CI build webhook secret is not configured on the server." };
+  }
+  const authHeader = String(req.headers.authorization || "");
+  if (!authHeader.startsWith("Bearer ")) {
+    return { ok: false, status: 401, error: "Missing Bearer authorization token." };
+  }
+  const provided = authHeader.slice(7).trim();
+  const expectedBuf = Buffer.from(CI_BUILD_WEBHOOK_SECRET, "utf8");
+  const providedBuf = Buffer.from(provided, "utf8");
+  if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+    return { ok: false, status: 403, error: "Invalid CI build webhook token." };
+  }
+  return { ok: true };
+}
 
 function normalizeAnimationSettings(settings = {}) {
   return Object.fromEntries(
@@ -383,6 +582,13 @@ const defaultDb = {
       version: 1,
       message: "Please update the app to continue.",
       updatedAt: null
+    },
+    appUpdateManager: {
+      autoRelease: false,
+      defaultMode: "optional",
+      googlePlayPublishingEnabled: false,
+      builds: [],
+      activeRelease: null
     }
   }
 };
@@ -401,7 +607,8 @@ function normalizeDb(raw = {}) {
     updateNotify: {
       ...defaultDb.admin.updateNotify,
       ...((raw.admin || {}).updateNotify || {})
-    }
+    },
+    appUpdateManager: normalizeAppUpdateManager(raw.admin?.appUpdateManager)
   };
   return {
     users: (raw.users || []).map((user) => ({
@@ -2037,6 +2244,11 @@ app.get("/api/app-config", (_req, res) => {
       updatedAt: updateNotify.updatedAt || null
     }
   });
+});
+
+app.get("/api/app-update/manifest", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json(buildPublicAppUpdateManifest(db.admin.appUpdateManager));
 });
 
 app.get(ADMIN_ENTRY, (_req, res) => {
@@ -5537,6 +5749,173 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
       }
     }
   });
+});
+
+function buildAdminAppUpdatesResponse() {
+  const manager = normalizeAppUpdateManager(db.admin.appUpdateManager);
+  db.admin.appUpdateManager = manager;
+  return {
+    settings: {
+      autoRelease: manager.autoRelease,
+      defaultMode: manager.defaultMode,
+      googlePlayPublishingEnabled: false,
+      ciWebhookConfigured: Boolean(CI_BUILD_WEBHOOK_SECRET)
+    },
+    activeRelease: manager.activeRelease,
+    builds: manager.builds
+  };
+}
+
+app.post("/api/ci/app-builds", async (req, res) => {
+  const auth = verifyCiBuildWebhookAuth(req);
+  if (!auth.ok) {
+    return res.status(auth.status).json({ error: auth.error });
+  }
+  const normalizedBuild = normalizeAppBuildRecord(req.body);
+  if (!normalizedBuild) {
+    return res.status(400).json({
+      error: "Invalid signed Android build metadata. Expected com.calculator.app, positive versionCode, valid SHA-256 checksums, allowed GitHub Release URL, and verified production signing certificate."
+    });
+  }
+
+  const manager = normalizeAppUpdateManager(db.admin.appUpdateManager);
+  const nextBuilds = [
+    normalizedBuild,
+    ...manager.builds.filter((item) => item.buildId !== normalizedBuild.buildId)
+  ]
+    .sort((a, b) => (b.versionCode - a.versionCode) || (new Date(b.builtAt) - new Date(a.builtAt)))
+    .slice(0, MAX_REGISTERED_APP_BUILDS);
+  manager.builds = nextBuilds;
+
+  let autoReleased = false;
+  if (manager.autoRelease) {
+    const currentVersion = manager.activeRelease?.enabled ? Number(manager.activeRelease.versionCode || 0) : 0;
+    if (normalizedBuild.versionCode > currentVersion) {
+      manager.activeRelease = normalizeActiveAppRelease({
+        enabled: true,
+        buildId: normalizedBuild.buildId,
+        versionCode: normalizedBuild.versionCode,
+        versionName: normalizedBuild.versionName,
+        mode: manager.defaultMode,
+        notes: normalizedBuild.releaseNotes || "",
+        apkFileName: normalizedBuild.apkFileName,
+        apkUrl: normalizedBuild.apkUrl,
+        apkSha256: normalizedBuild.apkSha256,
+        apkSizeBytes: normalizedBuild.apkSizeBytes,
+        signingCertSha256: normalizedBuild.signingCertSha256,
+        tagName: normalizedBuild.tagName,
+        releasedAt: new Date().toISOString(),
+        releasedBy: "auto-release"
+      });
+      autoReleased = Boolean(manager.activeRelease);
+    }
+  }
+
+  db.admin.appUpdateManager = manager;
+  db.admin.updatedAt = new Date().toISOString();
+  await saveDbAndWait();
+
+  const payload = buildAdminAppUpdatesResponse();
+  io.to("admins").emit("admin:app-builds-updated", payload);
+  if (autoReleased) {
+    io.emit("app:native-update", buildPublicAppUpdateManifest(manager));
+  }
+
+  res.status(201).json({
+    ok: true,
+    build: normalizedBuild,
+    autoReleased,
+    ...payload
+  });
+});
+
+app.get("/api/admin/app-updates", authAdmin, (_req, res) => {
+  res.json(buildAdminAppUpdatesResponse());
+});
+
+app.patch("/api/admin/app-updates/settings", authAdmin, async (req, res) => {
+  const manager = normalizeAppUpdateManager(db.admin.appUpdateManager);
+  if (req.body.autoRelease !== undefined) {
+    if (typeof req.body.autoRelease !== "boolean") {
+      return res.status(400).json({ error: "autoRelease must be a boolean." });
+    }
+    manager.autoRelease = req.body.autoRelease;
+  }
+  if (req.body.defaultMode !== undefined) {
+    if (!["optional", "mandatory"].includes(req.body.defaultMode)) {
+      return res.status(400).json({ error: "defaultMode must be 'optional' or 'mandatory'." });
+    }
+    manager.defaultMode = req.body.defaultMode;
+  }
+  db.admin.appUpdateManager = manager;
+  db.admin.updatedAt = new Date().toISOString();
+  await saveDbAndWait();
+  const payload = buildAdminAppUpdatesResponse();
+  io.to("admins").emit("admin:app-builds-updated", payload);
+  res.json({ ok: true, ...payload });
+});
+
+app.post("/api/admin/app-updates/release", authAdmin, async (req, res) => {
+  const buildId = String(req.body.buildId || "").trim();
+  const mode = req.body.mode === "mandatory" ? "mandatory" : (req.body.mode === "optional" ? "optional" : "");
+  if (!buildId) {
+    return res.status(400).json({ error: "buildId is required." });
+  }
+  if (!mode) {
+    return res.status(400).json({ error: "mode must be 'optional' or 'mandatory'." });
+  }
+  const manager = normalizeAppUpdateManager(db.admin.appUpdateManager);
+  const build = manager.builds.find((item) => item.buildId === buildId);
+  if (!build) {
+    return res.status(404).json({ error: "Build not found in registered CI builds." });
+  }
+  const notes = req.body.notes !== undefined
+    ? String(req.body.notes || "").trim().slice(0, 400)
+    : (build.releaseNotes || "");
+  const activeRelease = normalizeActiveAppRelease({
+    enabled: true,
+    buildId: build.buildId,
+    versionCode: build.versionCode,
+    versionName: build.versionName,
+    mode,
+    notes,
+    apkFileName: build.apkFileName,
+    apkUrl: build.apkUrl,
+    apkSha256: build.apkSha256,
+    apkSizeBytes: build.apkSizeBytes,
+    signingCertSha256: build.signingCertSha256,
+    tagName: build.tagName,
+    releasedAt: new Date().toISOString(),
+    releasedBy: "admin"
+  });
+  if (!activeRelease) {
+    return res.status(400).json({ error: "Selected build failed release integrity checks." });
+  }
+  manager.activeRelease = activeRelease;
+  db.admin.appUpdateManager = manager;
+  db.admin.updatedAt = new Date().toISOString();
+  await saveDbAndWait();
+  const payload = buildAdminAppUpdatesResponse();
+  io.to("admins").emit("admin:app-builds-updated", payload);
+  io.emit("app:native-update", buildPublicAppUpdateManifest(manager));
+  res.json({ ok: true, ...payload });
+});
+
+app.post("/api/admin/app-updates/disable", authAdmin, async (_req, res) => {
+  const manager = normalizeAppUpdateManager(db.admin.appUpdateManager);
+  if (manager.activeRelease) {
+    manager.activeRelease = {
+      ...manager.activeRelease,
+      enabled: false
+    };
+  }
+  db.admin.appUpdateManager = manager;
+  db.admin.updatedAt = new Date().toISOString();
+  await saveDbAndWait();
+  const payload = buildAdminAppUpdatesResponse();
+  io.to("admins").emit("admin:app-builds-updated", payload);
+  io.emit("app:native-update", buildPublicAppUpdateManifest(manager));
+  res.json({ ok: true, ...payload });
 });
 
 app.patch("/api/admin/users/:id", authAdmin, async (req, res) => {

@@ -3,6 +3,9 @@
     <cache-path
         name="camera_captures"
         path="captures/" />
+    <cache-path
+        name="app_updates"
+        path="updates/" />
     <external-files-path
         name="external_downloads"
         path="Download/" />

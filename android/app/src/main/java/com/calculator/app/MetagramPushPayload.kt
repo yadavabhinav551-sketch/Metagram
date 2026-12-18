@@ -30,7 +30,8 @@ data class MetagramPushPayload(
     val body: String,
     val callType: String,
     val callStatus: String,
-    val timestampMillis: Long
+    val timestampMillis: Long,
+    val senderAvatar: String = ""
 ) {
     val isVideoCall: Boolean
         get() = callType.equals("video", ignoreCase = true)
@@ -79,6 +80,8 @@ data class MetagramPushPayload(
                 }
             }
             val timestampMillis = data["timestamp"]?.toLongOrNull() ?: System.currentTimeMillis()
+            val senderAvatar = data["senderAvatar"]?.trim().orEmpty()
+                .ifBlank { data["avatarUrl"]?.trim().orEmpty() }
             return MetagramPushPayload(
                 type = type,
                 conversationId = data["conversationId"]?.trim().orEmpty(),
@@ -90,7 +93,8 @@ data class MetagramPushPayload(
                 body = body,
                 callType = if (data["callType"].equals("video", ignoreCase = true)) "video" else "voice",
                 callStatus = data["callStatus"]?.trim()?.lowercase().orEmpty(),
-                timestampMillis = timestampMillis
+                timestampMillis = timestampMillis,
+                senderAvatar = senderAvatar
             )
         }
 

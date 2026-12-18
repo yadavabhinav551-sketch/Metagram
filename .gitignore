@@ -5,3 +5,16 @@ uploads/
 .server-smoke.*
 .smoke-data/
 .smoke-uploads/
+
+# Android signing, keystores, and credentials (never commit or push)
+keystore.properties
+android/keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pepk
+google-services.json
+android/app/google-services.json
+play-service-account.json
+*-service-account*.json

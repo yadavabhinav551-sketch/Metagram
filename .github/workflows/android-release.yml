@@ -1,0 +1,303 @@
+name: Android Release Build
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Optional versionName override (defaults to 1.0.<run_number>)"
+        required: false
+        type: string
+      release_notes:
+        description: "Optional release notes"
+        required: false
+        type: string
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-release:
+    name: Build & Verify Signed APK/AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-root-directory: android
+
+      - name: Compute monotonic version metadata
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "${GITHUB_RUN_NUMBER:-}" =~ ^[0-9]+$ ]] || [ "${GITHUB_RUN_NUMBER}" -le 0 ]; then
+            echo "::error::Invalid GITHUB_RUN_NUMBER='${GITHUB_RUN_NUMBER:-}'."
+            exit 1
+          fi
+          # Keep versionCode strictly > 1 (initial manual APK used versionCode=1).
+          VERSION_CODE=$((1 + GITHUB_RUN_NUMBER))
+          INPUT_VERSION_NAME="${{ inputs.version_name }}"
+          INPUT_VERSION_NAME="$(printf '%s' "$INPUT_VERSION_NAME" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -n "$INPUT_VERSION_NAME" ]; then
+            VERSION_NAME="$INPUT_VERSION_NAME"
+          else
+            VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          fi
+          if [ -z "$VERSION_NAME" ] || [ "$VERSION_CODE" -le 1 ]; then
+            echo "::error::Invalid computed version metadata (versionCode=$VERSION_CODE, versionName=$VERSION_NAME)."
+            exit 1
+          fi
+          SHORT_SHA="$(git rev-parse --short=8 HEAD)"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          TAG_NAME="android-v${VERSION_NAME}-b${VERSION_CODE}"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "built_at=${BUILT_AT}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Verify required release signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          missing=0
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required repository secret: ${var}"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Aborting release build. Unsigned APKs/AABs will never be published."
+            exit 1
+          fi
+
+      - name: Prepare ephemeral signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP}/metagram-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
+
+      - name: Build signed Release APK and AAB
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/metagram-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease bundleRelease \
+            -PmetagramVersionCode="${{ steps.version.outputs.version_code }}" \
+            -PmetagramVersionName="${{ steps.version.outputs.version_name }}" \
+            -PrequireReleaseSigning=true \
+            -PrequireCiVersioning=true \
+            --no-daemon
+
+      - name: Verify APK & AAB signatures and generate build metadata
+        id: artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_CERT_SHA256="807b4f7198e088aa30d3ab22286bcb0b810ba84427035c86f5dc179be34c362d"
+          OUT_DIR="${RUNNER_TEMP}/release-artifacts"
+          mkdir -p "$OUT_DIR"
+
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          AAB_SRC="android/app/build/outputs/bundle/release/app-release.aab"
+
+          if [ ! -f "$APK_SRC" ]; then
+            echo "::error::Expected signed APK not found at $APK_SRC"
+            exit 1
+          fi
+          if [ ! -f "$AAB_SRC" ]; then
+            echo "::error::Expected signed AAB not found at $AAB_SRC"
+            exit 1
+          fi
+
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
+
+          VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_SRC")"
+          echo "$VERIFY_OUT"
+          if printf '%s\n' "$VERIFY_OUT" | grep -q "CN=Android Debug"; then
+            echo "::error::Release APK appears to be signed with Android Debug certificate!"
+            exit 1
+          fi
+          CERT_SHA256="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/.*Signer #1 certificate SHA-256 digest:[[:space:]]*\([0-9a-fA-F:]*\).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$CERT_SHA256" ] || [ "$CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::Release APK signing certificate SHA-256 ($CERT_SHA256) does not match expected production certificate ($EXPECTED_CERT_SHA256)."
+            exit 1
+          fi
+
+          AAB_VERIFY_OUT="$(jarsigner -verify -verbose "$AAB_SRC")"
+          printf '%s\n' "$AAB_VERIFY_OUT" | tail -n 10
+          if ! printf '%s\n' "$AAB_VERIFY_OUT" | grep -q "jar verified."; then
+            echo "::error::Release AAB signature verification failed ('jar verified.' not found)."
+            exit 1
+          fi
+
+          AAB_CERT_OUT="$(keytool -printcert -jarfile "$AAB_SRC")"
+          echo "$AAB_CERT_OUT"
+          if printf '%s\n' "$AAB_CERT_OUT" | grep -q "CN=Android Debug"; then
+            echo "::error::Release AAB appears to be signed with Android Debug certificate!"
+            exit 1
+          fi
+          AAB_CERT_SHA256="$(printf '%s\n' "$AAB_CERT_OUT" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*\([0-9A-Fa-f:]*\).*/\1/p' | head -n 1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$AAB_CERT_SHA256" ] || [ "$AAB_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::Release AAB signing certificate SHA-256 ($AAB_CERT_SHA256) does not match expected production certificate ($EXPECTED_CERT_SHA256)."
+            exit 1
+          fi
+
+          VERSION_CODE="${{ steps.version.outputs.version_code }}"
+          VERSION_NAME="${{ steps.version.outputs.version_name }}"
+          APK_NAME="Metagram-v${VERSION_NAME}-b${VERSION_CODE}.apk"
+          AAB_NAME="Metagram-v${VERSION_NAME}-b${VERSION_CODE}.aab"
+
+          cp "$APK_SRC" "${OUT_DIR}/${APK_NAME}"
+          cp "$AAB_SRC" "${OUT_DIR}/${AAB_NAME}"
+
+          APK_SHA256="$(sha256sum "${OUT_DIR}/${APK_NAME}" | awk '{print $1}')"
+          AAB_SHA256="$(sha256sum "${OUT_DIR}/${AAB_NAME}" | awk '{print $1}')"
+          APK_SIZE="$(wc -c < "${OUT_DIR}/${APK_NAME}")"
+          AAB_SIZE="$(wc -c < "${OUT_DIR}/${AAB_NAME}")"
+
+          (
+            cd "$OUT_DIR"
+            sha256sum "$APK_NAME" "$AAB_NAME" > checksums.sha256
+          )
+
+          TAG_NAME="${{ steps.version.outputs.tag_name }}"
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/${APK_NAME}"
+          AAB_URL="https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/${AAB_NAME}"
+
+          VERSION_CODE="$VERSION_CODE" \
+          VERSION_NAME="$VERSION_NAME" \
+          BRANCH_NAME="${{ github.ref_name }}" \
+          COMMIT_SHA="${{ github.sha }}" \
+          SHORT_SHA="${{ steps.version.outputs.short_sha }}" \
+          RUN_ID="${{ github.run_id }}" \
+          RUN_NUMBER="$GITHUB_RUN_NUMBER" \
+          TAG_NAME="$TAG_NAME" \
+          BUILT_AT="${{ steps.version.outputs.built_at }}" \
+          APK_NAME="$APK_NAME" \
+          APK_URL="$APK_URL" \
+          APK_SHA256="$APK_SHA256" \
+          APK_SIZE="$APK_SIZE" \
+          AAB_NAME="$AAB_NAME" \
+          AAB_URL="$AAB_URL" \
+          AAB_SHA256="$AAB_SHA256" \
+          AAB_SIZE="$AAB_SIZE" \
+          CERT_SHA256="$CERT_SHA256" \
+          RELEASE_NOTES="${{ inputs.release_notes }}" \
+          OUT_DIR="$OUT_DIR" \
+          python3 -c '
+          import json, os
+          payload = {
+              "applicationId": "com.calculator.app",
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION_NAME"],
+              "branch": os.environ["BRANCH_NAME"],
+              "commitSha": os.environ["COMMIT_SHA"],
+              "shortSha": os.environ["SHORT_SHA"],
+              "runId": os.environ["RUN_ID"],
+              "runNumber": int(os.environ["RUN_NUMBER"]),
+              "tagName": os.environ["TAG_NAME"],
+              "builtAt": os.environ["BUILT_AT"],
+              "apkFileName": os.environ["APK_NAME"],
+              "apkUrl": os.environ["APK_URL"],
+              "apkSha256": os.environ["APK_SHA256"],
+              "apkSizeBytes": int(os.environ["APK_SIZE"]),
+              "aabFileName": os.environ["AAB_NAME"],
+              "aabUrl": os.environ["AAB_URL"],
+              "aabSha256": os.environ["AAB_SHA256"],
+              "aabSizeBytes": int(os.environ["AAB_SIZE"]),
+              "signingCertSha256": os.environ["CERT_SHA256"],
+              "googlePlayPublishingEnabled": False,
+              "releaseNotes": os.environ.get("RELEASE_NOTES", "").strip()[:400],
+          }
+          with open(os.path.join(os.environ["OUT_DIR"], "build-metadata.json"), "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, indent=2)
+          '
+
+          echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "aab_name=${AAB_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish immutable GitHub Release (artifacts only, not app update rollout)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: Metagram Android v${{ steps.version.outputs.version_name }} (build ${{ steps.version.outputs.version_code }})
+          body: |
+            Automated signed Android build from `${{ github.ref_name }}` (`${{ steps.version.outputs.short_sha }}`).
+            - `versionCode`: `${{ steps.version.outputs.version_code }}`
+            - `versionName`: `${{ steps.version.outputs.version_name }}`
+            - Google Play publishing: Disabled
+            ${{ inputs.release_notes }}
+          files: |
+            ${{ steps.artifacts.outputs.out_dir }}/${{ steps.artifacts.outputs.apk_name }}
+            ${{ steps.artifacts.outputs.out_dir }}/${{ steps.artifacts.outputs.aab_name }}
+            ${{ steps.artifacts.outputs.out_dir }}/checksums.sha256
+            ${{ steps.artifacts.outputs.out_dir }}/build-metadata.json
+
+      # Google Play publishing is intentionally disabled until the app is created on Play Console.
+      - name: Register build with Metagram backend
+        if: vars.ENABLE_BACKEND_BUILD_WEBHOOK != 'false' && secrets.CI_BUILD_WEBHOOK_SECRET != ''
+        env:
+          WEBHOOK_URL: ${{ secrets.CI_BUILD_WEBHOOK_URL || 'https://metagram-wfbe.onrender.com/api/ci/app-builds' }}
+          WEBHOOK_SECRET: ${{ secrets.CI_BUILD_WEBHOOK_SECRET }}
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --max-time 25 \
+            -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${WEBHOOK_SECRET}" \
+            --data-binary "@${{ steps.artifacts.outputs.out_dir }}/build-metadata.json"
+
+      - name: Clean up ephemeral signing files
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/metagram-release.jks" \
+                "android/keystore.properties"
