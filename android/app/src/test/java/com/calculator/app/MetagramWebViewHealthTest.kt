@@ -1,5 +1,6 @@
 package com.calculator.app
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -184,5 +185,59 @@ class MetagramWebViewHealthTest {
                 maxAttempts = 2
             )
         )
+    }
+
+    @Test
+    fun `detects admin vault urls and transient retry policy`() {
+        assertTrue(MetagramWebViewHealth.isAdminPath("/vault-6388391842"))
+        assertFalse(MetagramWebViewHealth.isAdminPath("/admin"))
+        assertTrue(MetagramWebViewHealth.isAdminUrl("https://metagram-wfbe.onrender.com/vault-6388391842"))
+        assertFalse(MetagramWebViewHealth.isAdminUrl("https://metagram-wfbe.onrender.com/"))
+        assertFalse(MetagramWebViewHealth.isAdminUrl("https://evil.example.com/vault-6388391842"))
+
+        assertTrue(MetagramWebViewHealth.isTransientAdminHttpStatus(408))
+        assertTrue(MetagramWebViewHealth.isTransientAdminHttpStatus(429))
+        assertTrue(MetagramWebViewHealth.isTransientAdminHttpStatus(502))
+        assertTrue(MetagramWebViewHealth.isTransientAdminHttpStatus(503))
+        assertFalse(MetagramWebViewHealth.isTransientAdminHttpStatus(401))
+        assertFalse(MetagramWebViewHealth.isTransientAdminHttpStatus(403))
+
+        assertTrue(
+            MetagramWebViewHealth.shouldAutoRetryAdminLoad(
+                url = "https://metagram-wfbe.onrender.com/vault-6388391842",
+                isOnline = true,
+                attempts = 0,
+                maxAttempts = 4
+            )
+        )
+        assertFalse(
+            MetagramWebViewHealth.shouldAutoRetryAdminLoad(
+                url = "https://metagram-wfbe.onrender.com/vault-6388391842",
+                isOnline = false,
+                attempts = 0,
+                maxAttempts = 4
+            )
+        )
+        assertFalse(
+            MetagramWebViewHealth.shouldAutoRetryAdminLoad(
+                url = "https://metagram-wfbe.onrender.com/vault-6388391842",
+                isOnline = true,
+                attempts = 4,
+                maxAttempts = 4
+            )
+        )
+        assertFalse(
+            MetagramWebViewHealth.shouldAutoRetryAdminLoad(
+                url = "https://metagram-wfbe.onrender.com/",
+                isOnline = true,
+                attempts = 0,
+                maxAttempts = 4
+            )
+        )
+
+        assertEquals(1_500L, MetagramWebViewHealth.adminRetryDelayMs(0))
+        assertEquals(3_000L, MetagramWebViewHealth.adminRetryDelayMs(1))
+        assertEquals(6_000L, MetagramWebViewHealth.adminRetryDelayMs(2))
+        assertEquals(10_000L, MetagramWebViewHealth.adminRetryDelayMs(3))
     }
 }

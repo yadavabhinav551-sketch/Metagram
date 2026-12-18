@@ -25,6 +25,8 @@ object MetagramPushTokenManager {
     private const val KEY_SERVER_FCM_ENABLED = "server_fcm_enabled"
     private const val KEY_LAST_NOTIFICATION_EVENT_TS = "last_notification_event_ts"
     private const val KEY_LAST_SYNC_FINGERPRINT = "last_sync_fingerprint"
+    private const val KEY_PEER_AVATARS_JSON = "peer_avatars_json"
+    private const val MAX_CACHED_PEER_AVATARS = 200
 
     private val networkExecutor = Executors.newSingleThreadExecutor()
 
@@ -196,6 +198,7 @@ object MetagramPushTokenManager {
                 .remove(KEY_LAST_NOTIFICATION_EVENT_TS)
                 .remove(KEY_LAST_SYNC_FINGERPRINT)
                 .remove(KEY_NOTIFICATIONS_ENABLED)
+                .remove(KEY_PEER_AVATARS_JSON)
             MetagramNotificationHelper.cancelAllChatAndCallNotifications(appContext)
             MetagramNotificationHelper.clearDedupCache()
         }
@@ -247,6 +250,7 @@ object MetagramPushTokenManager {
             .remove(KEY_LAST_NOTIFICATION_EVENT_TS)
             .remove(KEY_LAST_SYNC_FINGERPRINT)
             .remove(KEY_NOTIFICATIONS_ENABLED)
+            .remove(KEY_PEER_AVATARS_JSON)
             .putBoolean(KEY_EXPLICIT_LOGOUT, true)
             .commit()
 
@@ -414,6 +418,66 @@ object MetagramPushTokenManager {
         } finally {
             connection?.disconnect()
         }
+    }
+
+    fun savePeerAvatars(context: Context, avatarsJson: JSONObject?) {
+        if (avatarsJson == null || avatarsJson.length() == 0) return
+        val appContext = context.applicationContext
+        val sp = prefs(appContext)
+        val existing = runCatching {
+            val raw = sp.getString(KEY_PEER_AVATARS_JSON, null)
+            if (raw.isNullOrBlank()) JSONObject() else JSONObject(raw)
+        }.getOrElse { JSONObject() }
+
+        val keys = avatarsJson.keys()
+        while (keys.hasNext()) {
+            val key = keys.next().trim()
+            if (key.isEmpty()) continue
+            val normalized = normalizeAvatarUrl(avatarsJson.optString(key, ""))
+            if (normalized.isNotBlank()) {
+                existing.put(key, normalized)
+            }
+        }
+        while (existing.length() > MAX_CACHED_PEER_AVATARS) {
+            val first = existing.keys().takeIf { it.hasNext() }?.next() ?: break
+            existing.remove(first)
+        }
+        sp.edit().putString(KEY_PEER_AVATARS_JSON, existing.toString()).apply()
+    }
+
+    fun resolveCallerAvatarUrl(
+        context: Context,
+        senderId: String,
+        conversationId: String,
+        payloadAvatar: String = ""
+    ): String {
+        val direct = normalizeAvatarUrl(payloadAvatar)
+        if (direct.isNotBlank()) return direct
+        val raw = prefs(context).getString(KEY_PEER_AVATARS_JSON, null) ?: return ""
+        val map = runCatching { JSONObject(raw) }.getOrNull() ?: return ""
+        if (senderId.isNotBlank()) {
+            val byUser = normalizeAvatarUrl(map.optString(senderId, ""))
+            if (byUser.isNotBlank()) return byUser
+        }
+        if (conversationId.isNotBlank()) {
+            val byConv = normalizeAvatarUrl(map.optString("conv:$conversationId", ""))
+            if (byConv.isNotBlank()) return byConv
+        }
+        return ""
+    }
+
+    internal fun normalizeAvatarUrl(rawUrl: String?): String {
+        val clean = rawUrl?.trim().orEmpty()
+        if (clean.isEmpty()) return ""
+        val resolved = when {
+            clean.startsWith("https://", ignoreCase = true) -> clean
+            clean.startsWith("/") -> "${MetagramUrlPolicy.PRODUCTION_ORIGIN}$clean"
+            else -> return ""
+        }
+        val uri = runCatching { java.net.URI(resolved) }.getOrNull() ?: return ""
+        val scheme = uri.scheme?.lowercase() ?: return ""
+        val host = uri.host?.lowercase() ?: return ""
+        return if (scheme == "https" && host == MetagramUrlPolicy.PRODUCTION_HOST) resolved else ""
     }
 
     private fun sha256(value: String): String {

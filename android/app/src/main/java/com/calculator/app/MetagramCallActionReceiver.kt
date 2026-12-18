@@ -39,5 +39,6 @@ class MetagramCallActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_DECLINE_CALL = "com.calculator.app.ACTION_DECLINE_CALL"
         const val ACTION_SYNC_INCOMING_CALL = "com.calculator.app.ACTION_SYNC_INCOMING_CALL"
+        const val ACTION_DISMISS_INCOMING_CALL_UI = "com.calculator.app.ACTION_DISMISS_INCOMING_CALL_UI"
     }
 }

@@ -12,6 +12,7 @@ import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
@@ -19,9 +20,10 @@ import androidx.core.content.ContextCompat
 import org.json.JSONObject
 
 object MetagramNotificationHelper {
+    private const val TAG = "MetagramNotifyHelper"
     const val CHANNEL_MESSAGES = "metagram_messages_v2"
     const val CHANNEL_GROUPS = "metagram_groups_v2"
-    const val CHANNEL_CALLS = "metagram_calls_v2"
+    const val CHANNEL_CALLS = "metagram_calls_v3"
     const val CHANNEL_DOWNLOADS = "metagram_downloads"
     const val CHANNEL_GENERAL = "metagram_general_v2"
     const val CHANNEL_BACKGROUND_SYNC = "metagram_background_sync"
@@ -31,6 +33,7 @@ object MetagramNotificationHelper {
         "metagram_messages",
         "metagram_groups",
         "metagram_calls",
+        "metagram_calls_v2",
         "metagram_general"
     )
 
@@ -38,8 +41,12 @@ object MetagramNotificationHelper {
     const val EXTRA_CALL_CONVERSATION_ID = "extra_call_conversation_id"
     const val EXTRA_CALL_SENDER_ID = "extra_call_sender_id"
     const val EXTRA_CALL_SENDER_NAME = "extra_call_sender_name"
+    const val EXTRA_CALL_SENDER_AVATAR = "extra_call_sender_avatar"
     const val EXTRA_CALL_TYPE = "extra_call_type"
     const val EXTRA_CALL_ACTION = "extra_call_action"
+
+    @Volatile
+    private var channelsInitialized = false
 
     private const val GROUP_MESSAGES = "com.calculator.app.GROUP_MESSAGES"
     private const val SUMMARY_MESSAGES_ID = 9001
@@ -126,6 +133,12 @@ object MetagramNotificationHelper {
     fun ensureNotificationChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (channelsInitialized &&
+            manager.getNotificationChannel(CHANNEL_MESSAGES) != null &&
+            manager.getNotificationChannel(CHANNEL_CALLS) != null
+        ) {
+            return
+        }
 
         for (legacyId in LEGACY_CHANNEL_IDS) {
             if (manager.getNotificationChannel(legacyId) != null) {
@@ -136,12 +149,6 @@ object MetagramNotificationHelper {
         val notificationSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
         val notificationAttributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-
-        val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-        val ringtoneAttributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
 
@@ -172,8 +179,10 @@ object MetagramNotificationHelper {
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = context.getString(R.string.channel_calls_desc)
-                enableVibration(true)
-                setSound(ringtoneUri, ringtoneAttributes)
+                // Audio + vibration are driven immediately by MetagramIncomingRingtoneController
+                // so incoming calls ring consistently across foreground, background, and lockscreen.
+                enableVibration(false)
+                setSound(null, null)
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             },
             NotificationChannel(
@@ -207,6 +216,13 @@ object MetagramNotificationHelper {
             }
         )
         manager.createNotificationChannels(channels)
+        channelsInitialized = true
+    }
+
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return true
+        return runCatching { manager.canUseFullScreenIntent() }.getOrDefault(true)
     }
 
     fun buildBackgroundSyncNotification(context: Context): Notification {
@@ -242,6 +258,37 @@ object MetagramNotificationHelper {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
+    fun areSystemNotificationsEnabled(context: Context): Boolean {
+        return runCatching { NotificationManagerCompat.from(context).areNotificationsEnabled() }.getOrDefault(true)
+    }
+
+    fun isCallChannelBlocked(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+        val channel = manager.getNotificationChannel(CHANNEL_CALLS) ?: return false
+        return channel.importance == NotificationManager.IMPORTANCE_NONE
+    }
+
+    internal fun buildMessageDedupKey(payload: MetagramPushPayload): String {
+        return if (payload.messageId.isNotBlank()) {
+            "msg:${payload.messageId}"
+        } else {
+            "msg:${payload.conversationId}:${payload.senderId}:${payload.timestampMillis}"
+        }
+    }
+
+    internal fun tryAcquireMessageDedup(payload: MetagramPushPayload, now: Long = System.currentTimeMillis()): Boolean {
+        return markSeenIfFresh(buildMessageDedupKey(payload), now)
+    }
+
+    internal fun tryAcquireIncomingCallDedup(
+        conversationId: String,
+        senderId: String,
+        now: Long = System.currentTimeMillis()
+    ): Boolean {
+        return markIncomingCallIfFresh(conversationId, senderId, now)
+    }
+
     fun buildConversationDeepLinkIntent(context: Context, conversationId: String?): PendingIntent {
         val targetUrl = if (!conversationId.isNullOrBlank()) {
             Uri.parse(MetagramUrlPolicy.PRODUCTION_HOME_URL)
@@ -267,6 +314,20 @@ object MetagramNotificationHelper {
         )
     }
 
+    private fun buildIncomingCallActivityIntent(
+        context: Context,
+        payload: MetagramPushPayload
+    ): PendingIntent {
+        val intent = IncomingCallActivity.createLaunchIntent(context, payload)
+        val requestCode = ("incoming_ui_${payload.conversationId}").hashCode()
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun buildCallActivityIntent(
         context: Context,
         payload: MetagramPushPayload,
@@ -280,6 +341,7 @@ object MetagramNotificationHelper {
             putExtra(EXTRA_CALL_CONVERSATION_ID, payload.conversationId)
             putExtra(EXTRA_CALL_SENDER_ID, payload.senderId)
             putExtra(EXTRA_CALL_SENDER_NAME, payload.senderName)
+            putExtra(EXTRA_CALL_SENDER_AVATAR, payload.senderAvatar)
             putExtra(EXTRA_CALL_TYPE, payload.callType)
             if (callAction.isNotBlank()) {
                 putExtra(EXTRA_CALL_ACTION, callAction)
@@ -358,12 +420,8 @@ object MetagramNotificationHelper {
     ) {
         if (!MetagramPushTokenManager.isNotificationsEnabled(context)) return
         if (!hasNotificationPermission(context)) return
-        val dedupKey = if (payload.messageId.isNotBlank()) {
-            "msg:${payload.messageId}"
-        } else {
-            "msg:${payload.conversationId}:${payload.senderId}:${payload.timestampMillis}"
-        }
-        if (!markSeenIfFresh(dedupKey)) return
+        val receivedAtMs = System.currentTimeMillis()
+        if (!tryAcquireMessageDedup(payload, receivedAtMs)) return
         ensureNotificationChannels(context)
 
         val channelId = when (payload.type) {
@@ -388,6 +446,7 @@ object MetagramNotificationHelper {
             .setStyle(NotificationCompat.BigTextStyle().bigText(payload.body))
             .setWhen(payload.timestampMillis)
             .setShowWhen(true)
+            .setOnlyAlertOnce(false)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setGroup(GROUP_MESSAGES)
             .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
@@ -412,6 +471,7 @@ object MetagramNotificationHelper {
             .setGroup(GROUP_MESSAGES)
             .setGroupSummary(true)
             .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+            .setSilent(true)
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicFallback)
@@ -423,6 +483,12 @@ object MetagramNotificationHelper {
             val manager = NotificationManagerCompat.from(context)
             manager.notify(notificationId, notification)
             manager.notify(SUMMARY_MESSAGES_ID, summaryNotification)
+            val displayedAtMs = System.currentTimeMillis()
+            val delayMs = if (payload.timestampMillis > 0L) displayedAtMs - payload.timestampMillis else 0L
+            Log.i(
+                TAG,
+                "Message notification posted (type=${payload.type.wireValue}, conv=${payload.conversationId}, msgId=${payload.messageId}, totalDelayMs=$delayMs)"
+            )
         } catch (_: SecurityException) {
         }
     }
@@ -434,19 +500,32 @@ object MetagramNotificationHelper {
         if (!MetagramPushTokenManager.isNotificationsEnabled(context)) return
         if (!hasNotificationPermission(context)) return
         if (payload.conversationId.isBlank()) return
-        if (!markIncomingCallIfFresh(payload.conversationId, payload.senderId)) return
+        val receivedAtMs = System.currentTimeMillis()
+        if (!tryAcquireIncomingCallDedup(payload.conversationId, payload.senderId, receivedAtMs)) return
         ensureNotificationChannels(context)
 
+        val resolvedAvatar = MetagramPushTokenManager.resolveCallerAvatarUrl(
+            context = context,
+            senderId = payload.senderId,
+            conversationId = payload.conversationId,
+            payloadAvatar = payload.senderAvatar
+        )
+        val enrichedPayload = if (resolvedAvatar.isNotBlank()) {
+            payload.copy(senderAvatar = resolvedAvatar)
+        } else {
+            payload
+        }
+
         val caller = Person.Builder()
-            .setName(payload.senderName)
+            .setName(enrichedPayload.senderName)
             .setImportant(true)
             .build()
 
-        val answerPendingIntent = buildCallActivityIntent(context, payload, callAction = "accept")
-        val declinePendingIntent = buildDeclineCallPendingIntent(context, payload)
-        val contentPendingIntent = buildCallActivityIntent(context, payload, callAction = "")
+        val answerPendingIntent = buildCallActivityIntent(context, enrichedPayload, callAction = "accept")
+        val declinePendingIntent = buildDeclineCallPendingIntent(context, enrichedPayload)
+        val incomingUiPendingIntent = buildIncomingCallActivityIntent(context, enrichedPayload)
 
-        val callSubtitle = if (payload.isVideoCall) {
+        val callSubtitle = if (enrichedPayload.isVideoCall) {
             context.getString(R.string.call_incoming_video)
         } else {
             context.getString(R.string.call_incoming_voice)
@@ -464,12 +543,12 @@ object MetagramNotificationHelper {
             caller,
             declinePendingIntent,
             answerPendingIntent
-        ).setIsVideo(payload.isVideoCall)
+        ).setIsVideo(enrichedPayload.isVideoCall)
 
         val notification = NotificationCompat.Builder(context, CHANNEL_CALLS)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(ContextCompat.getColor(context, R.color.metagram_emerald))
-            .setContentTitle(payload.senderName)
+            .setContentTitle(enrichedPayload.senderName)
             .setContentText(callSubtitle)
             .setStyle(callStyle)
             .addPerson(caller)
@@ -478,23 +557,39 @@ object MetagramNotificationHelper {
             .setOngoing(true)
             .setAutoCancel(false)
             .setTimeoutAfter(45_000L)
-            .setWhen(payload.timestampMillis)
+            .setWhen(enrichedPayload.timestampMillis)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicFallback)
-            .setContentIntent(contentPendingIntent)
-            .apply {
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-                    setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
-                    setDefaults(NotificationCompat.DEFAULT_VIBRATE)
-                }
-            }
+            .setContentIntent(incomingUiPendingIntent)
+            .setFullScreenIntent(incomingUiPendingIntent, true)
+            .setSilent(true)
             .build()
         notification.flags = notification.flags or Notification.FLAG_INSISTENT
 
         try {
             NotificationManagerCompat.from(context).notify(
-                callNotificationId(payload.conversationId),
+                callNotificationId(enrichedPayload.conversationId),
                 notification
+            )
+            MetagramIncomingRingtoneController.startRinging(
+                context = context,
+                conversationId = enrichedPayload.conversationId,
+                serverTimestampMs = enrichedPayload.timestampMillis,
+                receivedTimestampMs = receivedAtMs
+            )
+            if (MetagramAppState.isForeground &&
+                MetagramAppState.isCalculatorLocked &&
+                IncomingCallActivity.visibleConversationId != enrichedPayload.conversationId
+            ) {
+                runCatching {
+                    context.startActivity(IncomingCallActivity.createLaunchIntent(context, enrichedPayload))
+                }
+            }
+            val displayedAtMs = System.currentTimeMillis()
+            val delayMs = if (enrichedPayload.timestampMillis > 0L) displayedAtMs - enrichedPayload.timestampMillis else 0L
+            Log.i(
+                TAG,
+                "Incoming call notification posted (conv=${enrichedPayload.conversationId}, callType=${enrichedPayload.callType}, canFullScreen=${canUseFullScreenIntent(context)}, totalDelayMs=$delayMs)"
             )
         } catch (_: SecurityException) {
         }
@@ -503,7 +598,15 @@ object MetagramNotificationHelper {
     fun dismissIncomingCallNotification(context: Context, conversationId: String?) {
         if (conversationId.isNullOrBlank()) return
         clearIncomingCallDedup(conversationId)
+        MetagramIncomingRingtoneController.stopRinging(context, conversationId)
         NotificationManagerCompat.from(context).cancel(callNotificationId(conversationId))
+        runCatching {
+            val dismissIntent = Intent(MetagramCallActionReceiver.ACTION_DISMISS_INCOMING_CALL_UI).apply {
+                setPackage(context.packageName)
+                putExtra(EXTRA_CALL_CONVERSATION_ID, conversationId)
+            }
+            context.sendBroadcast(dismissIntent)
+        }
     }
 
     fun showMissedCallNotification(context: Context, payload: MetagramPushPayload) {
@@ -567,6 +670,7 @@ object MetagramNotificationHelper {
 
     fun cancelAllChatAndCallNotifications(context: Context) {
         clearIncomingCallDedup(null)
+        MetagramIncomingRingtoneController.stopAll(context)
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && manager != null) {
             manager.activeNotifications

@@ -141,6 +141,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var forceLocalShellFallback = false
     private var localShellFallbackAttempts = 0
+    private var adminLoadRetryAttempts = 0
+    private var adminRetryRunnable: Runnable? = null
     private var serviceWorkerClientConfigured = false
     private var hasInitialLoadFinished = false
     private var hasMainFrameError = false
@@ -169,8 +171,11 @@ class MainActivity : AppCompatActivity() {
             MetagramAppState.isInCall = false
             MetagramAppState.activeCallConversationId = null
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            updateLockScreenCallVisibility(false)
             if (conversationId.isNotBlank()) {
                 MetagramNotificationHelper.dismissIncomingCallNotification(applicationContext, conversationId)
+            } else {
+                MetagramIncomingRingtoneController.stopAll(applicationContext)
             }
             audioHelper.abandonFocus()
             dispatchCallActionToWebView(conversationId, senderId, senderName, callType, callAction)
@@ -494,6 +499,15 @@ class MainActivity : AppCompatActivity() {
             if (online) {
                 forceLocalShellFallback = false
                 localShellFallbackAttempts = 0
+                MetagramNotificationService.syncServiceState(applicationContext)
+                if (MetagramWebViewHealth.isAdminUrl(currentUrl)) {
+                    if (errorOverlay.visibility == View.VISIBLE || hasMainFrameError || adminRetryRunnable != null || !hasInitialLoadFinished) {
+                        adminLoadRetryAttempts = 0
+                        cancelAdminRetry()
+                        retryCurrentPage()
+                    }
+                    return@MetagramNetworkMonitor
+                }
                 if (hasMainFrameError || !hasInitialLoadFinished) {
                     if (errorOverlay.visibility == View.VISIBLE || !isCalculatorLocked || pendingUnlockCode != null) {
                         retryCurrentPage()
@@ -508,6 +522,9 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             } else {
+                if (MetagramWebViewHealth.isAdminUrl(currentUrl) && hasInitialLoadFinished) {
+                    return@MetagramNetworkMonitor
+                }
                 forceLocalShellFallback = true
                 if (hasInitialLoadFinished && !hasMainFrameError && isWebViewOnProductionPage(webView)) {
                     webView?.evaluateJavascript(
@@ -545,6 +562,9 @@ class MainActivity : AppCompatActivity() {
         val isCallLaunch = launchCallAction.isNotBlank() || launchCallConversationId.isNotBlank()
         if ((launchCallAction == "accept" || launchCallAction == "decline") && launchCallConversationId.isNotBlank()) {
             MetagramNotificationHelper.dismissIncomingCallNotification(this, launchCallConversationId)
+        }
+        if (isCallLaunch && launchCallAction != "decline") {
+            updateLockScreenCallVisibility(true)
         }
         val isGoogleAuthCallbackOnCreate = isGoogleAuthCallbackIntent(intent)
         val isPendingBrowserGoogleAuth = pendingGoogleAuthViaCustomTab && !pendingGoogleAuthState.isNullOrBlank()
@@ -614,6 +634,7 @@ class MainActivity : AppCompatActivity() {
             if (callAction == "accept" || callAction == "decline") {
                 MetagramNotificationHelper.dismissIncomingCallNotification(this, callConversationId)
             }
+            updateLockScreenCallVisibility(callAction != "decline")
             val hasPrivacyLock = isCalculatorLocked && MetagramPushTokenManager.hasPrivacyLockEnabledInCachedUser(applicationContext)
             if (!hasPrivacyLock) {
                 isCalculatorLocked = false
@@ -690,6 +711,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         val active = webView ?: return
         if (conversationId.isBlank() || senderId.isBlank()) return
+        active.onResume()
         val payload = JSONObject().apply {
             put("conversationId", conversationId)
             put("fromUserId", senderId)
@@ -1030,6 +1052,7 @@ class MainActivity : AppCompatActivity() {
                 isMainFrameProductionOrigin = true
                 currentUrl = url!!
                 hasMainFrameError = false
+                cancelAdminRetry()
                 restorePersistedSessionIntoWebView(view, triggerWebRestore = false)
                 if (!isCalculatorLocked || pendingUnlockCode != null) {
                     loadingProgress.visibility = View.VISIBLE
@@ -1130,6 +1153,17 @@ class MainActivity : AppCompatActivity() {
                         path = uri?.path
                     )
                 ) {
+                    val isAdminTarget = MetagramWebViewHealth.isAdminUrl(currentUrl) ||
+                        MetagramWebViewHealth.isAdminUrl(uri?.toString())
+                    if (isAdminTarget) {
+                        if (!request.isForMainFrame && hasInitialLoadFinished && isWebViewOnProductionPage(view)) {
+                            Log.i(TAG, "Ignoring non-mainframe resource error while Admin Panel is active: $uri")
+                            return
+                        }
+                        if (scheduleAdminLoadRetry("resource_error_$code")) {
+                            return
+                        }
+                    }
                     if (MetagramWebViewHealth.canUseLocalShellFallback(
                             url = currentUrl,
                             alreadyUsingLocalFallback = forceLocalShellFallback,
@@ -1167,6 +1201,19 @@ class MainActivity : AppCompatActivity() {
                         statusCode = statusCode
                     )
                 ) {
+                    val isAdminTarget = MetagramWebViewHealth.isAdminUrl(currentUrl) ||
+                        MetagramWebViewHealth.isAdminUrl(uri?.toString())
+                    if (isAdminTarget) {
+                        if (!request.isForMainFrame && hasInitialLoadFinished && isWebViewOnProductionPage(view)) {
+                            Log.i(TAG, "Ignoring non-mainframe HTTP $statusCode while Admin Panel is active: $uri")
+                            return
+                        }
+                        if (MetagramWebViewHealth.isTransientAdminHttpStatus(statusCode) &&
+                            scheduleAdminLoadRetry("http_error_$statusCode")
+                        ) {
+                            return
+                        }
+                    }
                     if (MetagramWebViewHealth.canUseLocalShellFallback(
                             url = currentUrl,
                             alreadyUsingLocalFallback = forceLocalShellFallback,
@@ -2048,7 +2095,7 @@ class MainActivity : AppCompatActivity() {
         val probeScript = """
             (() => {
               const body = document.body;
-              const rootIds = ['calculatorPrivacyView', 'authView', 'chatView', 'updateRequiredView'];
+              const rootIds = ['calculatorPrivacyView', 'authView', 'chatView', 'updateRequiredView', 'adminLogin', 'adminInitialLoading', 'adminApp'];
               const candidates = rootIds.map((id) => document.getElementById(id)).filter(Boolean);
               const offlineBox = document.querySelector('.offline-box');
               if (offlineBox) candidates.push(offlineBox);
@@ -2058,13 +2105,14 @@ class MainActivity : AppCompatActivity() {
                 return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
               });
               const cssVar = getComputedStyle(document.documentElement).getPropertyValue('--wa-bg').trim();
+              const adminCssVar = getComputedStyle(document.documentElement).getPropertyValue('--admin-bg').trim();
               const authEl = document.getElementById('authView');
               const hiddenApplied = !authEl || !authEl.classList.contains('hidden') || getComputedStyle(authEl).display === 'none';
               const booting = body ? body.classList.contains('app-booting') : true;
               return JSON.stringify({
-                ready: Boolean(body && visibleRoot && cssVar && hiddenApplied && !booting),
+                ready: Boolean(body && visibleRoot && (cssVar || adminCssVar) && hiddenApplied && !booting),
                 hasRoot: visibleRoot,
-                hasCss: Boolean(cssVar && hiddenApplied),
+                hasCss: Boolean((cssVar || adminCssVar) && hiddenApplied),
                 booting: booting
               });
             })()
@@ -2087,6 +2135,11 @@ class MainActivity : AppCompatActivity() {
                     TAG,
                     "WebView page failed readiness check for $loadedUrl (root=${readiness.hasRoot}, css=${readiness.hasCss}, booting=${readiness.isBooting})"
                 )
+                if (MetagramWebViewHealth.isAdminUrl(loadedUrl ?: currentUrl) &&
+                    scheduleAdminLoadRetry("readiness_timeout")
+                ) {
+                    return@evaluateJavascript
+                }
                 if (MetagramWebViewHealth.canUseLocalShellFallback(
                         url = loadedUrl ?: currentUrl,
                         alreadyUsingLocalFallback = forceLocalShellFallback,
@@ -2113,6 +2166,10 @@ class MainActivity : AppCompatActivity() {
         }
         hasInitialLoadFinished = true
         localShellFallbackAttempts = 0
+        if (MetagramWebViewHealth.isAdminUrl(view.url)) {
+            adminLoadRetryAttempts = 0
+            cancelAdminRetry()
+        }
         hideErrorOverlay()
         dismissSplashOverlay()
         CookieManager.getInstance().flush()
@@ -2146,8 +2203,8 @@ class MainActivity : AppCompatActivity() {
             .wa-chat-actions { flex-shrink: 0; }
             .wa-composer input[type="text"], .wa-composer #messageInput { flex: 1 1 0%; min-width: 0; width: 0; }
             .media-card { display: flex; flex-direction: column; gap: 4px; width: min(100%, 260px); max-width: 100%; overflow: hidden; border-radius: 10px; }
-            .media-card > .message-image { display: block; width: 100%; max-width: 100%; height: auto; max-height: min(40dvh, 280px); object-fit: cover; border-radius: 10px; background: rgba(0, 0, 0, 0.08); cursor: pointer; }
-            .media-card > .message-video { display: block; width: 100%; max-width: 100%; min-height: 140px; height: auto; max-height: min(40dvh, 280px); aspect-ratio: auto; object-fit: contain; border-radius: 10px; background: #000; }
+            .media-card .message-image { display: block; width: 100%; max-width: 100%; height: auto; max-height: min(40dvh, 280px); object-fit: cover; border-radius: 10px; background: rgba(0, 0, 0, 0.08); cursor: pointer; }
+            .media-card .message-video { display: block; width: 100%; max-width: 100%; min-height: 140px; height: auto; max-height: min(40dvh, 280px); aspect-ratio: auto; object-fit: contain; border-radius: 10px; background: #000; }
             .media-card > audio { display: block; width: 100%; max-width: 100%; }
             .media-card > a { display: block; max-width: 100%; padding: 2px 2px 0; font-size: 11.5px; line-height: 1.25; color: var(--wa-text-muted); text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
             .media-card > small { display: block; padding: 0 2px; font-size: 10.5px; line-height: 1.2; color: var(--wa-text-faint); }
@@ -2165,8 +2222,8 @@ class MainActivity : AppCompatActivity() {
               .messages { padding: 12px 10px; }
               .message { max-width: 84%; padding: 6px 8px 5px; }
               .media-card { width: min(64vw, 236px); }
-              .media-card > .message-image,
-              .media-card > .message-video { max-height: min(36dvh, 250px); }
+              .media-card .message-image,
+              .media-card .message-video { max-height: min(36dvh, 250px); }
               .wa-composer { padding: 8px; gap: 4px; }
               .wa-composer-btn { width: 34px; height: 34px; flex-shrink: 0; }
               .wa-composer input[type="text"], .wa-composer #messageInput { padding: 9px 12px; font-size: 14.5px; }
@@ -2737,6 +2794,9 @@ class MainActivity : AppCompatActivity() {
         MetagramAppState.isCalculatorLocked = true
         MetagramAppState.activeConversationId = null
         pendingUnlockCode = null
+        if (!MetagramAppState.isInCall) {
+            updateLockScreenCallVisibility(false)
+        }
         calcUnlockHint.visibility = View.GONE
         loadingProgress.visibility = View.GONE
         hideErrorOverlay()
@@ -2756,12 +2816,66 @@ class MainActivity : AppCompatActivity() {
         imm.hideSoftInputFromWindow(target.windowToken, 0)
     }
 
+    private fun cancelAdminRetry() {
+        adminRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        adminRetryRunnable = null
+    }
+
+    private fun scheduleAdminLoadRetry(reason: String): Boolean {
+        if (isFinishing || isDestroyed) return false
+        if (!MetagramWebViewHealth.shouldAutoRetryAdminLoad(
+                url = currentUrl,
+                isOnline = networkMonitor.isOnline(),
+                attempts = adminLoadRetryAttempts,
+                maxAttempts = MAX_ADMIN_LOAD_RETRIES
+            )
+        ) {
+            return false
+        }
+        val attempt = adminLoadRetryAttempts
+        adminLoadRetryAttempts += 1
+        val delayMs = MetagramWebViewHealth.adminRetryDelayMs(attempt)
+        Log.i(TAG, "Scheduling Admin load retry #$adminLoadRetryAttempts in ${delayMs}ms (reason=$reason)")
+        hasMainFrameError = false
+        hideErrorOverlay()
+        if (!isCalculatorLocked) {
+            loadingProgress.visibility = View.VISIBLE
+            if (!hasInitialLoadFinished) {
+                showSplashOverlay(R.string.splash_waking_up)
+            }
+        }
+        cancelAdminRetry()
+        val task = Runnable {
+            adminRetryRunnable = null
+            if (isFinishing || isDestroyed || !MetagramWebViewHealth.isAdminUrl(currentUrl)) return@Runnable
+            if (!networkMonitor.isOnline()) return@Runnable
+            val active = webView
+            if (active == null) {
+                initializeWebView(null)
+            }
+            webView?.loadUrl(currentUrl)
+            scheduleSplashWatchdogs()
+        }
+        adminRetryRunnable = task
+        mainHandler.postDelayed(task, delayMs)
+        return true
+    }
+
     private fun retryCurrentPage() {
+        cancelAdminRetry()
         if (!networkMonitor.isOnline()) {
+            if (MetagramWebViewHealth.isAdminUrl(currentUrl)) {
+                showErrorOverlay(
+                    title = getString(R.string.error_offline_title),
+                    message = getString(R.string.error_offline_message)
+                )
+                return
+            }
             localShellFallbackAttempts = 0
             activateLocalShellFallbackAndLoad("retry_while_offline")
             return
         }
+        adminLoadRetryAttempts = 0
         val wasMainFrameError = hasMainFrameError
         forceLocalShellFallback = false
         localShellFallbackAttempts = 0
@@ -2819,6 +2933,8 @@ class MainActivity : AppCompatActivity() {
                     MetagramPushTokenManager.syncAuthToken(applicationContext, null)
                     MetagramAppState.activeConversationId = null
                     MetagramNotificationService.stop(applicationContext)
+                    MetagramIncomingRingtoneController.stopAll(applicationContext)
+                    updateLockScreenCallVisibility(false)
                     audioHelper.abandonFocus()
                 }
                 "settings" -> {
@@ -2845,6 +2961,15 @@ class MainActivity : AppCompatActivity() {
                 "show_message_notification" -> {
                     if (!MetagramPushTokenManager.isNotificationsEnabled(applicationContext)) return
                     val pushPayload = MetagramNotificationHelper.payloadFromJson(payload)
+                    val bridgeDelayMs = if (pushPayload.timestampMillis > 0L) {
+                        System.currentTimeMillis() - pushPayload.timestampMillis
+                    } else {
+                        0L
+                    }
+                    Log.i(
+                        TAG,
+                        "AndroidPush show_message_notification (conv=${pushPayload.conversationId}, msgId=${pushPayload.messageId}, bridgeDelayMs=$bridgeDelayMs)"
+                    )
                     if (!MetagramPushPayload.shouldSuppressForegroundNotification(
                             payload = pushPayload,
                             isAppForeground = MetagramAppState.isForeground,
@@ -2855,6 +2980,9 @@ class MainActivity : AppCompatActivity() {
                     ) {
                         MetagramNotificationHelper.showIncomingMessageNotification(applicationContext, pushPayload)
                     }
+                }
+                "peer_avatars" -> {
+                    MetagramPushTokenManager.savePeerAvatars(applicationContext, payload.optJSONObject("avatars"))
                 }
                 "call_state" -> {
                     val state = payload.optString("state")
@@ -2867,6 +2995,7 @@ class MainActivity : AppCompatActivity() {
                             MetagramAppState.isInCall = true
                             MetagramAppState.activeCallConversationId = convId.ifBlank { null }
                             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            updateLockScreenCallVisibility(true)
                             if (!wasInCall) {
                                 audioHelper.abandonFocus()
                             }
@@ -2877,6 +3006,10 @@ class MainActivity : AppCompatActivity() {
                                 isInActiveCall = wasInCall,
                                 activeCallConversationId = previousCallConvId
                             )
+                            Log.i(
+                                TAG,
+                                "AndroidPush call_state=ringing (conv=$convId, video=$isVideoCall, shouldNotify=$shouldNotify, wasInCall=$wasInCall)"
+                            )
                             if (shouldNotify) {
                                 val callPayload = MetagramPushPayload.fromMap(
                                     mapOf(
@@ -2884,6 +3017,7 @@ class MainActivity : AppCompatActivity() {
                                         "conversationId" to convId,
                                         "senderId" to payload.optString("senderId"),
                                         "senderName" to payload.optString("senderName").ifBlank { "User" },
+                                        "senderAvatar" to payload.optString("senderAvatar"),
                                         "callType" to payload.optString("callType", "voice"),
                                         "timestamp" to System.currentTimeMillis().toString()
                                     )
@@ -2897,6 +3031,9 @@ class MainActivity : AppCompatActivity() {
                             MetagramAppState.activeCallConversationId = targetConvId.ifBlank { null }
                             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             MetagramNotificationHelper.dismissIncomingCallNotification(this, targetConvId)
+                            if (targetConvId.isBlank()) {
+                                MetagramIncomingRingtoneController.stopAll(applicationContext)
+                            }
                             audioHelper.requestCallOrVoiceFocus(isCall = true, isVideoCall = isVideoCall)
                         }
                         "ended" -> {
@@ -2904,7 +3041,11 @@ class MainActivity : AppCompatActivity() {
                             MetagramAppState.isInCall = false
                             MetagramAppState.activeCallConversationId = null
                             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            updateLockScreenCallVisibility(false)
                             MetagramNotificationHelper.dismissIncomingCallNotification(this, targetConvId)
+                            if (targetConvId.isBlank()) {
+                                MetagramIncomingRingtoneController.stopAll(applicationContext)
+                            }
                             audioHelper.abandonFocus()
                         }
                     }
@@ -3219,8 +3360,29 @@ class MainActivity : AppCompatActivity() {
         current.destroy()
     }
 
+    private fun updateLockScreenCallVisibility(enable: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(enable)
+            setTurnScreenOn(enable)
+        } else {
+            @Suppress("DEPRECATION")
+            if (enable) {
+                window.addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            } else {
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                )
+            }
+        }
+    }
+
     override fun onDestroy() {
         MetagramAppState.isForeground = false
+        updateLockScreenCallVisibility(false)
         if (callSyncReceiverRegistered) {
             try {
                 unregisterReceiver(callSyncReceiver)
@@ -3263,6 +3425,7 @@ class MainActivity : AppCompatActivity() {
         private const val READINESS_RETRY_DELAY_MS = 400L
         private const val MAX_READINESS_RETRIES = 4
         private const val MAX_LOCAL_FALLBACK_ATTEMPTS = 2
+        private const val MAX_ADMIN_LOAD_RETRIES = 4
         private const val NATIVE_SHARED_MEDIA_PATH_PREFIX = "/__native_shared_media__/"
         private val EXTENSION_MIME_FALLBACKS = mapOf(
             "mp3" to "audio/mpeg",

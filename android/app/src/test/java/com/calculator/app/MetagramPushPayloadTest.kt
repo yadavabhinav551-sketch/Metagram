@@ -225,10 +225,121 @@ class MetagramPushPayloadTest {
     fun `versioned notification channels migrate from legacy channels`() {
         assertEquals("metagram_messages_v2", MetagramNotificationHelper.CHANNEL_MESSAGES)
         assertEquals("metagram_groups_v2", MetagramNotificationHelper.CHANNEL_GROUPS)
-        assertEquals("metagram_calls_v2", MetagramNotificationHelper.CHANNEL_CALLS)
+        assertEquals("metagram_calls_v3", MetagramNotificationHelper.CHANNEL_CALLS)
         assertEquals("metagram_general_v2", MetagramNotificationHelper.CHANNEL_GENERAL)
         assertTrue(MetagramNotificationHelper.LEGACY_CHANNEL_IDS.contains("metagram_messages"))
         assertTrue(MetagramNotificationHelper.LEGACY_CHANNEL_IDS.contains("metagram_calls"))
+        assertTrue(MetagramNotificationHelper.LEGACY_CHANNEL_IDS.contains("metagram_calls_v2"))
+    }
+
+    @Test
+    fun `ringtone decision enforces notifications setting permission and ringer mode`() {
+        assertEquals(
+            MetagramIncomingRingtoneController.RingtoneDecision.SUPPRESS,
+            MetagramIncomingRingtoneController.shouldStartRingtoneForState(
+                notificationsEnabled = false,
+                hasPermission = true,
+                systemNotificationsEnabled = true,
+                channelBlocked = false,
+                ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL,
+                conversationId = "conv-1"
+            )
+        )
+        assertEquals(
+            MetagramIncomingRingtoneController.RingtoneDecision.SUPPRESS,
+            MetagramIncomingRingtoneController.shouldStartRingtoneForState(
+                notificationsEnabled = true,
+                hasPermission = false,
+                systemNotificationsEnabled = true,
+                channelBlocked = false,
+                ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL,
+                conversationId = "conv-1"
+            )
+        )
+        assertEquals(
+            MetagramIncomingRingtoneController.RingtoneDecision.SUPPRESS,
+            MetagramIncomingRingtoneController.shouldStartRingtoneForState(
+                notificationsEnabled = true,
+                hasPermission = true,
+                systemNotificationsEnabled = false,
+                channelBlocked = false,
+                ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL,
+                conversationId = "conv-1"
+            )
+        )
+        assertEquals(
+            MetagramIncomingRingtoneController.RingtoneDecision.SUPPRESS,
+            MetagramIncomingRingtoneController.shouldStartRingtoneForState(
+                notificationsEnabled = true,
+                hasPermission = true,
+                systemNotificationsEnabled = true,
+                channelBlocked = true,
+                ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL,
+                conversationId = "conv-1"
+            )
+        )
+        assertEquals(
+            MetagramIncomingRingtoneController.RingtoneDecision.SILENT,
+            MetagramIncomingRingtoneController.shouldStartRingtoneForState(
+                notificationsEnabled = true,
+                hasPermission = true,
+                systemNotificationsEnabled = true,
+                channelBlocked = false,
+                ringerMode = android.media.AudioManager.RINGER_MODE_SILENT,
+                conversationId = "conv-1"
+            )
+        )
+        assertEquals(
+            MetagramIncomingRingtoneController.RingtoneDecision.VIBRATE_ONLY,
+            MetagramIncomingRingtoneController.shouldStartRingtoneForState(
+                notificationsEnabled = true,
+                hasPermission = true,
+                systemNotificationsEnabled = true,
+                channelBlocked = false,
+                ringerMode = android.media.AudioManager.RINGER_MODE_VIBRATE,
+                conversationId = "conv-1"
+            )
+        )
+        assertEquals(
+            MetagramIncomingRingtoneController.RingtoneDecision.RING_AND_VIBRATE,
+            MetagramIncomingRingtoneController.shouldStartRingtoneForState(
+                notificationsEnabled = true,
+                hasPermission = true,
+                systemNotificationsEnabled = true,
+                channelBlocked = false,
+                ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL,
+                conversationId = "conv-1"
+            )
+        )
+    }
+
+    @Test
+    fun `notification helper deduplicates repeated message and incoming call alerts`() {
+        MetagramNotificationHelper.clearDedupCache()
+        val msgPayload = MetagramPushPayload.fromMap(
+            mapOf(
+                "type" to "message",
+                "conversationId" to "conv-dedup",
+                "messageId" to "msg-dedup-1",
+                "senderId" to "u1"
+            )
+        )
+        val msgPayload2 = MetagramPushPayload.fromMap(
+            mapOf(
+                "type" to "message",
+                "conversationId" to "conv-dedup",
+                "messageId" to "msg-dedup-2",
+                "senderId" to "u1"
+            )
+        )
+        assertTrue(MetagramNotificationHelper.tryAcquireMessageDedup(msgPayload, now = 1000L))
+        assertFalse(MetagramNotificationHelper.tryAcquireMessageDedup(msgPayload, now = 1100L))
+        assertTrue(MetagramNotificationHelper.tryAcquireMessageDedup(msgPayload2, now = 1200L))
+
+        assertTrue(MetagramNotificationHelper.tryAcquireIncomingCallDedup("conv-call", "u2", now = 2000L))
+        assertFalse(MetagramNotificationHelper.tryAcquireIncomingCallDedup("conv-call", "u2", now = 2500L))
+        MetagramNotificationHelper.clearDedupCache()
+        assertTrue(MetagramNotificationHelper.tryAcquireIncomingCallDedup("conv-call", "u2", now = 2600L))
     }
 
     @Test
@@ -273,5 +384,50 @@ class MetagramPushPayloadTest {
                 cachedUserJson = null
             )
         )
+    }
+
+    @Test
+    fun `parses senderAvatar from senderAvatar or avatarUrl and normalizes production avatar urls`() {
+        val withSenderAvatar = MetagramPushPayload.fromMap(
+            mapOf(
+                "type" to "call_incoming",
+                "conversationId" to "conv-av-1",
+                "senderId" to "u-1",
+                "senderName" to "Riya",
+                "senderAvatar" to "/uploads/riya.jpg"
+            )
+        )
+        assertEquals("/uploads/riya.jpg", withSenderAvatar.senderAvatar)
+
+        val withAvatarFallback = MetagramPushPayload.fromMap(
+            mapOf(
+                "type" to "call_incoming",
+                "conversationId" to "conv-av-2",
+                "senderId" to "u-2",
+                "senderName" to "Abhi",
+                "avatarUrl" to "https://metagram-wfbe.onrender.com/uploads/abhi.png"
+            )
+        )
+        assertEquals("https://metagram-wfbe.onrender.com/uploads/abhi.png", withAvatarFallback.senderAvatar)
+
+        assertEquals(
+            "https://metagram-wfbe.onrender.com/uploads/riya.jpg",
+            MetagramPushTokenManager.normalizeAvatarUrl("/uploads/riya.jpg")
+        )
+        assertEquals(
+            "https://metagram-wfbe.onrender.com/uploads/abhi.png",
+            MetagramPushTokenManager.normalizeAvatarUrl("https://metagram-wfbe.onrender.com/uploads/abhi.png")
+        )
+        assertEquals("", MetagramPushTokenManager.normalizeAvatarUrl("http://metagram-wfbe.onrender.com/uploads/insecure.png"))
+        assertEquals("", MetagramPushTokenManager.normalizeAvatarUrl("https://evil.example.com/avatar.png"))
+        assertEquals("", MetagramPushTokenManager.normalizeAvatarUrl("javascript:alert(1)"))
+    }
+
+    @Test
+    fun `incoming call UI helper computes caller initials cleanly`() {
+        assertEquals("R", IncomingCallActivity.computeCallerInitial("Riya Sharma"))
+        assertEquals("A", IncomingCallActivity.computeCallerInitial("  abhi"))
+        assertEquals("M", IncomingCallActivity.computeCallerInitial("   "))
+        assertEquals("M", IncomingCallActivity.computeCallerInitial(null))
     }
 }
