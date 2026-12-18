@@ -4,11 +4,90 @@ plugins {
 }
 
 def keystorePropertiesFile = rootProject.file('keystore.properties')
-def keystoreProperties = new java.util.Properties()
-if (keystorePropertiesFile.exists()) {
+
+def envKeystorePath = System.getenv('ANDROID_KEYSTORE_PATH')?.trim()
+def envKeystorePassword = System.getenv('ANDROID_KEYSTORE_PASSWORD')
+def envKeyAlias = System.getenv('ANDROID_KEY_ALIAS')?.trim()
+def envKeyPassword = System.getenv('ANDROID_KEY_PASSWORD')
+
+def envValues = [envKeystorePath, envKeystorePassword, envKeyAlias, envKeyPassword]
+def hasAnyEnvSigning = envValues.any { it != null && !it.toString().trim().isEmpty() }
+def hasAllEnvSigning = envValues.every { it != null && !it.toString().trim().isEmpty() }
+
+def requireReleaseSigning = (project.findProperty('requireReleaseSigning')?.toString()?.trim()?.toBoolean()) ?: false
+def requireCiVersioning = (project.findProperty('requireCiVersioning')?.toString()?.trim()?.toBoolean()) ?: requireReleaseSigning
+
+def releaseStoreFile = null
+def releaseStorePassword = null
+def releaseKeyAlias = null
+def releaseKeyPassword = null
+def hasConfiguredSigning = false
+
+// Precedence:
+// 1. Complete CI environment variable configuration (overrides any local keystore.properties).
+// 2. Local android/keystore.properties configuration.
+// 3. No signing config (allowed for local dev/debug; rejected if -PrequireReleaseSigning=true).
+if (hasAnyEnvSigning) {
+    if (!hasAllEnvSigning) {
+        throw new GradleException('Incomplete ANDROID_KEYSTORE_* environment signing configuration; ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD must all be non-empty.')
+    }
+    releaseStoreFile = rootProject.file(envKeystorePath)
+    releaseStorePassword = envKeystorePassword
+    releaseKeyAlias = envKeyAlias
+    releaseKeyPassword = envKeyPassword
+    hasConfiguredSigning = true
+} else if (keystorePropertiesFile.exists()) {
+    def keystoreProperties = new java.util.Properties()
     keystorePropertiesFile.withInputStream { stream ->
         keystoreProperties.load(stream)
     }
+    def propStorePath = keystoreProperties.getProperty('storeFile')?.trim()
+    def propStorePassword = keystoreProperties.getProperty('storePassword')
+    def propKeyAlias = keystoreProperties.getProperty('keyAlias')?.trim()
+    def propKeyPassword = keystoreProperties.getProperty('keyPassword')
+
+    if (!propStorePath || !propStorePassword?.trim() || !propKeyAlias || !propKeyPassword?.trim()) {
+        throw new GradleException('android/keystore.properties is incomplete; storeFile, storePassword, keyAlias, and keyPassword must all be non-empty.')
+    }
+    releaseStoreFile = rootProject.file(propStorePath)
+    releaseStorePassword = propStorePassword
+    releaseKeyAlias = propKeyAlias
+    releaseKeyPassword = propKeyPassword
+    hasConfiguredSigning = true
+} else if (requireReleaseSigning) {
+    throw new GradleException('Release signing is required (-PrequireReleaseSigning=true), but neither complete ANDROID_KEYSTORE_* environment variables nor android/keystore.properties were provided.')
+}
+
+if (hasConfiguredSigning && (releaseStoreFile == null || !releaseStoreFile.exists() || !releaseStoreFile.isFile())) {
+    throw new GradleException('Configured release signing keystore file does not exist or is not a regular file.')
+}
+
+def hasVersionCodeProp = project.hasProperty('metagramVersionCode')
+def hasVersionNameProp = project.hasProperty('metagramVersionName')
+def ciVersionCodeRaw = hasVersionCodeProp ? project.property('metagramVersionCode')?.toString()?.trim() : null
+def ciVersionNameRaw = hasVersionNameProp ? project.property('metagramVersionName')?.toString()?.trim() : null
+
+if (requireCiVersioning && (!hasVersionCodeProp || !hasVersionNameProp)) {
+    throw new GradleException('Release build requires valid -PmetagramVersionCode (positive integer) and -PmetagramVersionName (non-empty string).')
+}
+
+def resolvedVersionCode = 1
+if (hasVersionCodeProp) {
+    if (!ciVersionCodeRaw || !ciVersionCodeRaw.isInteger()) {
+        throw new GradleException("Invalid -PmetagramVersionCode value '${ciVersionCodeRaw ?: ''}'; expected a positive integer.")
+    }
+    resolvedVersionCode = ciVersionCodeRaw.toInteger()
+    if (resolvedVersionCode <= 0) {
+        throw new GradleException("Invalid -PmetagramVersionCode value '${resolvedVersionCode}'; versionCode must be > 0.")
+    }
+}
+
+def resolvedVersionName = "1.0.0"
+if (hasVersionNameProp) {
+    if (!ciVersionNameRaw) {
+        throw new GradleException('Invalid -PmetagramVersionName; value must be a non-empty string.')
+    }
+    resolvedVersionName = ciVersionNameRaw
 }
 
 android {
@@ -19,8 +98,8 @@ android {
         applicationId "com.calculator.app"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0.0"
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -30,12 +109,12 @@ android {
     }
 
     signingConfigs {
-        if (keystorePropertiesFile.exists()) {
+        if (hasConfiguredSigning) {
             release {
-                storeFile rootProject.file(keystoreProperties.getProperty('storeFile'))
-                storePassword keystoreProperties.getProperty('storePassword')
-                keyAlias keystoreProperties.getProperty('keyAlias')
-                keyPassword keystoreProperties.getProperty('keyPassword')
+                storeFile releaseStoreFile
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
             }
         }
     }
@@ -45,7 +124,7 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            if (keystorePropertiesFile.exists()) {
+            if (hasConfiguredSigning) {
                 signingConfig signingConfigs.release
             }
         }
