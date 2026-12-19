@@ -1107,6 +1107,32 @@
           </div>
         </div>
       </section>
+
+      <section id="imageViewerModal" class="image-viewer-modal hidden" role="dialog" aria-modal="true" aria-label="Full screen image viewer" tabindex="-1">
+        <div class="image-viewer-backdrop" data-image-viewer-close></div>
+        <header class="image-viewer-topbar">
+          <div class="image-viewer-meta">
+            <strong id="imageViewerTitle">Image</strong>
+            <span id="imageViewerCounter"></span>
+          </div>
+          <div class="image-viewer-actions">
+            <button id="imageViewerResetZoomBtn" class="image-viewer-icon-btn hidden" type="button" aria-label="Reset zoom" title="Reset zoom">1x</button>
+            <button id="closeImageViewerBtn" class="image-viewer-icon-btn image-viewer-close-btn" type="button" aria-label="Close image viewer" title="Close">✕</button>
+          </div>
+        </header>
+        <div id="imageViewerStage" class="image-viewer-stage">
+          <div id="imageViewerLoading" class="image-viewer-loading hidden" aria-live="polite">
+            <span class="image-viewer-spinner" aria-hidden="true"></span>
+            <span>Loading image…</span>
+          </div>
+          <div id="imageViewerError" class="image-viewer-error hidden" role="alert">
+            <span>Unable to load this image.</span>
+          </div>
+          <img id="imageViewerImg" class="image-viewer-img" alt="Full screen image preview" draggable="false">
+        </div>
+        <button id="imageViewerPrevBtn" class="image-viewer-nav image-viewer-prev hidden" type="button" aria-label="Previous image" title="Previous">‹</button>
+        <button id="imageViewerNextBtn" class="image-viewer-nav image-viewer-next hidden" type="button" aria-label="Next image" title="Next">›</button>
+      </section>
     </main>
   </body>
 </html>

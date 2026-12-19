@@ -2,6 +2,7 @@ package com.calculator.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.app.PendingIntent
@@ -55,6 +56,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -191,6 +193,9 @@ class MainActivity : AppCompatActivity() {
     private val customTabRelayCheckRunnable = Runnable {
         checkCustomTabGoogleAuthRelayOrCancel()
     }
+    private var screenCaptureCallbackRegistered = false
+    private var lastScreenCaptureDispatchMs = 0L
+    private var screenCaptureCallback: Any? = null
 
     private val callSyncReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -909,7 +914,7 @@ class MainActivity : AppCompatActivity() {
                       if (typeof window.__metagramHandleAndroidBack === 'function') {
                         return window.__metagramHandleAndroidBack();
                       }
-                      const modals = ['accountFieldModal','passwordChangeModal','profileEditModal','profileModal','contactDetailsModal','groupModal','createGroupModal','newChatModal','shareModal','detailsModal','statusViewerModal','voicePreviewModal','videoPreviewModal'];
+                      const modals = ['imageViewerModal','accountFieldModal','passwordChangeModal','profileEditModal','profileModal','contactDetailsModal','groupModal','createGroupModal','newChatModal','shareModal','detailsModal','statusViewerModal','voicePreviewModal','videoPreviewModal'];
                       for (const id of modals) {
                         const el = document.getElementById(id);
                         if (el && !el.classList.contains('hidden')) {
@@ -984,6 +989,7 @@ class MainActivity : AppCompatActivity() {
         configureWebSettings(createdWebView.settings)
         createdWebView.addJavascriptInterface(AndroidSessionBridge(), "AndroidSession")
         createdWebView.addJavascriptInterface(AndroidCallPiPBridge(), "AndroidCallPiP")
+        createdWebView.addJavascriptInterface(AndroidAppUpdateBridge(), "AndroidAppUpdate")
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.START_SAFE_BROWSING)) {
             WebViewCompat.startSafeBrowsing(this) { }
@@ -3435,6 +3441,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    inner class AndroidAppUpdateBridge {
+        @JavascriptInterface
+        fun checkForUpdates(ignoreDismissed: Boolean) {
+            if (!isMainFrameProductionOrigin) return
+            mainHandler.post {
+                if (::appUpdateManager.isInitialized && !isCalculatorLocked && !isFinishing && !isDestroyed) {
+                    appUpdateManager.checkForUpdates(
+                        force = true,
+                        ignoreOptionalDismissal = ignoreDismissed,
+                        userInitiated = ignoreDismissed
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun getInstalledVersionInfo(): String {
+            if (!isMainFrameProductionOrigin) return "{}"
+            return if (::appUpdateManager.isInitialized) {
+                appUpdateManager.getInstalledVersionInfoJson()
+            } else {
+                JSONObject().apply {
+                    put("applicationId", BuildConfig.APPLICATION_ID)
+                    put("versionName", BuildConfig.VERSION_NAME)
+                    put("versionCode", BuildConfig.VERSION_CODE)
+                }.toString()
+            }
+        }
+    }
+
     inner class AndroidCallPiPBridge {
         @JavascriptInterface
         fun setCallState(videoActive: Boolean, muted: Boolean, cameraOff: Boolean) {
@@ -3490,6 +3526,72 @@ class MainActivity : AppCompatActivity() {
             applySystemBarMode("calculator")
         } else {
             syncSystemBarsWithWebTheme(webView)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        registerNativeScreenCaptureCallback()
+    }
+
+    override fun onStop() {
+        unregisterNativeScreenCaptureCallback()
+        super.onStop()
+    }
+
+    private fun registerNativeScreenCaptureCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        if (screenCaptureCallbackRegistered) return
+        registerScreenCaptureCallbackApi34()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun registerScreenCaptureCallbackApi34() {
+        val callback = (screenCaptureCallback as? Activity.ScreenCaptureCallback)
+            ?: Activity.ScreenCaptureCallback { handleNativeScreenCapture() }.also {
+                screenCaptureCallback = it
+            }
+        try {
+            registerScreenCaptureCallback(mainExecutor, callback)
+            screenCaptureCallbackRegistered = true
+        } catch (err: Exception) {
+            Log.w(TAG, "Unable to register ScreenCaptureCallback: ${err.message}")
+        }
+    }
+
+    private fun unregisterNativeScreenCaptureCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        if (!screenCaptureCallbackRegistered) return
+        unregisterScreenCaptureCallbackApi34()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun unregisterScreenCaptureCallbackApi34() {
+        val callback = screenCaptureCallback as? Activity.ScreenCaptureCallback ?: run {
+            screenCaptureCallbackRegistered = false
+            return
+        }
+        try {
+            unregisterScreenCaptureCallback(callback)
+        } catch (_: IllegalStateException) {
+        } catch (err: Exception) {
+            Log.w(TAG, "Unable to unregister ScreenCaptureCallback: ${err.message}")
+        } finally {
+            screenCaptureCallbackRegistered = false
+        }
+    }
+
+    private fun handleNativeScreenCapture() {
+        if (isCalculatorLocked || !MetagramAppState.isForeground) return
+        val active = webView ?: return
+        if (!isWebViewOnProductionPage(active)) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastScreenCaptureDispatchMs < 1500L) return
+        lastScreenCaptureDispatchMs = now
+        active.post {
+            if (!isFinishing && !isDestroyed && !isCalculatorLocked && webView === active) {
+                active.evaluateJavascript("window.__metagramOnNativeCapture?.('screenshot');", null)
+            }
         }
     }
 
