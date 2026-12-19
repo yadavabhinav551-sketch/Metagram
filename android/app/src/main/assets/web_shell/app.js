@@ -1685,6 +1685,9 @@ function connectSocket() {
     if (emailOtpEnabled !== undefined) applyEmailOtpEnabled(emailOtpEnabled);
     if (signupMode !== undefined) applySignupMode(signupMode);
   });
+  state.socket.on("app:ai-settings", ({ enabled } = {}) => {
+    applyVelonaAiGlobalSetting(Boolean(enabled));
+  });
   state.socket.on("presence", (presence) => {
     state.presence = presence;
     renderConversations();
@@ -2091,6 +2094,7 @@ async function checkRequiredUpdate(updateNotify = null) {
     }
     if (config.signupMode !== undefined) applySignupMode(config.signupMode);
     if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
+    if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
     if (config.animations !== undefined) applyAnimationSettings(config.animations);
     if (Array.isArray(config.iceServers) && config.iceServers.length) {
       state.iceServers = config.iceServers;
@@ -2141,6 +2145,20 @@ function applyAnimationSettings(settings = {}) {
   }
 }
 
+function applyVelonaAiGlobalSetting(enabled) {
+  const isEnabled = Boolean(enabled);
+  state.velonaAiEnabled = isEnabled;
+  if ($("openAiAssistantBtn")) $("openAiAssistantBtn").classList.toggle("hidden", !isEnabled);
+  if ($("chatAiToggleMenuBtn")) {
+    $("chatAiToggleMenuBtn").classList.toggle("hidden", !isEnabled || !state.activeConversation);
+  }
+  if ($("contactAiSection")) {
+    $("contactAiSection").classList.toggle("hidden", !isEnabled);
+  }
+  syncChatOptionsMenu();
+  window.__metagramOnAiSettings?.(isEnabled);
+}
+
 async function refreshPublicAnimationSettings() {
   const response = await fetch("/api/app-config", { cache: "no-store" });
   if (!response.ok) throw new Error(`Animation settings request failed (${response.status}).`);
@@ -2148,6 +2166,7 @@ async function refreshPublicAnimationSettings() {
   if (config.animations) applyAnimationSettings(config.animations);
   if (config.signupMode !== undefined) applySignupMode(config.signupMode);
   if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
+  if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
 }
 
 function refreshPublicAnimationSettingsWithLog() {
@@ -4029,6 +4048,11 @@ function syncChatOptionsMenu() {
   if ($("chatAfterViewingMenuBtn")) {
     $("chatAfterViewingMenuBtn").textContent = afterViewing ? "After viewing: On" : "After viewing: Off";
   }
+  if ($("chatAiToggleMenuBtn")) {
+    const showAi = Boolean(state.velonaAiEnabled);
+    $("chatAiToggleMenuBtn").classList.toggle("hidden", !showAi);
+    $("chatAiToggleMenuBtn").textContent = conversation.aiEnabled ? "AI in this chat: On" : "AI in this chat: Off";
+  }
   if ($("chatPinMenuBtn")) $("chatPinMenuBtn").textContent = conversation.pinned ? "Unpin chat" : "Pin chat";
   if ($("chatArchiveMenuBtn")) $("chatArchiveMenuBtn").textContent = conversation.archived ? "Unarchive chat" : "Archive chat";
 }
@@ -4134,6 +4158,13 @@ function showContactDetails() {
   const commonDurations = new Set([-1, 0, 1, 6, 12, 24, 72, 168, 720]);
   if ($("contactAfterViewingToggle")) {
     $("contactAfterViewingToggle").checked = disappearingValue === -1;
+  }
+  if ($("contactAiSection")) {
+    $("contactAiSection").classList.toggle("hidden", !state.velonaAiEnabled);
+  }
+  if ($("contactAiToggle")) {
+    $("contactAiToggle").checked = Boolean(conversation.aiEnabled);
+    $("contactAiToggle").disabled = !state.velonaAiEnabled;
   }
   $("contactDisappearingSelect").value = commonDurations.has(disappearingValue) ? String(disappearingValue) : "custom";
   refreshCustomSelect($("contactDisappearingSelect"));
@@ -9733,6 +9764,23 @@ $("chatOptionsMenu")?.addEventListener("click", async (event) => {
     } catch (error) {
       alert(error.message);
     }
+  } else if (button.id === "chatAiToggleMenuBtn") {
+    const conv = state.activeConversation;
+    const nextEnabled = !Boolean(conv.aiEnabled);
+    try {
+      const { conversation } = await api(`/api/conversations/${encodeURIComponent(conv.id)}/preferences`, {
+        method: "PATCH",
+        body: JSON.stringify({ aiEnabled: nextEnabled })
+      });
+      Object.assign(conv, conversation);
+      const idx = state.conversations.findIndex((item) => item.id === conv.id);
+      if (idx >= 0) state.conversations[idx] = conversation;
+      cacheConversations();
+      syncChatOptionsMenu();
+      window.__metagramOnChatAiChange?.(conv.id, Boolean(conversation.aiEnabled));
+    } catch (error) {
+      alert(error.message);
+    }
   } else if (button.id === "chatDisappearingMenuBtn") {
     showContactDetails();
   } else if (button.id === "chatPinMenuBtn") {
@@ -9856,6 +9904,18 @@ $("contactAfterViewingToggle")?.addEventListener("change", async (event) => {
     await setConversationDisappearing(conversation.id, event.currentTarget.checked ? -1 : 0);
   } catch (error) {
     event.currentTarget.checked = !event.currentTarget.checked;
+    alert(error.message);
+  }
+});
+$("contactAiToggle")?.addEventListener("change", async (event) => {
+  const conversation = currentContactDetailsConversation();
+  if (!conversation) return;
+  const nextEnabled = event.currentTarget.checked;
+  try {
+    await updateContactConversationPreferences({ aiEnabled: nextEnabled });
+    window.__metagramOnChatAiChange?.(conversation.id, nextEnabled);
+  } catch (error) {
+    event.currentTarget.checked = !nextEnabled;
     alert(error.message);
   }
 });
@@ -11219,6 +11279,8 @@ window.__metagramApp = {
   },
   getActiveConversation: () => state.activeConversation || null,
   getActiveMessages: () => state.messages || [],
+  getConversations: () => state.conversations || [],
+  isVelonaAiEnabled: () => Boolean(state.velonaAiEnabled),
   isCallActive: () => Boolean(state.call?.active),
   toggleMute: () => toggleCallMute(),
   toggleCamera: () => toggleCallCamera(),

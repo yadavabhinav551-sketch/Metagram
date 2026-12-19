@@ -774,3 +774,90 @@ body.android-pip-active .mf-modal-layer {
     height: 214px;
   }
 }
+
+/* --- Velona AI Personal Memory & Suggestions --- */
+.mf-ai-suggestions {
+  padding: 6px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mf-ai-suggestion-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(0, 168, 132, 0.28);
+  background: rgba(0, 168, 132, 0.08);
+  font-size: 12.5px;
+}
+
+.mf-ai-suggestion-item small {
+  display: block;
+  color: var(--wa-text-muted, #8696a0);
+  margin-bottom: 2px;
+}
+
+.mf-ai-suggestion-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mf-ai-memory-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mf-ai-privacy-copy {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--wa-text-muted, #8696a0);
+}
+
+.mf-memory-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--wa-line, rgba(134, 150, 160, 0.22));
+  background: rgba(134, 150, 160, 0.06);
+}
+
+.mf-memory-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.mf-memory-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--wa-line, rgba(134, 150, 160, 0.22));
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.mf-memory-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mf-memory-text {
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

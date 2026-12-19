@@ -17,7 +17,8 @@ import webPush from "web-push";
 import { MongoClient } from "mongodb";
 import nodemailer from "nodemailer";
 import * as fcmService from "./fcmService.js";
-import { createVelonaAiService } from "./services/velonaAiService.js";
+import { createVelonaAiService, sanitizeTextForAi } from "./services/velonaAiService.js";
+import { createVelonaMemoryService } from "./services/velonaMemoryService.js";
 import { createScheduledMessageService } from "./services/scheduledMessageService.js";
 import { createMetagramIdService } from "./services/metagramIdService.js";
 
@@ -578,6 +579,8 @@ const defaultDb = {
     secretCodeLoginEnabled: false,
     emailOtpEnabled: true,
     signupMode: SIGNUP_MODE_GOOGLE_AND_OTP,
+    velonaAiEnabled: true,
+    velonaAiUpdatedAt: null,
     animations: { ...DEFAULT_ANIMATIONS },
     hiddenAdminConversationIds: [],
     updateNotify: {
@@ -605,6 +608,8 @@ function normalizeDb(raw = {}) {
     signupMode: [SIGNUP_MODE_GOOGLE_ONLY, SIGNUP_MODE_GOOGLE_AND_OTP].includes(raw.admin?.signupMode)
       ? raw.admin.signupMode
       : defaultDb.admin.signupMode,
+    velonaAiEnabled: raw.admin?.velonaAiEnabled !== false,
+    velonaAiUpdatedAt: raw.admin?.velonaAiUpdatedAt || null,
     animations: normalizeAnimationSettings(raw.admin?.animations),
     hiddenAdminConversationIds: Array.isArray(raw.admin?.hiddenAdminConversationIds) ? raw.admin.hiddenAdminConversationIds : [],
     updateNotify: {
@@ -1759,6 +1764,7 @@ function hydrateConversation(conversation, user, precomputedMessages = null) {
     muted: isConversationMutedForUser(user, conversation.id),
     muteUntil: preferences.muteUntil || null,
     muteForever: Boolean(preferences.muteForever),
+    aiEnabled: Boolean(preferences.aiEnabled),
     disappearingHours: getEffectiveDisappearingHours(user, conversation.id),
     disappearingMode: isAfterViewingEnabled(user, conversation.id)
       ? "after_viewing"
@@ -2238,6 +2244,7 @@ app.get("/api/app-config", (_req, res) => {
     googleClientId: GOOGLE_CLIENT_ID,
     emailOtpEnabled: db.admin.emailOtpEnabled !== false,
     signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
+    velonaAiEnabled: isVelonaAiGloballyEnabled(),
     animations: normalizeAnimationSettings(db.admin.animations),
     iceServers: getIceServersConfig(),
     updateNotify: {
@@ -4557,6 +4564,18 @@ app.patch("/api/conversations/:id/preferences", authUser, requirePrivacyUnlocked
       }
     }
   }
+  if (req.body.aiEnabled !== undefined) {
+    if (!isVelonaAiGloballyEnabled()) {
+      return res.status(503).json({
+        error: "Velona AI is temporarily unavailable.",
+        code: "AI_GLOBALLY_DISABLED"
+      });
+    }
+    if (typeof req.body.aiEnabled !== "boolean") {
+      return res.status(400).json({ error: "Chat AI setting must be true or false." });
+    }
+    preferences.aiEnabled = req.body.aiEnabled;
+  }
   if (req.body.favorite !== undefined) preferences.favorite = req.body.favorite;
   if (req.body.contactName !== undefined) {
     const otherUserId = otherParticipant(conversation, req.user.id);
@@ -5269,6 +5288,9 @@ app.get("/api/admin/overview", authAdmin, (_req, res) => {
       secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
+      velonaAiEnabled: isVelonaAiGloballyEnabled(),
+      velonaAiUpdatedAt: db.admin.velonaAiUpdatedAt || null,
+      velonaAiConfigured: velonaAiService.getPublicStatus().configured,
       animations: normalizeAnimationSettings(db.admin.animations),
       updateNotify: {
         enabled: Boolean(updateNotify.enabled),
@@ -5694,6 +5716,14 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
   if (typeof req.body.emailOtpEnabled === "boolean") {
     db.admin.emailOtpEnabled = req.body.emailOtpEnabled;
   }
+  const velonaAiChanged = typeof req.body.velonaAiEnabled === "boolean";
+  if (req.body.velonaAiEnabled !== undefined && typeof req.body.velonaAiEnabled !== "boolean") {
+    return res.status(400).json({ error: "Velona AI setting must be true or false." });
+  }
+  if (velonaAiChanged) {
+    db.admin.velonaAiEnabled = req.body.velonaAiEnabled;
+    db.admin.velonaAiUpdatedAt = new Date().toISOString();
+  }
   if (req.body.animations !== undefined) {
     db.admin.animations = {
       ...normalizeAnimationSettings(db.admin.animations),
@@ -5737,12 +5767,21 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode
     });
   }
+  if (velonaAiChanged) {
+    io.emit("app:ai-settings", {
+      enabled: isVelonaAiGloballyEnabled(),
+      updatedAt: db.admin.velonaAiUpdatedAt || null
+    });
+  }
   res.json({
     ok: true,
     settings: {
       secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
+      velonaAiEnabled: isVelonaAiGloballyEnabled(),
+      velonaAiUpdatedAt: db.admin.velonaAiUpdatedAt || null,
+      velonaAiConfigured: velonaAiService.getPublicStatus().configured,
       animations,
       updateNotify: {
         enabled: Boolean(updateNotify.enabled),
@@ -6298,9 +6337,32 @@ app.post("/api/admin/restore", authAdmin, (req, res) => {
 
 const getAppMongoDb = () => (mongoClient ? mongoClient.db(MONGODB_DB) : null);
 
+function isVelonaAiGloballyEnabled() {
+  return db?.admin?.velonaAiEnabled !== false;
+}
+
+function requireGlobalAiEnabled(_req, res, next) {
+  if (!isVelonaAiGloballyEnabled()) {
+    return res.status(503).json({
+      error: "Velona AI is temporarily unavailable.",
+      code: "AI_GLOBALLY_DISABLED"
+    });
+  }
+  next();
+}
+
+const velonaMemoryService = createVelonaMemoryService({
+  getMongoDb: getAppMongoDb,
+  dataDir: MONGODB_URI ? null : activeDataDir,
+  sanitizeText: sanitizeTextForAi,
+  isGloballyEnabled: isVelonaAiGloballyEnabled
+});
+
 const velonaAiService = createVelonaAiService({
   getMongoDb: getAppMongoDb,
-  dataDir: MONGODB_URI ? null : activeDataDir
+  dataDir: MONGODB_URI ? null : activeDataDir,
+  memoryService: velonaMemoryService,
+  isGloballyEnabled: isVelonaAiGloballyEnabled
 });
 
 const scheduledMessageService = createScheduledMessageService({
@@ -6348,6 +6410,7 @@ const metagramIdService = createMetagramIdService({
 });
 
 Promise.allSettled([
+  velonaMemoryService.init(),
   velonaAiService.init(),
   scheduledMessageService.init().then(() => scheduledMessageService.startWorker()),
   metagramIdService.init()
@@ -6359,12 +6422,231 @@ Promise.allSettled([
   }
 });
 
+function buildPermittedConversationExcerpt(user, conversationId, messageIds = []) {
+  const conversation = db.conversations.find(
+    (c) => c.id === conversationId && c.participants.includes(user.id)
+  );
+  if (!conversation) {
+    return { ok: false, status: 404, code: "NOT_FOUND", error: "Conversation not found." };
+  }
+  const chatPrefs = user.conversationPreferences?.[conversationId] || {};
+  if (chatPrefs.aiEnabled !== true) {
+    return {
+      ok: false,
+      status: 403,
+      code: "CHAT_AI_DISABLED",
+      error: "Turn on AI for this chat before sharing its messages."
+    };
+  }
+  const allowedIds = new Set(
+    Array.isArray(messageIds) ? messageIds.slice(0, 60).map((id) => String(id)) : []
+  );
+  const baseMessages = db.messages
+    .filter((m) => m.conversationId === conversationId)
+    .filter((m) => !(m.deletedFor || []).includes(user.id) && !m.deletedForEveryone)
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  const selected = allowedIds.size > 0
+    ? baseMessages.filter((m) => allowedIds.has(m.id))
+    : baseMessages.slice(-40);
+
+  const contextText = selected
+    .map((m) => {
+      const label = m.senderId === user.id ? "Me" : "Other";
+      const body = m.text || (m.media ? `[${m.media.type || "media"}] ${m.media.originalName || ""}` : "");
+      return `${label}: ${body}`.trim();
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  const group = conversation.groupId ? db.groups.find((g) => g.id === conversation.groupId) : null;
+  const otherId = !conversation.groupId ? otherParticipant(conversation, user.id) : null;
+  const otherUser = otherId ? db.users.find((u) => u.id === otherId) : null;
+  const chatTitle = group?.name || user.contactAliases?.[otherId] || otherUser?.displayName || "Selected chat";
+  const contextLabel = `${chatTitle} (${selected.length} msgs)`;
+  return { ok: true, conversation, chatTitle, contextText, contextLabel, count: selected.length };
+}
+
 // --- Feature 1: Metagram AI Assistant (Velona AI) ---
-app.get("/api/ai/status", authUser, requirePrivacyUnlocked, (_req, res) => {
-  res.json(velonaAiService.getPublicStatus());
+app.get("/api/ai/status", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const status = velonaAiService.getPublicStatus();
+    const userSettings = await velonaMemoryService.getUserSettings(req.user.id);
+    const memories = await velonaMemoryService.listMemories(req.user.id);
+    res.json({
+      ...status,
+      userSettings: {
+        memoryEnabled: userSettings.memoryEnabled,
+        autoSuggestMemories: userSettings.autoSuggestMemories
+      },
+      memoryCategories: velonaMemoryService.getCategories(),
+      hasSavedMemories: memories.length > 0,
+      memoryCount: memories.length
+    });
+  } catch {
+    res.status(500).json({ error: "Could not load AI status." });
+  }
 });
 
-app.get("/api/ai/sessions", authUser, requirePrivacyUnlocked, async (req, res) => {
+app.get("/api/ai/settings", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const settings = await velonaMemoryService.getUserSettings(req.user.id);
+    res.json({ settings });
+  } catch {
+    res.status(500).json({ error: "Could not load AI settings." });
+  }
+});
+
+app.patch("/api/ai/settings", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
+  try {
+    const result = await velonaMemoryService.updateUserSettings(req.user.id, {
+      memoryEnabled: req.body?.memoryEnabled,
+      autoSuggestMemories: req.body?.autoSuggestMemories
+    });
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.json({ ok: true, settings: result.settings });
+  } catch {
+    res.status(500).json({ error: "Could not update AI settings." });
+  }
+});
+
+// Privacy exception: authenticated users can always view and delete their saved memories, even while global AI is OFF.
+app.get("/api/ai/memory", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const category = req.query.category ? String(req.query.category) : null;
+    const memories = await velonaMemoryService.listMemories(req.user.id, { category });
+    const settings = await velonaMemoryService.getUserSettings(req.user.id);
+    res.json({
+      memories,
+      categories: velonaMemoryService.getCategories(),
+      settings: {
+        memoryEnabled: settings.memoryEnabled,
+        autoSuggestMemories: settings.autoSuggestMemories
+      },
+      globallyDisabled: !isVelonaAiGloballyEnabled()
+    });
+  } catch {
+    res.status(500).json({ error: "Could not load AI memories." });
+  }
+});
+
+app.post("/api/ai/memory", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
+  try {
+    const { category, title = "", content = "", sourceType = "manual" } = req.body || {};
+    const result = await velonaMemoryService.createMemory(req.user.id, {
+      category,
+      title,
+      content,
+      sourceType: sourceType === "suggested_approved" ? "suggested_approved" : "manual",
+      approvedByUser: true
+    });
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.status(201).json({ ok: true, memory: result.memory });
+  } catch {
+    res.status(500).json({ error: "Could not save AI memory." });
+  }
+});
+
+app.patch("/api/ai/memory/:id", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
+  try {
+    const result = await velonaMemoryService.updateMemory(req.user.id, req.params.id, {
+      category: req.body?.category,
+      title: req.body?.title,
+      content: req.body?.content
+    });
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.json({ ok: true, memory: result.memory });
+  } catch {
+    res.status(500).json({ error: "Could not update AI memory." });
+  }
+});
+
+app.delete("/api/ai/memory/:id", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const deleted = await velonaMemoryService.deleteMemory(req.user.id, req.params.id);
+    if (!deleted) return res.status(404).json({ error: "Memory not found." });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: "Could not delete AI memory." });
+  }
+});
+
+app.post("/api/ai/memory/from-chat", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
+  try {
+    const {
+      conversationId = null,
+      messageIds = [],
+      consentAccepted = false,
+      saveAsMemory = false
+    } = req.body || {};
+
+    if (!conversationId) {
+      return res.status(400).json({ error: "Select a conversation first." });
+    }
+    if (!consentAccepted) {
+      return res.status(400).json({
+        error: "Please confirm permission before creating memory from chat messages.",
+        code: "CONSENT_REQUIRED"
+      });
+    }
+
+    const excerpt = buildPermittedConversationExcerpt(req.user, String(conversationId), messageIds);
+    if (!excerpt.ok) {
+      return res.status(excerpt.status || 403).json({ error: excerpt.error, code: excerpt.code });
+    }
+    if (!excerpt.contextText) {
+      return res.status(400).json({ error: "No visible messages found in this chat." });
+    }
+
+    const summarized = await velonaAiService.summarizeMessagesForMemory({
+      userId: req.user.id,
+      contextText: excerpt.contextText,
+      title: excerpt.chatTitle,
+      consentAccepted: true
+    });
+    if (!summarized.ok) {
+      return res.status(summarized.status || 400).json({ error: summarized.error, code: summarized.code });
+    }
+
+    await velonaMemoryService.upsertChatSummary(req.user.id, {
+      conversationId: String(conversationId),
+      title: excerpt.chatTitle,
+      summary: summarized.summary
+    });
+
+    let memory = null;
+    if (saveAsMemory) {
+      const created = await velonaMemoryService.createMemory(req.user.id, {
+        category: "conversation_summaries",
+        title: `Chat: ${excerpt.chatTitle}`.slice(0, 80),
+        content: summarized.summary,
+        sourceType: "chat_summary",
+        sourceConversationId: String(conversationId),
+        approvedByUser: true
+      });
+      if (!created.ok) {
+        return res.status(created.status || 400).json({ error: created.error, code: created.code });
+      }
+      memory = created.memory;
+    }
+
+    res.json({
+      ok: true,
+      summary: summarized.summary,
+      chatTitle: excerpt.chatTitle,
+      memory
+    });
+  } catch {
+    res.status(500).json({ error: "Could not summarize conversation for AI memory." });
+  }
+});
+
+app.get("/api/ai/sessions", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
   try {
     const sessions = await velonaAiService.listSessions(req.user.id);
     res.json({ sessions });
@@ -6373,7 +6655,7 @@ app.get("/api/ai/sessions", authUser, requirePrivacyUnlocked, async (req, res) =
   }
 });
 
-app.post("/api/ai/sessions", authUser, requirePrivacyUnlocked, async (req, res) => {
+app.post("/api/ai/sessions", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
   try {
     const session = await velonaAiService.createSession(req.user.id, req.body?.title);
     res.status(201).json({ session });
@@ -6382,7 +6664,7 @@ app.post("/api/ai/sessions", authUser, requirePrivacyUnlocked, async (req, res) 
   }
 });
 
-app.get("/api/ai/sessions/:id", authUser, requirePrivacyUnlocked, async (req, res) => {
+app.get("/api/ai/sessions/:id", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
   try {
     const session = await velonaAiService.getSession(req.user.id, req.params.id);
     if (!session) return res.status(404).json({ error: "AI session not found." });
@@ -6392,7 +6674,7 @@ app.get("/api/ai/sessions/:id", authUser, requirePrivacyUnlocked, async (req, re
   }
 });
 
-app.delete("/api/ai/sessions/:id", authUser, requirePrivacyUnlocked, async (req, res) => {
+app.delete("/api/ai/sessions/:id", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
   try {
     const deleted = await velonaAiService.deleteSession(req.user.id, req.params.id);
     if (!deleted) return res.status(404).json({ error: "AI session not found." });
@@ -6402,7 +6684,7 @@ app.delete("/api/ai/sessions/:id", authUser, requirePrivacyUnlocked, async (req,
   }
 });
 
-app.post("/api/ai/chat", authUser, requirePrivacyUnlocked, async (req, res) => {
+app.post("/api/ai/chat", authUser, requirePrivacyUnlocked, requireGlobalAiEnabled, async (req, res) => {
   try {
     const {
       sessionId = null,
@@ -6417,36 +6699,28 @@ app.post("/api/ai/chat", authUser, requirePrivacyUnlocked, async (req, res) => {
 
     let contextText = "";
     let contextLabel = "";
+    let authorizedConversationId = null;
 
     if (conversationId && Array.isArray(messageIds) && messageIds.length > 0) {
       if (!consentAccepted) {
-        return res.status(400).json({ error: "Please confirm permission before sharing chat messages with Velona AI." });
+        return res.status(400).json({
+          error: "Please confirm permission before sharing chat messages with Velona AI.",
+          code: "CONSENT_REQUIRED"
+        });
       }
-      const conversation = db.conversations.find(
-        (c) => c.id === conversationId && c.participants.includes(req.user.id)
-      );
-      if (!conversation) {
-        return res.status(404).json({ error: "Conversation not found." });
+      const excerpt = buildPermittedConversationExcerpt(req.user, String(conversationId), messageIds);
+      if (!excerpt.ok) {
+        return res.status(excerpt.status || 403).json({ error: excerpt.error, code: excerpt.code });
       }
-      const allowedIds = new Set(messageIds.slice(0, 60).map((id) => String(id)));
-      const selected = db.messages
-        .filter((m) => m.conversationId === conversationId && allowedIds.has(m.id))
-        .filter((m) => !(m.deletedFor || []).includes(req.user.id) && !m.deletedForEveryone)
-        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-      if (selected.length) {
-        contextText = selected
-          .map((m) => {
-            const label = m.senderId === req.user.id ? "Me" : "Other";
-            const body = m.text || (m.media ? `[${m.media.type || "media"}] ${m.media.originalName || ""}` : "");
-            return `${label}: ${body}`.trim();
-          })
-          .join("\n");
-        const group = conversation.groupId ? db.groups.find((g) => g.id === conversation.groupId) : null;
-        contextLabel = group ? `${group.name} (${selected.length} msgs)` : `Selected chat (${selected.length} msgs)`;
-      }
+      contextText = excerpt.contextText;
+      contextLabel = excerpt.contextLabel;
+      authorizedConversationId = String(conversationId);
     } else if (String(manualContextText || "").trim()) {
       if (!consentAccepted) {
-        return res.status(400).json({ error: "Please confirm permission before sharing pasted messages with Velona AI." });
+        return res.status(400).json({
+          error: "Please confirm permission before sharing pasted messages with Velona AI.",
+          code: "CONSENT_REQUIRED"
+        });
       }
       contextText = String(manualContextText).trim();
       contextLabel = "Provided text";
@@ -6460,12 +6734,18 @@ app.post("/api/ai/chat", authUser, requirePrivacyUnlocked, async (req, res) => {
       contextText,
       contextLabel,
       targetLanguage,
-      consentAccepted: Boolean(consentAccepted)
+      consentAccepted: Boolean(consentAccepted),
+      authorizedConversationId
     });
     if (!result.ok) {
       return res.status(result.status || 400).json({ error: result.error, code: result.code });
     }
-    res.json({ ok: true, session: result.session, reply: result.reply });
+    res.json({
+      ok: true,
+      session: result.session,
+      reply: result.reply,
+      memorySuggestions: result.memorySuggestions || []
+    });
   } catch {
     res.status(500).json({ error: "AI request failed unexpectedly." });
   }

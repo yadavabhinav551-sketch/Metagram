@@ -10,15 +10,22 @@
   "use strict";
 
   const AI_TASKS = [
-    { id: "chat", label: "Chat" },
-    { id: "smart_reply", label: "Smart Reply" },
-    { id: "write", label: "Write" },
-    { id: "rewrite", label: "Rewrite" },
+    { id: "chat", label: "Ask AI" },
+    { id: "write", label: "Write something" },
+    { id: "rewrite", label: "Improve writing" },
     { id: "translate", label: "Translate" },
-    { id: "summarize", label: "Summarize" },
-    { id: "extract", label: "Extract Info" },
-    { id: "understand_chat", label: "Understand" }
+    { id: "summarize", label: "Summarize" }
   ];
+
+  const MEMORY_CATEGORY_LABELS = {
+    profile: "Personal profile",
+    communication_style: "Communication style",
+    interests: "Interests",
+    projects_goals: "Projects and goals",
+    preferences: "Preferences",
+    conversation_facts: "Conversation facts",
+    conversation_summaries: "Chat summaries"
+  };
 
   const getApp = () => window.__metagramApp || null;
   const $ = (id) => document.getElementById(id);
@@ -95,7 +102,7 @@
             <div class="mf-header-title">
               <div>
                 <strong>Metagram AI Assistant</strong>
-                <small>Powered by Velona AI · Auto model routing · Hindi &amp; English</small>
+                <small>Simple assistant for Hindi &amp; English · Private by default</small>
               </div>
               <span id="mfAiStatusBadge" class="mf-badge muted">Checking...</span>
             </div>
@@ -110,6 +117,7 @@
               <div id="mfAiTaskChips" class="mf-ai-tasks"></div>
               <div id="mfAiStatusNote" class="mf-status-note hidden" style="margin:0 14px 6px"></div>
               <div id="mfAiMessages" class="mf-ai-messages"></div>
+              <div id="mfAiSuggestions" class="mf-ai-suggestions hidden"></div>
               <div id="mfAiContextBox" class="mf-ai-context-box hidden">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                   <strong id="mfAiContextLabel">Shared context</strong>
@@ -213,6 +221,7 @@
   // Feature 1: Metagram AI Assistant Logic
   // ==================================================
   const aiState = {
+    enabled: false,
     configured: false,
     sessions: [],
     activeSessionId: null,
@@ -221,7 +230,10 @@
     sharedConversationId: null,
     sharedMessageIds: [],
     sharedManualText: "",
-    sharedLabel: ""
+    sharedLabel: "",
+    suggestions: [],
+    memoryFilter: "",
+    editingMemoryId: null
   };
 
   function renderAiTasks() {
@@ -275,15 +287,49 @@
     }
   }
 
+  function renderAiSuggestions() {
+    const host = $("mfAiSuggestions");
+    if (!host) return;
+    if (!aiState.enabled || !aiState.suggestions.length) {
+      host.innerHTML = "";
+      host.classList.add("hidden");
+      return;
+    }
+    host.classList.remove("hidden");
+    host.innerHTML = aiState.suggestions.map((s, idx) => `
+      <div class="mf-ai-suggestion-item">
+        <div>
+          <small>Suggested memory · ${esc(MEMORY_CATEGORY_LABELS[s.category] || s.category)}</small>
+          <div>${esc(s.content)}</div>
+        </div>
+        <div class="mf-ai-suggestion-actions">
+          <button class="mf-btn primary sm" type="button" data-ai-save-sugg="${idx}">Save</button>
+          <button class="mf-btn sm" type="button" data-ai-dismiss-sugg="${idx}">Dismiss</button>
+        </div>
+      </div>
+    `).join("");
+  }
+
   async function refreshAiStatusAndSessions() {
     const badge = $("mfAiStatusBadge");
     try {
       const status = await api("/api/ai/status");
+      aiState.enabled = Boolean(status.enabled);
       aiState.configured = Boolean(status.configured);
-      badge.textContent = aiState.configured ? "Velona AI Ready" : "Setup Needed";
+      if (!aiState.enabled) {
+        badge.textContent = "Unavailable";
+        badge.className = "mf-badge danger";
+        showBanner($("mfAiStatusNote"), "Velona AI is temporarily unavailable.", "error");
+        $("mfAiSendBtn").disabled = true;
+        $("mfAiModal").classList.add("hidden");
+        clearAiContext();
+        return false;
+      }
+      $("mfAiSendBtn").disabled = !aiState.configured;
+      badge.textContent = aiState.configured ? "Ready" : "Not ready";
       badge.className = `mf-badge${aiState.configured ? "" : " warn"}`;
       if (!aiState.configured) {
-        showBanner($("mfAiStatusNote"), "Velona AI is ready to activate once VELONA_API_KEY and VELONA_DEFAULT_MODEL are configured on the server.", "");
+        showBanner($("mfAiStatusNote"), "Metagram AI is not configured on the server yet.", "");
       } else {
         showBanner($("mfAiStatusNote"), "");
       }
@@ -291,6 +337,7 @@
       badge.textContent = "Offline";
       badge.className = "mf-badge danger";
       showBanner($("mfAiStatusNote"), err.message || "Could not check AI status.", "error");
+      return false;
     }
 
     try {
@@ -298,15 +345,298 @@
       aiState.sessions = Array.isArray(sessions) ? sessions : [];
       renderAiSessions();
     } catch {}
+    return true;
   }
 
   async function openAiAssistant() {
     ensureModals();
+    const ok = await refreshAiStatusAndSessions();
+    if (!ok || !aiState.enabled) return;
     renderAiTasks();
     renderAiMessages();
+    renderAiSuggestions();
     renderAiContextBox();
     $("mfAiModal").classList.remove("hidden");
-    await refreshAiStatusAndSessions();
+  }
+
+  async function renderProfileAiCard() {
+    const section = $("mfProfileAiSection");
+    const host = $("mfProfileAiCard");
+    if (!section || !host) return;
+    if (!getApp()?.getUser?.()) {
+      section.classList.add("hidden");
+      host.innerHTML = "";
+      return;
+    }
+
+    let status;
+    let memData;
+    try {
+      status = await api("/api/ai/status");
+      const filterQuery = status.enabled && aiState.memoryFilter
+        ? `?category=${encodeURIComponent(aiState.memoryFilter)}`
+        : "";
+      memData = await api(`/api/ai/memory${filterQuery}`);
+    } catch {
+      section.classList.add("hidden");
+      host.innerHTML = "";
+      return;
+    }
+
+    const setProfileSectionHeader = (aiOn) => {
+      const icon = $("mfProfileAiIcon");
+      const title = $("mfProfileAiTitle");
+      const subtitle = $("mfProfileAiSubtitle");
+      if (aiOn) {
+        if (icon) icon.textContent = "AI";
+        if (title) title.textContent = "Velona AI & Memory";
+        if (subtitle) subtitle.textContent = "Manage what the AI assistant can remember about you";
+      } else {
+        if (icon) icon.textContent = "DP";
+        if (title) title.textContent = "Saved Data & Privacy";
+        if (subtitle) subtitle.textContent = "View or delete previously saved account data";
+      }
+    };
+
+    const globallyEnabled = Boolean(status.enabled);
+    aiState.enabled = globallyEnabled;
+    const memories = Array.isArray(memData.memories) ? memData.memories : [];
+    const settings = memData.settings || { memoryEnabled: true, autoSuggestMemories: true };
+    const categories = Array.isArray(memData.categories) ? memData.categories : [];
+
+    // When global AI is OFF: hide all AI branding/controls. Only show neutral "Saved Data & Privacy"
+    // read/delete view if previously saved memories exist.
+    if (!globallyEnabled) {
+      aiState.editingMemoryId = null;
+      aiState.memoryFilter = "";
+      setProfileSectionHeader(false);
+      if (!memories.length) {
+        section.classList.add("hidden");
+        host.innerHTML = "";
+        return;
+      }
+      section.classList.remove("hidden");
+      host.innerHTML = `
+        <div class="mf-ai-memory-card">
+          <div class="mf-status-note">You can view or delete previously saved account data below. Adding and editing are currently unavailable.</div>
+          <div class="mf-memory-list">
+            ${memories.map((m) => `
+              <div class="mf-memory-item">
+                <div class="mf-memory-head">
+                  <span class="mf-badge muted">${esc(MEMORY_CATEGORY_LABELS[m.category] || m.category)}</span>
+                  <button class="mf-btn danger sm" type="button" data-mem-del="${esc(m.id)}">Delete</button>
+                </div>
+                ${m.title ? `<strong>${esc(m.title)}</strong>` : ""}
+                <div class="mf-memory-text">${esc(m.content)}</div>
+              </div>
+            `).join("")}
+          </div>
+          <div id="mfProfileAiNote" class="mf-status-note hidden"></div>
+        </div>
+      `;
+      host.querySelectorAll("[data-mem-del]").forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            await api(`/api/ai/memory/${encodeURIComponent(btn.dataset.memDel)}`, { method: "DELETE" });
+            await renderProfileAiCard();
+          } catch (err) {
+            btn.disabled = false;
+            showBanner($("mfProfileAiNote"), err.message || "Could not delete saved item.", "error");
+          }
+        };
+      });
+      return;
+    }
+
+    setProfileSectionHeader(true);
+    section.classList.remove("hidden");
+    const authorizedConvs = (getApp()?.getConversations?.() || []).filter((c) => Boolean(c.aiEnabled));
+    const editingItem = aiState.editingMemoryId ? memories.find((m) => m.id === aiState.editingMemoryId) : null;
+    const catOptions = categories.map(
+      (c) => `<option value="${esc(c.id)}"${(editingItem?.category || "profile") === c.id ? " selected" : ""}>${esc(c.label)}</option>`
+    ).join("");
+    const filterOptions = `<option value="">All categories</option>` + categories.map(
+      (c) => `<option value="${esc(c.id)}"${aiState.memoryFilter === c.id ? " selected" : ""}>${esc(c.label)}</option>`
+    ).join("");
+
+    host.innerHTML = `
+      <div class="mf-ai-memory-card">
+        <p class="mf-ai-privacy-copy">Personal AI memory is private to your account and separate from your chat history. Sensitive details (emails, phone numbers, tokens) are automatically removed before sending to Velona AI. AI never sends chat messages automatically.</p>
+        <label class="setting-toggle profile-setting-row">
+          <input id="mfMemoryEnabledToggle" type="checkbox"${settings.memoryEnabled ? " checked" : ""}>
+          <span>
+            <strong>Personal AI memory</strong>
+            <small>Let Velona AI use your saved preferences and facts for more helpful answers.</small>
+          </span>
+        </label>
+        <label class="setting-toggle profile-setting-row">
+          <input id="mfAutoSuggestMemoryToggle" type="checkbox"${settings.autoSuggestMemories ? " checked" : ""}>
+          <span>
+            <strong>Suggest memories</strong>
+            <small>Offer optional one-tap suggestions to save. Nothing is saved without your approval.</small>
+          </span>
+        </label>
+
+        <div class="mf-memory-form">
+          <strong style="font-size:13.5px;">${editingItem ? "Edit memory" : "Add personal information"}</strong>
+          <select id="mfMemoryCategory" class="mf-input">${catOptions}</select>
+          <input id="mfMemoryTitle" class="mf-input" maxlength="80" placeholder="Short label (optional)" value="${esc(editingItem?.title || "")}">
+          <textarea id="mfMemoryContent" class="mf-textarea" maxlength="600" placeholder="Example: Reply in Hinglish, keep answers concise, I am building a Node.js app...">${esc(editingItem?.content || "")}</textarea>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            ${editingItem ? `<button id="mfMemoryCancelEditBtn" class="mf-btn sm" type="button">Cancel</button>` : ""}
+            <button id="mfMemorySaveBtn" class="mf-btn primary sm" type="button">${editingItem ? "Update memory" : "Save memory"}</button>
+          </div>
+        </div>
+
+        <div class="mf-memory-form">
+          <strong style="font-size:13.5px;">Add summary from an authorized chat</strong>
+          ${authorizedConvs.length ? `
+            <select id="mfMemoryChatSelect" class="mf-input">
+              ${authorizedConvs.map((c) => `<option value="${esc(c.id)}">${esc(c.group?.name || c.members?.find((m) => m.id !== getApp()?.getUser?.()?.id)?.contactName || c.members?.find((m) => m.id !== getApp()?.getUser?.()?.id)?.displayName || "Chat")}</option>`).join("")}
+            </select>
+            <label class="mf-ai-consent-row">
+              <input id="mfMemoryChatConsent" type="checkbox">
+              <span>I give permission to summarize recent visible messages from this chat into my personal AI memory.</span>
+            </label>
+            <button id="mfMemoryFromChatBtn" class="mf-btn sm" type="button">Summarize &amp; save to memory</button>
+          ` : `<small style="color:var(--wa-text-muted,#8696a0);">No chats have AI turned on yet. Chat AI is off by default — open a chat and enable "AI in this chat" from the menu to authorize it.</small>`}
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13.5px;">Saved memories (${memories.length})</strong>
+          <select id="mfMemoryFilterSelect" class="mf-input" style="width:auto;min-width:150px;">${filterOptions}</select>
+        </div>
+        <div id="mfProfileAiNote" class="mf-status-note hidden"></div>
+        <div class="mf-memory-list">
+          ${memories.length ? memories.map((m) => `
+            <div class="mf-memory-item">
+              <div class="mf-memory-head">
+                <span class="mf-badge muted">${esc(MEMORY_CATEGORY_LABELS[m.category] || m.category)}</span>
+                <div style="display:flex;gap:6px;">
+                  <button class="mf-btn sm" type="button" data-mem-edit="${esc(m.id)}">Edit</button>
+                  <button class="mf-btn danger sm" type="button" data-mem-del="${esc(m.id)}">Delete</button>
+                </div>
+              </div>
+              ${m.title ? `<strong>${esc(m.title)}</strong>` : ""}
+              <div class="mf-memory-text">${esc(m.content)}</div>
+            </div>
+          `).join("") : `<div class="mf-empty" style="padding:12px;">No saved memories yet.</div>`}
+        </div>
+      </div>
+    `;
+
+    $("mfMemoryEnabledToggle").onchange = async (e) => {
+      const checked = e.target.checked;
+      try {
+        await api("/api/ai/settings", { method: "PATCH", body: JSON.stringify({ memoryEnabled: checked }) });
+        showBanner($("mfProfileAiNote"), checked ? "Personal AI memory enabled." : "Personal AI memory disabled.", "success");
+      } catch (err) {
+        e.target.checked = !checked;
+        showBanner($("mfProfileAiNote"), err.message || "Could not update setting.", "error");
+      }
+    };
+
+    $("mfAutoSuggestMemoryToggle").onchange = async (e) => {
+      const checked = e.target.checked;
+      try {
+        await api("/api/ai/settings", { method: "PATCH", body: JSON.stringify({ autoSuggestMemories: checked }) });
+        showBanner($("mfProfileAiNote"), checked ? "Memory suggestions enabled." : "Memory suggestions disabled.", "success");
+      } catch (err) {
+        e.target.checked = !checked;
+        showBanner($("mfProfileAiNote"), err.message || "Could not update setting.", "error");
+      }
+    };
+
+    $("mfMemoryFilterSelect").onchange = (e) => {
+      aiState.memoryFilter = e.target.value;
+      renderProfileAiCard();
+    };
+
+    if ($("mfMemoryCancelEditBtn")) {
+      $("mfMemoryCancelEditBtn").onclick = () => {
+        aiState.editingMemoryId = null;
+        renderProfileAiCard();
+      };
+    }
+
+    $("mfMemorySaveBtn").onclick = async () => {
+      const category = $("mfMemoryCategory").value;
+      const title = $("mfMemoryTitle").value.trim();
+      const content = $("mfMemoryContent").value.trim();
+      if (!content) {
+        showBanner($("mfProfileAiNote"), "Enter memory content first.", "error");
+        return;
+      }
+      const btn = $("mfMemorySaveBtn");
+      btn.disabled = true;
+      try {
+        if (aiState.editingMemoryId) {
+          await api(`/api/ai/memory/${encodeURIComponent(aiState.editingMemoryId)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ category, title, content })
+          });
+          aiState.editingMemoryId = null;
+        } else {
+          await api("/api/ai/memory", {
+            method: "POST",
+            body: JSON.stringify({ category, title, content })
+          });
+        }
+        await renderProfileAiCard();
+        showBanner($("mfProfileAiNote"), "Memory saved.", "success");
+      } catch (err) {
+        btn.disabled = false;
+        showBanner($("mfProfileAiNote"), err.message || "Could not save memory.", "error");
+      }
+    };
+
+    if ($("mfMemoryFromChatBtn")) {
+      $("mfMemoryFromChatBtn").onclick = async () => {
+        const convId = $("mfMemoryChatSelect").value;
+        const consentAccepted = Boolean($("mfMemoryChatConsent").checked);
+        if (!consentAccepted) {
+          showBanner($("mfProfileAiNote"), "Tick the permission checkbox before summarizing this chat.", "error");
+          return;
+        }
+        const btn = $("mfMemoryFromChatBtn");
+        btn.disabled = true;
+        showBanner($("mfProfileAiNote"), "Creating compact summary...");
+        try {
+          await api("/api/ai/memory/from-chat", {
+            method: "POST",
+            timeoutMs: 60000,
+            body: JSON.stringify({ conversationId: convId, consentAccepted: true, saveAsMemory: true })
+          });
+          await renderProfileAiCard();
+          showBanner($("mfProfileAiNote"), "Chat summary saved to your AI memory.", "success");
+        } catch (err) {
+          btn.disabled = false;
+          showBanner($("mfProfileAiNote"), err.message || "Could not summarize chat.", "error");
+        }
+      };
+    }
+
+    host.querySelectorAll("[data-mem-edit]").forEach((btn) => {
+      btn.onclick = () => {
+        aiState.editingMemoryId = btn.dataset.memEdit;
+        renderProfileAiCard();
+      };
+    });
+
+    host.querySelectorAll("[data-mem-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/ai/memory/${encodeURIComponent(btn.dataset.memDel)}`, { method: "DELETE" });
+          if (aiState.editingMemoryId === btn.dataset.memDel) aiState.editingMemoryId = null;
+          await renderProfileAiCard();
+        } catch (err) {
+          btn.disabled = false;
+          showBanner($("mfProfileAiNote"), err.message || "Could not delete memory.", "error");
+        }
+      };
+    });
   }
 
   async function loadAiSession(sessionId) {
@@ -743,7 +1073,10 @@
     $("openScheduleBtn")?.addEventListener("click", () => openScheduleModal());
     $("toggleMinimizeCallBtn")?.addEventListener("click", () => setMiniCallMinimized(!miniCallMinimized));
     $("togglePipCallBtn")?.addEventListener("click", () => toggleBrowserOrNativePip());
-    $("profileBtn")?.addEventListener("click", () => setTimeout(renderProfileMetagramIdCard, 80));
+    $("profileBtn")?.addEventListener("click", () => setTimeout(() => {
+      renderProfileMetagramIdCard();
+      renderProfileAiCard();
+    }, 80));
 
     // Close modal buttons
     $("mfAiCloseBtn").addEventListener("click", () => $("mfAiModal").classList.add("hidden"));
@@ -805,9 +1138,17 @@
     $("mfAiAttachChatBtn").addEventListener("click", () => {
       const app = getApp();
       const conv = app?.getActiveConversation?.();
+      if (!conv) {
+        showBanner($("mfAiStatusNote"), "Open a conversation first, or use 'Paste messages'.", "");
+        return;
+      }
+      if (!conv.aiEnabled) {
+        showBanner($("mfAiStatusNote"), "AI is off for this chat. Open the chat menu (⋮) and turn on 'AI in this chat' before sharing its messages.", "error");
+        return;
+      }
       const msgs = (app?.getActiveMessages?.() || []).filter((m) => m.id && !m.pending && !m.deliveryFailed).slice(-20);
-      if (!conv || !msgs.length) {
-        showBanner($("mfAiStatusNote"), "Open a conversation with messages first, or use 'Paste messages'.", "");
+      if (!msgs.length) {
+        showBanner($("mfAiStatusNote"), "This chat has no visible messages yet, or use 'Paste messages'.", "");
         return;
       }
       aiState.sharedConversationId = conv.id;
@@ -817,6 +1158,39 @@
       $("mfAiConsentCheckbox").checked = false;
       renderAiContextBox();
       showBanner($("mfAiStatusNote"), "Tick the permission checkbox below before sending shared chat messages.", "");
+    });
+    $("mfAiSuggestions").addEventListener("click", async (e) => {
+      const saveBtn = e.target.closest("[data-ai-save-sugg]");
+      const dismissBtn = e.target.closest("[data-ai-dismiss-sugg]");
+      if (dismissBtn) {
+        const idx = Number(dismissBtn.dataset.aiDismissSugg);
+        aiState.suggestions.splice(idx, 1);
+        renderAiSuggestions();
+        return;
+      }
+      if (saveBtn) {
+        const idx = Number(saveBtn.dataset.aiSaveSugg);
+        const item = aiState.suggestions[idx];
+        if (!item) return;
+        saveBtn.disabled = true;
+        try {
+          await api("/api/ai/memory", {
+            method: "POST",
+            body: JSON.stringify({
+              category: item.category,
+              title: item.title,
+              content: item.content,
+              sourceType: "suggested_approved"
+            })
+          });
+          aiState.suggestions.splice(idx, 1);
+          renderAiSuggestions();
+          showBanner($("mfAiStatusNote"), "Saved to your AI memory.", "success");
+        } catch (err) {
+          saveBtn.disabled = false;
+          showBanner($("mfAiStatusNote"), err.message || "Could not save suggested memory.", "error");
+        }
+      }
     });
     $("mfAiPasteContextBtn").addEventListener("click", () => {
       const text = window.prompt("Paste the messages you want Metagram AI to analyze:");
@@ -858,10 +1232,12 @@
         });
         aiState.activeSessionId = res.session.id;
         aiState.activeMessages = res.session.messages || [];
+        aiState.suggestions = Array.isArray(res.memorySuggestions) ? res.memorySuggestions : [];
         $("mfAiInput").value = "";
         clearAiContext();
         showBanner($("mfAiStatusNote"), "");
         renderAiMessages();
+        renderAiSuggestions();
         await refreshAiStatusAndSessions();
       } catch (err) {
         showBanner($("mfAiStatusNote"), err.message || "AI request failed.", "error");
@@ -986,6 +1362,30 @@
       }
     };
 
+    // Real-time Admin global AI ON/OFF sync
+    window.__metagramOnAiSettings = (enabled) => {
+      aiState.enabled = Boolean(enabled);
+      if (!enabled) {
+        $("mfAiModal")?.classList.add("hidden");
+        clearAiContext();
+        aiState.suggestions = [];
+        renderAiSuggestions();
+      }
+      if ($("profileModal") && !$("profileModal").classList.contains("hidden")) {
+        renderProfileAiCard();
+      }
+    };
+
+    // Sync staged shared context if user disables AI for the active chat
+    window.__metagramOnChatAiChange = (conversationId, enabled) => {
+      if (!enabled && aiState.sharedConversationId === conversationId) {
+        clearAiContext();
+      }
+      if ($("profileModal") && !$("profileModal").classList.contains("hidden")) {
+        renderProfileAiCard();
+      }
+    };
+
     // Deep link handling for /id/<handle>
     const match = location.pathname.match(/^\/id\/([a-zA-Z0-9._]+)/);
     if (match) {
@@ -1001,6 +1401,7 @@
     openScheduleModal,
     openQrScannerModal,
     renderProfileMetagramIdCard,
+    renderProfileAiCard,
     setMiniCallMinimized
   };
 

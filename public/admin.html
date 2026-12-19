@@ -312,6 +312,15 @@
                 </section>
 
                 <section class="panel settings-card">
+                  <div class="section-heading"><div><h3>Velona AI</h3><p>Master control for the Metagram AI assistant across the website and Android app.</p></div></div>
+                  <label class="setting-toggle">
+                    <input id="velonaAiToggle" type="checkbox">
+                    <span><strong>Enable Velona AI globally</strong><small>When turned off, all AI screens, chat controls, API requests, and new memory edits are blocked server-side. Saved memories remain intact so users can still view or delete them.</small></span>
+                  </label>
+                  <small id="velonaAiStatus" class="settings-note" role="status" aria-live="polite"></small>
+                </section>
+
+                <section class="panel settings-card">
                   <div class="section-heading"><div><h3>Administrator credentials</h3><p>Update your sign-in details using a verified method.</p></div></div>
                   <section class="admin-credentials-panel">
                     <p>Current email <strong id="adminCurrentEmail"></strong></p>
