@@ -174,7 +174,7 @@ tasks.register('syncWebShellAssets') {
     if (publicWebDir.exists()) {
         inputs.files(
             fileTree(publicWebDir) {
-                include 'index.html', 'styles.css', 'app.js', 'offline.html', 'manifest.json', 'icon.svg', 'service-worker.js', 'icons/*.png'
+                include 'index.html', 'styles.css', 'app.js', 'metagram-features.css', 'metagram-features.js', 'vendor/qrcode-mini.js', 'offline.html', 'manifest.json', 'icon.svg', 'service-worker.js', 'icons/*.png'
             }
         )
     }
@@ -189,7 +189,7 @@ tasks.register('syncWebShellAssets') {
         }
         copy {
             from(publicWebDir) {
-                include 'index.html', 'styles.css', 'app.js', 'offline.html', 'manifest.json', 'icon.svg', 'service-worker.js', 'icons/*.png'
+                include 'index.html', 'styles.css', 'app.js', 'metagram-features.css', 'metagram-features.js', 'vendor/qrcode-mini.js', 'offline.html', 'manifest.json', 'icon.svg', 'service-worker.js', 'icons/*.png'
             }
             into webShellAssetsDir
         }

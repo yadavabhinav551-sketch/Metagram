@@ -1,0 +1,776 @@
+/* Metagram Additive Features Stylesheet:
+ * 1. Metagram AI Assistant (Velona AI)
+ * 2. Schedule Messages
+ * 3. Floating Mini Call & Android PiP
+ * 4. Metagram ID + QR Code & Scanner
+ */
+
+/* --- Shared modal shell helpers --- */
+.mf-modal-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(6, 12, 16, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.mf-modal-layer.hidden {
+  display: none !important;
+}
+
+.mf-card {
+  display: flex;
+  flex-direction: column;
+  width: min(520px, 100%);
+  max-height: min(88dvh, 720px);
+  overflow: hidden;
+  border: 1px solid var(--wa-line, rgba(134, 150, 160, 0.22));
+  border-radius: 18px;
+  background: var(--wa-panel, #202c33);
+  color: var(--wa-text-primary, #e9edef);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.45);
+}
+
+:root[data-theme="light"] .mf-card {
+  background: #ffffff;
+  color: #111b21;
+  border-color: rgba(17, 27, 33, 0.12);
+  box-shadow: 0 20px 56px rgba(17, 27, 33, 0.18);
+}
+
+.mf-card-wide {
+  width: min(760px, 100%);
+  height: min(86dvh, 720px);
+}
+
+.mf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--wa-line, rgba(134, 150, 160, 0.2));
+  flex-shrink: 0;
+}
+
+.mf-header-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mf-header-title strong {
+  display: block;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.mf-header-title small {
+  display: block;
+  color: var(--wa-text-muted, #8696a0);
+  font-size: 12px;
+}
+
+.mf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(0, 168, 132, 0.16);
+  color: #00a884;
+  white-space: nowrap;
+}
+
+.mf-badge.warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+}
+
+.mf-badge.danger {
+  background: rgba(234, 67, 53, 0.16);
+  color: #ea4335;
+}
+
+.mf-badge.muted {
+  background: rgba(134, 150, 160, 0.16);
+  color: var(--wa-text-muted, #8696a0);
+}
+
+.mf-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mf-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--wa-line, rgba(134, 150, 160, 0.2));
+  flex-shrink: 0;
+}
+
+.mf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mf-field label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--wa-text-muted, #8696a0);
+}
+
+.mf-input,
+.mf-textarea,
+.mf-select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--wa-line, rgba(134, 150, 160, 0.25));
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--wa-input-bg, rgba(11, 20, 26, 0.55));
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+}
+
+:root[data-theme="light"] .mf-input,
+:root[data-theme="light"] .mf-textarea,
+:root[data-theme="light"] .mf-select {
+  background: #f4f7f8;
+  border-color: rgba(17, 27, 33, 0.16);
+}
+
+.mf-textarea {
+  resize: vertical;
+  min-height: 82px;
+}
+
+.mf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 7px 14px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: rgba(134, 150, 160, 0.16);
+  color: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, transform 0.1s ease;
+}
+
+.mf-btn:hover:not(:disabled) {
+  background: rgba(134, 150, 160, 0.26);
+}
+
+.mf-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.mf-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.mf-btn.primary {
+  background: #00a884;
+  color: #ffffff;
+}
+
+.mf-btn.primary:hover:not(:disabled) {
+  background: #029676;
+}
+
+.mf-btn.danger {
+  background: rgba(234, 67, 53, 0.14);
+  color: #ea4335;
+}
+
+.mf-btn.danger:hover:not(:disabled) {
+  background: rgba(234, 67, 53, 0.24);
+}
+
+.mf-btn.sm {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.mf-status-note {
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  background: rgba(134, 150, 160, 0.12);
+  color: var(--wa-text-muted, #aebac1);
+}
+
+.mf-status-note.error {
+  background: rgba(234, 67, 53, 0.12);
+  color: #ea4335;
+}
+
+.mf-status-note.success {
+  background: rgba(0, 168, 132, 0.14);
+  color: #00a884;
+}
+
+.mf-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--wa-text-muted, #8696a0);
+  font-size: 13.5px;
+}
+
+/* --- Feature 1: AI Assistant --- */
+.mf-ai-layout {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.mf-ai-sidebar {
+  border-right: 1px solid var(--wa-line, rgba(134, 150, 160, 0.2));
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+}
+
+.mf-ai-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mf-ai-session-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.mf-ai-session-item:hover,
+.mf-ai-session-item.active {
+  background: rgba(0, 168, 132, 0.14);
+}
+
+.mf-ai-session-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+
+.mf-ai-main {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.mf-ai-tasks {
+  display: flex;
+  gap: 6px;
+  padding: 10px 14px 6px;
+  overflow-x: auto;
+  flex-shrink: 0;
+  scrollbar-width: none;
+}
+
+.mf-ai-tasks::-webkit-scrollbar {
+  display: none;
+}
+
+.mf-ai-chip {
+  flex: 0 0 auto;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--wa-line, rgba(134, 150, 160, 0.25));
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mf-ai-chip.active {
+  background: rgba(0, 168, 132, 0.18);
+  border-color: rgba(0, 168, 132, 0.55);
+  color: #00a884;
+}
+
+.mf-ai-messages {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mf-ai-bubble {
+  max-width: 86%;
+  padding: 10px 13px;
+  border-radius: 14px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mf-ai-bubble.user {
+  align-self: flex-end;
+  background: #005c4b;
+  color: #e9edef;
+  border-bottom-right-radius: 4px;
+}
+
+:root[data-theme="light"] .mf-ai-bubble.user {
+  background: #d9fdd3;
+  color: #111b21;
+}
+
+.mf-ai-bubble.assistant {
+  align-self: flex-start;
+  background: rgba(134, 150, 160, 0.16);
+  border-bottom-left-radius: 4px;
+}
+
+.mf-ai-bubble small {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.mf-ai-context-box {
+  margin: 0 14px 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px dashed rgba(0, 168, 132, 0.45);
+  background: rgba(0, 168, 132, 0.08);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mf-ai-consent-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mf-ai-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--wa-line, rgba(134, 150, 160, 0.2));
+  flex-shrink: 0;
+}
+
+.mf-ai-composer textarea {
+  min-height: 40px;
+  max-height: 110px;
+  resize: none;
+}
+
+/* --- Feature 2: Schedule Messages --- */
+.mf-schedule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mf-schedule-item {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--wa-line, rgba(134, 150, 160, 0.2));
+  background: rgba(134, 150, 160, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mf-schedule-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mf-schedule-item-text {
+  font-size: 13.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mf-schedule-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* --- Feature 3: Floating Mini Call & Android PiP --- */
+.wa-call-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wa-call-mini-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  cursor: pointer;
+}
+
+.wa-call-mini-toggle:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.wa-call-mini-toggle .ui-icon {
+  width: 18px;
+  height: 18px;
+}
+
+#callModal.call-modal-layer.is-minimized {
+  inset: auto;
+  right: 16px;
+  bottom: 84px;
+  left: auto;
+  top: auto;
+  width: 210px;
+  height: auto;
+  padding: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  pointer-events: none;
+  z-index: 240;
+}
+
+#callModal.call-modal-layer.is-minimized .call-card.wa-call-card {
+  width: 210px;
+  min-height: 140px;
+  height: 250px;
+  max-height: none;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  padding: 0;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+
+#callModal.call-modal-layer.is-minimized .call-card.wa-call-card:active {
+  cursor: grabbing;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-card.call-mode-voice {
+  height: 156px;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-topbar {
+  padding: 8px 10px;
+  z-index: 4;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-type-badge {
+  display: none;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-timer {
+  font-size: 11px;
+  padding: 2px 7px;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-header {
+  padding: 8px 10px;
+  gap: 4px;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-card.call-mode-video .wa-call-header {
+  display: none;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-avatar-wrap,
+#callModal.call-modal-layer.is-minimized .wa-call-avatar {
+  width: 48px;
+  height: 48px;
+  font-size: 20px;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-pulse-ring {
+  display: none;
+}
+
+#callModal.call-modal-layer.is-minimized #callTitle {
+  font-size: 13px;
+}
+
+#callModal.call-modal-layer.is-minimized #callStatus {
+  font-size: 11px;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-video.is-pip {
+  width: 58px;
+  height: 80px;
+  right: 8px;
+  bottom: 52px;
+  border-radius: 10px;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-controls {
+  padding: 8px;
+  gap: 6px;
+  justify-content: center;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.72));
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-circle-btn {
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  padding: 0;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-btn-label,
+#callModal.call-modal-layer.is-minimized #switchCallCameraBtn,
+#callModal.call-modal-layer.is-minimized #toggleCallViewBtn,
+#callModal.call-modal-layer.is-minimized #toggleSpeakerCallBtn,
+#callModal.call-modal-layer.is-minimized #togglePipCallBtn {
+  display: none !important;
+}
+
+#callModal.call-modal-layer.is-minimized .wa-call-controls .wa-call-btn-icon .ui-icon {
+  width: 17px;
+  height: 17px;
+}
+
+/* Native Android PiP clean video-only view */
+body.android-pip-active #chatView,
+body.android-pip-active #authView,
+body.android-pip-active .mf-modal-layer {
+  visibility: hidden !important;
+}
+
+#callModal.call-modal-layer.is-android-pip {
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  z-index: 9999 !important;
+  pointer-events: auto !important;
+}
+
+#callModal.call-modal-layer.is-android-pip .call-card.wa-call-card {
+  width: 100vw !important;
+  height: 100vh !important;
+  max-height: none !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+}
+
+#callModal.call-modal-layer.is-android-pip .wa-call-topbar,
+#callModal.call-modal-layer.is-android-pip .wa-call-header,
+#callModal.call-modal-layer.is-android-pip .wa-call-controls,
+#callModal.call-modal-layer.is-android-pip #incomingCallActions,
+#callModal.call-modal-layer.is-android-pip .wa-call-video.is-pip {
+  display: none !important;
+}
+
+/* --- Feature 4: Metagram ID + QR Code --- */
+.mf-id-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mf-id-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mf-id-handle {
+  font-size: 16px;
+  font-weight: 700;
+  color: #00a884;
+  letter-spacing: 0.01em;
+}
+
+.mf-qr-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  border-radius: 16px;
+  background: #ffffff;
+  width: fit-content;
+  margin: 0 auto;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+}
+
+.mf-qr-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.mf-scanner-video-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  max-height: 300px;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #000000;
+}
+
+.mf-scanner-video-wrap video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.mf-scanner-frame {
+  position: absolute;
+  inset: 16%;
+  border: 2px solid #00a884;
+  border-radius: 16px;
+  box-shadow: 0 0 0 999px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.mf-discovery-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 12px 0;
+}
+
+.mf-discovery-avatar {
+  width: 72px;
+  height: 72px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+  font-weight: 700;
+  background: rgba(0, 168, 132, 0.18);
+  color: #00a884;
+  overflow: hidden;
+}
+
+.mf-discovery-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* --- Responsive Mobile Adjustments --- */
+@media (max-width: 640px) {
+  .mf-modal-layer {
+    padding: 8px;
+    align-items: flex-end;
+  }
+
+  .mf-card,
+  .mf-card-wide {
+    width: 100%;
+    height: auto;
+    max-height: 90dvh;
+    border-radius: 20px 20px 14px 14px;
+  }
+
+  .mf-card-wide {
+    height: 88dvh;
+  }
+
+  .mf-ai-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .mf-ai-sidebar {
+    max-height: 108px;
+    border-right: 0;
+    border-bottom: 1px solid var(--wa-line, rgba(134, 150, 160, 0.2));
+  }
+
+  .mf-ai-session-list {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+
+  .mf-ai-session-item {
+    flex: 0 0 auto;
+    max-width: 180px;
+  }
+
+  #callModal.call-modal-layer.is-minimized {
+    right: 12px;
+    bottom: 76px;
+    width: 168px;
+  }
+
+  #callModal.call-modal-layer.is-minimized .call-card.wa-call-card {
+    width: 168px;
+    height: 214px;
+  }
+}
