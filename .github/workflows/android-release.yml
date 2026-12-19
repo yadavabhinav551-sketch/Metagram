@@ -283,12 +283,16 @@ jobs:
 
       # Google Play publishing is intentionally disabled until the app is created on Play Console.
       - name: Register build with Metagram backend
-        if: vars.ENABLE_BACKEND_BUILD_WEBHOOK != 'false' && secrets.CI_BUILD_WEBHOOK_SECRET != ''
+        if: vars.ENABLE_BACKEND_BUILD_WEBHOOK != 'false'
         env:
           WEBHOOK_URL: ${{ secrets.CI_BUILD_WEBHOOK_URL || 'https://metagram-wfbe.onrender.com/api/ci/app-builds' }}
           WEBHOOK_SECRET: ${{ secrets.CI_BUILD_WEBHOOK_SECRET }}
         shell: bash
         run: |
+          if [ -z "${WEBHOOK_SECRET:-}" ]; then
+            echo "CI_BUILD_WEBHOOK_SECRET is not configured; skipping backend build registration."
+            exit 0
+          fi
           curl --fail --silent --show-error --max-time 25 \
             -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
