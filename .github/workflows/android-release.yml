@@ -172,7 +172,7 @@ jobs:
 
           AAB_VERIFY_OUT="$(jarsigner -verify -verbose "$AAB_SRC")"
           printf '%s\n' "$AAB_VERIFY_OUT" | tail -n 10
-          if ! printf '%s\n' "$AAB_VERIFY_OUT" | grep -q "jar verified."; then
+          if [[ "$AAB_VERIFY_OUT" != *"jar verified."* ]]; then
             echo "::error::Release AAB signature verification failed ('jar verified.' not found)."
             exit 1
           fi
