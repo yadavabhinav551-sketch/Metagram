@@ -4,6 +4,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.Dialog
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -15,6 +18,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -25,6 +29,7 @@ import android.os.Message
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.util.Log
+import android.util.Rational
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
@@ -149,6 +154,32 @@ class MainActivity : AppCompatActivity() {
     private var hasMainFrameError = false
     private var requestedNotificationPermissionThisSession = false
     private var callSyncReceiverRegistered = false
+    @Volatile
+    private var isVideoCallForPiP = false
+    @Volatile
+    private var isCallMutedForPiP = false
+    @Volatile
+    private var isCallCameraOffForPiP = false
+    private var pipActionReceiverRegistered = false
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            val jsAction = when (action) {
+                ACTION_PIP_TOGGLE_MUTE -> "toggle_mute"
+                ACTION_PIP_END_CALL -> "end_call"
+                else -> return
+            }
+            mainHandler.post {
+                val active = webView ?: return@post
+                if (isWebViewOnProductionPage(active)) {
+                    active.evaluateJavascript(
+                        "window.__metagramCallPiPAction?.('$jsAction');",
+                        null
+                    )
+                }
+            }
+        }
+    }
     private lateinit var backPressedCallback: OnBackPressedCallback
     private val pendingNativeSharedMedia = ConcurrentHashMap<String, SharedBrowserMediaItem>()
     private var pendingBrowserSharePayload: JSONObject? = null
@@ -615,6 +646,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         registerCallSyncReceiver()
+        registerPiPActionReceiver()
 
         initializeWebView(savedInstanceState.takeIf { initialDeepLink == null })
         if (savedInstanceState == null || initialDeepLink != null) {
@@ -714,6 +746,96 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         callSyncReceiverRegistered = true
+    }
+
+    private fun registerPiPActionReceiver() {
+        if (pipActionReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(ACTION_PIP_TOGGLE_MUTE)
+            addAction(ACTION_PIP_END_CALL)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            pipActionReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        pipActionReceiverRegistered = true
+    }
+
+    private fun canEnterCallPiP(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        if (isCalculatorLocked) return false
+        if (!isVideoCallForPiP) return false
+        return true
+    }
+
+    private fun buildCallPiPParams(): PictureInPictureParams? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val muteIntent = PendingIntent.getBroadcast(
+            this,
+            PIP_REQ_TOGGLE_MUTE,
+            Intent(ACTION_PIP_TOGGLE_MUTE).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val endCallIntent = PendingIntent.getBroadcast(
+            this,
+            PIP_REQ_END_CALL,
+            Intent(ACTION_PIP_END_CALL).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val muteTitle = if (isCallMutedForPiP) "Unmute" else "Mute"
+        val muteIconRes = if (isCallMutedForPiP) {
+            android.R.drawable.ic_lock_silent_mode_off
+        } else {
+            android.R.drawable.ic_lock_silent_mode
+        }
+        val actions = listOf(
+            RemoteAction(
+                Icon.createWithResource(this, muteIconRes),
+                muteTitle,
+                muteTitle,
+                muteIntent
+            ),
+            RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                "End call",
+                "End call",
+                endCallIntent
+            )
+        )
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(9, 16))
+            .setActions(actions)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(canEnterCallPiP())
+        }
+        return builder.build()
+    }
+
+    private fun syncCallPiPParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        val params = buildCallPiPParams() ?: return
+        try {
+            setPictureInPictureParams(params)
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Unable to update PiP params", e)
+        }
+    }
+
+    private fun enterVideoCallPiPIfEligible(): Boolean {
+        if (!canEnterCallPiP()) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        if (isInPictureInPictureMode) return true
+        val params = buildCallPiPParams() ?: return false
+        return try {
+            enterPictureInPictureMode(params)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to enter PiP mode", e)
+            false
+        }
     }
 
     private fun dispatchCallActionToWebView(
@@ -861,6 +983,7 @@ class MainActivity : AppCompatActivity() {
 
         configureWebSettings(createdWebView.settings)
         createdWebView.addJavascriptInterface(AndroidSessionBridge(), "AndroidSession")
+        createdWebView.addJavascriptInterface(AndroidCallPiPBridge(), "AndroidCallPiP")
 
         if (WebViewFeature.isFeatureSupported(WebViewFeature.START_SAFE_BROWSING)) {
             WebViewCompat.startSafeBrowsing(this) { }
@@ -2498,6 +2621,7 @@ class MainActivity : AppCompatActivity() {
     private fun revealUnlockedWebView() {
         isCalculatorLocked = false
         MetagramAppState.isCalculatorLocked = false
+        syncCallPiPParams()
         pendingUnlockCode = null
         calcUnlockHint.visibility = View.GONE
         loadingProgress.visibility = View.GONE
@@ -2809,6 +2933,7 @@ class MainActivity : AppCompatActivity() {
     private fun lockToNativeCalculator() {
         isCalculatorLocked = true
         MetagramAppState.isCalculatorLocked = true
+        syncCallPiPParams()
         MetagramAppState.activeConversationId = null
         pendingUnlockCode = null
         if (::appUpdateManager.isInitialized) {
@@ -3310,6 +3435,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    inner class AndroidCallPiPBridge {
+        @JavascriptInterface
+        fun setCallState(videoActive: Boolean, muted: Boolean, cameraOff: Boolean) {
+            if (!isMainFrameProductionOrigin) return
+            isVideoCallForPiP = videoActive
+            isCallMutedForPiP = muted
+            isCallCameraOffForPiP = cameraOff
+            mainHandler.post {
+                syncCallPiPParams()
+            }
+        }
+
+        @JavascriptInterface
+        fun requestEnterPiP() {
+            if (!isMainFrameProductionOrigin) return
+            mainHandler.post {
+                enterVideoCallPiPIfEligible()
+            }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (canEnterCallPiP()) {
+            enterVideoCallPiPIfEligible()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        val active = webView
+        if (active != null && isWebViewOnProductionPage(active)) {
+            active.evaluateJavascript(
+                "window.__metagramSetPiPMode?.($isInPictureInPictureMode);",
+                null
+            )
+        }
+        if (!isInPictureInPictureMode) {
+            if (isCalculatorLocked) {
+                applySystemBarMode("calculator")
+            } else {
+                syncSystemBarsWithWebTheme(webView)
+            }
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (isCalculatorLocked) {
@@ -3414,6 +3588,14 @@ class MainActivity : AppCompatActivity() {
                 callSyncReceiverRegistered = false
             }
         }
+        if (pipActionReceiverRegistered) {
+            try {
+                unregisterReceiver(pipActionReceiver)
+            } catch (_: IllegalArgumentException) {
+            } finally {
+                pipActionReceiverRegistered = false
+            }
+        }
         mainHandler.removeCallbacksAndMessages(null)
         networkMonitor.stop()
         if (::appUpdateManager.isInitialized) {
@@ -3439,6 +3621,10 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "MetagramWebView"
+        private const val ACTION_PIP_TOGGLE_MUTE = "com.calculator.app.action.PIP_TOGGLE_MUTE"
+        private const val ACTION_PIP_END_CALL = "com.calculator.app.action.PIP_END_CALL"
+        private const val PIP_REQ_TOGGLE_MUTE = 9011
+        private const val PIP_REQ_END_CALL = 9012
         private const val STATE_CURRENT_URL = "state_current_url"
         private const val STATE_PENDING_GOOGLE_AUTH_FLOW = "state_pending_google_auth_flow"
         private const val STATE_PENDING_GOOGLE_AUTH_STATE = "state_pending_google_auth_state"

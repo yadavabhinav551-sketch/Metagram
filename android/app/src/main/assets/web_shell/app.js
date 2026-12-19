@@ -1690,6 +1690,13 @@ function connectSocket() {
     renderConversations();
     renderHeader();
   });
+  state.socket.on("scheduled:updated", (item) => {
+    window.__metagramOnScheduledUpdate?.(item);
+  });
+  state.socket.on("me:updated", (updatedUser) => {
+    if (!updatedUser?.id || updatedUser.id !== state.user?.id) return;
+    window.__metagramApp?.setUser?.(updatedUser);
+  });
   state.socket.on("message:new", (message) => {
     if (message.senderId !== state.user.id) {
       state.socket.emit("message:delivered", { messageId: message.id });
@@ -1855,6 +1862,7 @@ function connectSocket() {
       conversationId,
       callType: state.call.type === "video" ? "video" : "voice"
     });
+    syncAndroidCallPiPState();
     try {
       if (state.call.preparePromise) await state.call.preparePromise;
       if (!state.call.active || state.call.callSessionId !== callSessionId || !state.call.peerConnection) return;
@@ -7314,6 +7322,16 @@ function updateCallCameraControlsUi() {
   }
 }
 
+function syncAndroidCallPiPState() {
+  try {
+    window.AndroidCallPiP?.setCallState?.(
+      Boolean(state.call.active && state.call.type === "video"),
+      Boolean(state.call.muted),
+      Boolean(state.call.cameraOff)
+    );
+  } catch {}
+}
+
 function toggleCallCamera() {
   if (!state.call.active || state.call.type !== "video") return;
   const nextCameraOff = !state.call.cameraOff;
@@ -7322,6 +7340,7 @@ function toggleCallCamera() {
     track.enabled = !nextCameraOff;
   });
   updateCallCameraControlsUi();
+  syncAndroidCallPiPState();
 }
 
 function toggleCallMute() {
@@ -7331,6 +7350,7 @@ function toggleCallMute() {
     track.enabled = !nextMuted;
   });
   updateCallAudioControlsUi();
+  syncAndroidCallPiPState();
 }
 
 function toggleCallSpeaker() {
@@ -7826,6 +7846,7 @@ async function acceptIncomingCall() {
     conversationId,
     callType: type === "video" ? "video" : "voice"
   });
+  syncAndroidCallPiPState();
   $("incomingCallActions").classList.add("hidden");
   $("endCallBtn").classList.remove("hidden");
   $("callStatus").textContent = "Connecting...";
@@ -8206,6 +8227,8 @@ function endCall(notifyPeer = true, status = null) {
   if (conversationId) {
     notifyAndroidPushBridge({ type: "call_state", state: "ended", conversationId });
   }
+  try { window.AndroidCallPiP?.setCallState?.(false, false, false); } catch {}
+  window.__metagramResetMiniCall?.();
   const finalStatus = status || (call.connectedAt
     ? "completed"
     : call.direction === "incoming" ? "missed" : "cancelled");
@@ -11184,6 +11207,24 @@ window.addEventListener("focus", () => {
     }
   }
 });
+
+window.__metagramApp = {
+  api,
+  getUser: () => state.user || null,
+  setUser: (user) => {
+    state.user = user;
+    cacheCurrentUser();
+    if ($("meHandle")) $("meHandle").textContent = user?.userId ? `@${user.userId}` : "";
+    if ($("profileSummaryUserId")) $("profileSummaryUserId").textContent = user?.userId ? `@${user.userId}` : "";
+  },
+  getActiveConversation: () => state.activeConversation || null,
+  getActiveMessages: () => state.messages || [],
+  isCallActive: () => Boolean(state.call?.active),
+  toggleMute: () => toggleCallMute(),
+  toggleCamera: () => toggleCallCamera(),
+  endCall: (notify = true) => endCall(notify),
+  startConversationWithUser: (userId) => startConversationWithUser(userId)
+};
 
 renderEmojiPicker();
 if ($("cameraSelect")) $("cameraSelect").value = state.cameraFacingMode;

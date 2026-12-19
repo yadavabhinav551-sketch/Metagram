@@ -17,6 +17,9 @@ import webPush from "web-push";
 import { MongoClient } from "mongodb";
 import nodemailer from "nodemailer";
 import * as fcmService from "./fcmService.js";
+import { createVelonaAiService } from "./services/velonaAiService.js";
+import { createScheduledMessageService } from "./services/scheduledMessageService.js";
+import { createMetagramIdService } from "./services/metagramIdService.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -6289,6 +6292,312 @@ app.post("/api/admin/restore", authAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
+// ==================================================
+// Additive Feature Services: Velona AI, Schedule Messages, Metagram ID
+// ==================================================
+
+const getAppMongoDb = () => (mongoClient ? mongoClient.db(MONGODB_DB) : null);
+
+const velonaAiService = createVelonaAiService({
+  getMongoDb: getAppMongoDb,
+  dataDir: MONGODB_URI ? null : activeDataDir
+});
+
+const scheduledMessageService = createScheduledMessageService({
+  getMongoDb: getAppMongoDb,
+  dataDir: MONGODB_URI ? null : activeDataDir,
+  getSenderUser: (senderId) => db.users.find((u) => u.id === senderId) || null,
+  canSendToConversation: (senderId, conversationId) => {
+    const sender = db.users.find((u) => u.id === senderId);
+    if (!sender || sender.deleted || sender.blocked || sender.suspended) {
+      return { ok: false, status: 403, error: "Your account cannot send messages." };
+    }
+    const conversation = db.conversations.find(
+      (item) => item.id === conversationId && item.participants.includes(senderId)
+    );
+    if (!conversation) {
+      return { ok: false, status: 404, error: "Conversation not found." };
+    }
+    if (!conversation.groupId && blockedBetween(senderId, otherParticipant(conversation, senderId))) {
+      return { ok: false, status: 403, error: "This conversation cannot receive messages." };
+    }
+    return { ok: true, conversation };
+  },
+  sendConversationMessage: ({ senderUser, conversationId, text, clientMessageId }) =>
+    createAndBroadcastConversationMessage({ senderUser, conversationId, text, clientMessageId }),
+  onStatusChange: (item) => {
+    if (item?.senderId) {
+      io.to(item.senderId).emit("scheduled:updated", item);
+    }
+  }
+});
+
+const metagramIdService = createMetagramIdService({
+  getMongoDb: getAppMongoDb,
+  dataDir: MONGODB_URI ? null : activeDataDir,
+  getUsers: () => db.users,
+  findUserById: (id) => db.users.find((u) => u.id === id) || null,
+  isUserBlockedBetween: (userA, userB) => blockedBetween(userA, userB),
+  isUserOnline: (id) => onlineUsers.has(id),
+  persistUserHandleChange: (user, newHandle, changedAtIso) => {
+    user.userId = newHandle;
+    user.metagramIdChangedAt = changedAtIso;
+    saveDb();
+    io.to(user.id).emit("me:updated", ownUser(user));
+  }
+});
+
+Promise.allSettled([
+  velonaAiService.init(),
+  scheduledMessageService.init().then(() => scheduledMessageService.startWorker()),
+  metagramIdService.init()
+]).then((results) => {
+  for (const result of results) {
+    if (result.status === "rejected") {
+      console.warn("Additive feature service init warning:", result.reason?.message || result.reason);
+    }
+  }
+});
+
+// --- Feature 1: Metagram AI Assistant (Velona AI) ---
+app.get("/api/ai/status", authUser, requirePrivacyUnlocked, (_req, res) => {
+  res.json(velonaAiService.getPublicStatus());
+});
+
+app.get("/api/ai/sessions", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const sessions = await velonaAiService.listSessions(req.user.id);
+    res.json({ sessions });
+  } catch {
+    res.status(500).json({ error: "Could not load AI sessions." });
+  }
+});
+
+app.post("/api/ai/sessions", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const session = await velonaAiService.createSession(req.user.id, req.body?.title);
+    res.status(201).json({ session });
+  } catch {
+    res.status(500).json({ error: "Could not create AI session." });
+  }
+});
+
+app.get("/api/ai/sessions/:id", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const session = await velonaAiService.getSession(req.user.id, req.params.id);
+    if (!session) return res.status(404).json({ error: "AI session not found." });
+    res.json({ session });
+  } catch {
+    res.status(500).json({ error: "Could not load AI session." });
+  }
+});
+
+app.delete("/api/ai/sessions/:id", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const deleted = await velonaAiService.deleteSession(req.user.id, req.params.id);
+    if (!deleted) return res.status(404).json({ error: "AI session not found." });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: "Could not delete AI session." });
+  }
+});
+
+app.post("/api/ai/chat", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const {
+      sessionId = null,
+      task = "chat",
+      prompt = "",
+      conversationId = null,
+      messageIds = [],
+      manualContextText = "",
+      targetLanguage = "",
+      consentAccepted = false
+    } = req.body || {};
+
+    let contextText = "";
+    let contextLabel = "";
+
+    if (conversationId && Array.isArray(messageIds) && messageIds.length > 0) {
+      if (!consentAccepted) {
+        return res.status(400).json({ error: "Please confirm permission before sharing chat messages with Velona AI." });
+      }
+      const conversation = db.conversations.find(
+        (c) => c.id === conversationId && c.participants.includes(req.user.id)
+      );
+      if (!conversation) {
+        return res.status(404).json({ error: "Conversation not found." });
+      }
+      const allowedIds = new Set(messageIds.slice(0, 60).map((id) => String(id)));
+      const selected = db.messages
+        .filter((m) => m.conversationId === conversationId && allowedIds.has(m.id))
+        .filter((m) => !(m.deletedFor || []).includes(req.user.id) && !m.deletedForEveryone)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      if (selected.length) {
+        contextText = selected
+          .map((m) => {
+            const label = m.senderId === req.user.id ? "Me" : "Other";
+            const body = m.text || (m.media ? `[${m.media.type || "media"}] ${m.media.originalName || ""}` : "");
+            return `${label}: ${body}`.trim();
+          })
+          .join("\n");
+        const group = conversation.groupId ? db.groups.find((g) => g.id === conversation.groupId) : null;
+        contextLabel = group ? `${group.name} (${selected.length} msgs)` : `Selected chat (${selected.length} msgs)`;
+      }
+    } else if (String(manualContextText || "").trim()) {
+      if (!consentAccepted) {
+        return res.status(400).json({ error: "Please confirm permission before sharing pasted messages with Velona AI." });
+      }
+      contextText = String(manualContextText).trim();
+      contextLabel = "Provided text";
+    }
+
+    const result = await velonaAiService.chat({
+      userId: req.user.id,
+      sessionId,
+      task,
+      prompt,
+      contextText,
+      contextLabel,
+      targetLanguage,
+      consentAccepted: Boolean(consentAccepted)
+    });
+    if (!result.ok) {
+      return res.status(result.status || 400).json({ error: result.error, code: result.code });
+    }
+    res.json({ ok: true, session: result.session, reply: result.reply });
+  } catch {
+    res.status(500).json({ error: "AI request failed unexpectedly." });
+  }
+});
+
+// --- Feature 2: Schedule Messages ---
+app.get("/api/scheduled-messages", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const items = await scheduledMessageService.listForUser(req.user.id, req.query.conversationId || null);
+    res.json({ items });
+  } catch {
+    res.status(500).json({ error: "Could not load scheduled messages." });
+  }
+});
+
+app.post("/api/scheduled-messages", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const result = await scheduledMessageService.create({
+      senderId: req.user.id,
+      conversationId: req.body?.conversationId,
+      text: req.body?.text,
+      scheduledAt: req.body?.scheduledAt,
+      timezone: req.body?.timezone || ""
+    });
+    if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    res.status(201).json({ ok: true, item: result.item });
+  } catch {
+    res.status(500).json({ error: "Could not schedule message." });
+  }
+});
+
+app.patch("/api/scheduled-messages/:id", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const result = await scheduledMessageService.update({
+      senderId: req.user.id,
+      id: req.params.id,
+      text: req.body?.text,
+      scheduledAt: req.body?.scheduledAt,
+      timezone: req.body?.timezone
+    });
+    if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    res.json({ ok: true, item: result.item });
+  } catch {
+    res.status(500).json({ error: "Could not update scheduled message." });
+  }
+});
+
+app.post("/api/scheduled-messages/:id/cancel", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const result = await scheduledMessageService.cancel({ senderId: req.user.id, id: req.params.id });
+    if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    res.json({ ok: true, item: result.item });
+  } catch {
+    res.status(500).json({ error: "Could not cancel scheduled message." });
+  }
+});
+
+app.post("/api/scheduled-messages/:id/retry", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const result = await scheduledMessageService.retry({ senderId: req.user.id, id: req.params.id });
+    if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    res.json({ ok: true, item: result.item });
+  } catch {
+    res.status(500).json({ error: "Could not retry scheduled message." });
+  }
+});
+
+app.delete("/api/scheduled-messages/:id", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const result = await scheduledMessageService.remove({ senderId: req.user.id, id: req.params.id });
+    if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: "Could not delete scheduled message." });
+  }
+});
+
+// --- Feature 4: Metagram ID + QR Code Discovery ---
+const metagramIdCheckBuckets = new Map();
+app.get("/api/metagram-id/check", authUser, requirePrivacyUnlocked, async (req, res) => {
+  const now = Date.now();
+  const bucket = (metagramIdCheckBuckets.get(req.user.id) || []).filter((ts) => now - ts < 60 * 1000);
+  if (bucket.length >= 40) {
+    return res.status(429).json({ error: "Too many availability checks. Please wait a moment." });
+  }
+  bucket.push(now);
+  metagramIdCheckBuckets.set(req.user.id, bucket);
+  try {
+    const result = await metagramIdService.checkAvailability(req.query.handle || "", req.user.id);
+    const cooldown = metagramIdService.getCooldownInfo(req.user);
+    res.json({ ...result, cooldown });
+  } catch {
+    res.status(500).json({ error: "Could not check Metagram ID availability." });
+  }
+});
+
+app.patch("/api/metagram-id", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const result = await metagramIdService.changeHandle(req.user, req.body?.handle || "");
+    if (!result.ok) {
+      return res.status(result.status || 400).json({
+        error: result.error,
+        suggestions: result.suggestions || [],
+        nextChangeAt: result.nextChangeAt || null
+      });
+    }
+    res.json({
+      ok: true,
+      handle: result.handle,
+      metagramId: `@${result.handle}`,
+      nextChangeAt: result.nextChangeAt || null,
+      user: ownUser(req.user)
+    });
+  } catch {
+    res.status(500).json({ error: "Could not update Metagram ID." });
+  }
+});
+
+app.get("/api/metagram-id/lookup/:handle", authUser, requirePrivacyUnlocked, async (req, res) => {
+  try {
+    const result = await metagramIdService.lookupByHandle(req.params.handle, req.user);
+    if (!result.ok) return res.status(result.status || 404).json({ error: result.error });
+    res.json({ ok: true, isSelf: result.isSelf, profile: result.profile });
+  } catch {
+    res.status(500).json({ error: "Could not look up Metagram ID." });
+  }
+});
+
+app.get("/id/:handle", (_req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
 function markMessagesRead(conversationId, readerId, viewSessionId = "") {
   let changed = false;
   const updatedMessages = [];
@@ -6650,10 +6959,12 @@ io.on("connection", (socket) => {
 });
 
 process.on("SIGINT", () => {
+  scheduledMessageService.stopWorker();
   flushDbSyncForShutdown();
   process.exit(0);
 });
 process.on("SIGTERM", () => {
+  scheduledMessageService.stopWorker();
   flushDbSyncForShutdown();
   process.exit(0);
 });
