@@ -289,7 +289,7 @@
                 <button id="openAiAssistantBtn" class="hidden" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path></svg></span> Metagram AI</button>
                 <button id="adminModeBtn" class="hidden" type="button" role="menuitem">Switch to Admin</button>
                 <button id="forgotHiddenSecretBtn" type="button" role="menuitem">Forgot hidden chat code?</button>
-                <button id="sidebarInstallBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"></path><path d="M5 17v3h14v-3"></path></svg></span> Install App</button>
+                <button id="sidebarUpdateBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"></path><path d="M5 17v3h14v-3"></path></svg></span> Update</button>
                 <button id="shareAppBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"></circle><circle cx="6" cy="12" r="2.5"></circle><circle cx="18" cy="19" r="2.5"></circle><path d="m8.3 10.8 7.4-4.5m-7.4 6.9 7.4 4.5"></path></svg></span> Share App</button>
                 <button id="logoutBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M10 5H5v14h5"></path><path d="M13 8l4 4-4 4m4-4H9"></path></svg></span> Logout</button>
               </div>
@@ -657,6 +657,48 @@
           <small class="device-contacts-hint">Only contacts you select are sent temporarily for matching. They are not saved, and your full address book is never uploaded.</small>
           <p id="newChatMessage" class="new-chat-message" role="status" aria-live="polite"></p>
           <div id="newChatContacts" class="new-chat-contacts"></div>
+        </div>
+      </section>
+
+      <section id="updateModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-label="Metagram Update">
+        <div class="modal-card profile-card" style="max-width:480px;">
+          <header class="profile-settings-header">
+            <div class="profile-heading">
+              <span class="profile-heading-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"></path><path d="M5 17v3h14v-3"></path></svg>
+              </span>
+              <div>
+                <small>APPLICATION UPDATE</small>
+                <strong>Metagram Update Center</strong>
+                <p class="modal-description">Check for updates and manage your app version.</p>
+              </div>
+            </div>
+            <button id="closeUpdateModalBtn" class="icon-button profile-close-button" type="button" title="Close" aria-label="Close update center">✕</button>
+          </header>
+          <div class="profile-section profile-settings-card" style="display:flex;flex-direction:column;gap:14px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span style="color:var(--wa-text-secondary, #667781);">Installed version</span>
+              <strong id="updateCurrentVersionText">v1.0.0 (build 1)</strong>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span style="color:var(--wa-text-secondary, #667781);">Latest published version</span>
+              <strong id="updateLatestVersionText">Checking...</strong>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span style="color:var(--wa-text-secondary, #667781);">Status</span>
+              <strong id="updateStatusText" style="color:var(--wa-emerald, #00a884);">Up to date</strong>
+            </div>
+            <div id="updateNotesContainer" class="hidden" style="background:var(--wa-bg-secondary, rgba(134,150,160,0.08));padding:10px 12px;border-radius:8px;">
+              <small style="display:block;font-weight:600;margin-bottom:4px;color:var(--wa-text-secondary, #667781);">Release Notes</small>
+              <p id="updateNotesText" style="margin:0;font-size:13.5px;line-height:1.4;white-space:pre-wrap;"></p>
+            </div>
+            <div id="updateErrorNote" class="mf-status-note hidden"></div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+              <button id="updateCenterCheckBtn" class="secondary" type="button">Check for Updates</button>
+              <button id="updateCenterNowBtn" class="primary hidden" type="button">Update Now</button>
+              <button id="updateCenterRetryBtn" class="primary hidden" type="button">Retry</button>
+            </div>
+          </div>
         </div>
       </section>
 

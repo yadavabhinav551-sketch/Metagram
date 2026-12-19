@@ -775,27 +775,22 @@ function ensureTopbarControlsVisible() {
         <div id="topbarActionMenu" class="topbar-action-menu hidden" role="menu" aria-label="More options">
           <button id="profileBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c.6-3.4 3.2-5.5 7-5.5s6.4 2.1 7 5.5"></path></svg></span> Profile</button>
           <button id="forgotHiddenSecretBtn" type="button" role="menuitem">Forgot hidden chat code?</button>
-          <button id="sidebarInstallBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"></path><path d="M5 17v3h14v-3"></path></svg></span> Install app</button>
-          <button id="shareAppBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"></circle><circle cx="6" cy="12" r="2.5"></circle><circle cx="18" cy="19" r="2.5"></circle><path d="m8.3 10.8 7.4-4.5m-7.4 6.9 7.4 4.5"></path></svg></span> Share app</button>
+          <button id="sidebarUpdateBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"></path><path d="M5 17v3h14v-3"></path></svg></span> Update</button>
+          <button id="shareAppBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"></circle><circle cx="6" cy="12" r="2.5"></circle><circle cx="18" cy="19" r="2.5"></circle><path d="m8.3 10.8 7.4-4.5m-7.4 6.9 7.4 4.5"></path></svg></span> Share App</button>
           <button id="logoutBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M10 5H5v14h5"></path><path d="M13 8l4 4-4 4m4-4H9"></path></svg></span> Logout</button>
         </div>
       </div>
     `);
   }
-  ["panicHideBtn", "topbarMenuBtn", "profileBtn", "forgotHiddenSecretBtn", "sidebarInstallBtn", "shareAppBtn", "logoutBtn"].forEach((id) => {
+  ["panicHideBtn", "topbarMenuBtn", "profileBtn", "forgotHiddenSecretBtn", "sidebarUpdateBtn", "shareAppBtn", "logoutBtn"].forEach((id) => {
     const button = $(id);
     if (!button) return;
-    if (id === "sidebarInstallBtn" && isAndroidNativeApp()) {
-      button.classList.add("hidden");
-      return;
-    }
     button.classList.remove("hidden");
     button.hidden = false;
     button.style.removeProperty("display");
     button.style.removeProperty("visibility");
     button.style.removeProperty("opacity");
   });
-  if (isAndroidNativeApp()) setInstallButtonsVisible(false);
 }
 
 function normalizeUiText() {
@@ -1681,7 +1676,7 @@ function connectSocket() {
   state.socket.on("app:native-update", (_manifest) => {
     if (window.AndroidAppUpdate?.checkForUpdates) {
       try {
-        window.AndroidAppUpdate.checkForUpdates(false);
+        window.AndroidAppUpdate.checkForUpdates(true);
       } catch (err) {
         console.error("Error triggering native update check:", err);
       }
@@ -2348,13 +2343,113 @@ async function shareWithDeviceOrCopy({ title = "Metagram", text = "", url = "", 
 }
 
 async function shareApp() {
+  if (window.AndroidAppUpdate?.shareLatestApk) {
+    try {
+      window.AndroidAppUpdate.shareLatestApk();
+      return;
+    } catch (err) {
+      console.error("Native shareLatestApk error:", err);
+    }
+  }
+  try {
+    const res = await api("/api/app-update/manifest");
+    if (res && res.enabled && res.apkUrl) {
+      await shareWithDeviceOrCopy({
+        title: "Metagram APK",
+        text: "Download and install the latest Metagram app.",
+        url: res.apkUrl,
+        copiedAlert: "APK download link copied."
+      });
+      return;
+    }
+  } catch {}
   const appUrl = new URL("/", location.origin).href;
   await shareWithDeviceOrCopy({
-    title: "Calculator",
-    text: "Is app ko open karke Install App ya Add to Home screen se download kar sakte hain.",
+    title: "Metagram",
+    text: "Download and install the latest Metagram app.",
     url: appUrl,
-    copiedAlert: "App link copied. Ab ise kisi bhi user ko bhej sakte hain."
+    copiedAlert: "App link copied."
   });
+}
+
+function openUpdateModal() {
+  closeTopbarMenu();
+  const modal = $("updateModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  let info = { versionCode: 1, versionName: "1.0.0" };
+  if (window.AndroidAppUpdate?.getInstalledVersionInfo) {
+    try {
+      info = JSON.parse(window.AndroidAppUpdate.getInstalledVersionInfo());
+    } catch {}
+  }
+  $("updateCurrentVersionText").textContent = `v${info.versionName || "1.0.0"} (build ${info.versionCode || 1})`;
+  checkUpdatesInModal();
+}
+
+function closeUpdateModal() {
+  $("updateModal")?.classList.add("hidden");
+}
+
+async function checkUpdatesInModal() {
+  const latestEl = $("updateLatestVersionText");
+  const statusEl = $("updateStatusText");
+  const notesContainer = $("updateNotesContainer");
+  const notesText = $("updateNotesText");
+  const errorNote = $("updateErrorNote");
+  const nowBtn = $("updateCenterNowBtn");
+  const retryBtn = $("updateCenterRetryBtn");
+
+  if (!latestEl) return;
+  latestEl.textContent = "Checking...";
+  statusEl.textContent = "Checking for updates...";
+  statusEl.style.color = "var(--wa-text-secondary, #667781)";
+  notesContainer.classList.add("hidden");
+  errorNote.classList.add("hidden");
+  nowBtn.classList.add("hidden");
+  retryBtn.classList.add("hidden");
+
+  try {
+    const res = await fetch("/api/app-update/manifest", { cache: "no-store" });
+    if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
+    const manifest = await res.json();
+
+    let info = { versionCode: 1, versionName: "1.0.0" };
+    if (window.AndroidAppUpdate?.getInstalledVersionInfo) {
+      try { info = JSON.parse(window.AndroidAppUpdate.getInstalledVersionInfo()); } catch {}
+    }
+
+    if (!manifest.enabled || !manifest.versionCode || manifest.versionCode <= (info.versionCode || 1)) {
+      latestEl.textContent = manifest.versionName ? `v${manifest.versionName} (build ${manifest.versionCode})` : `v${info.versionName} (build ${info.versionCode})`;
+      statusEl.textContent = "You're using the latest version of Metagram.";
+      statusEl.style.color = "var(--wa-emerald, #00a884)";
+      return;
+    }
+
+    latestEl.textContent = `v${manifest.versionName} (build ${manifest.versionCode})`;
+    statusEl.textContent = `New update available (${manifest.mode || "optional"})`;
+    statusEl.style.color = "var(--wa-primary, #005c4b)";
+    if (manifest.notes) {
+      notesText.textContent = manifest.notes;
+      notesContainer.classList.remove("hidden");
+    }
+    nowBtn.classList.remove("hidden");
+    nowBtn.onclick = () => {
+      if (window.AndroidAppUpdate?.checkForUpdates) {
+        window.AndroidAppUpdate.checkForUpdates(true);
+      } else {
+        location.href = manifest.apkUrl;
+      }
+    };
+  } catch (err) {
+    latestEl.textContent = "Unavailable";
+    statusEl.textContent = "Check failed";
+    statusEl.style.color = "var(--wa-danger, #ea0038)";
+    errorNote.textContent = err.message || "Failed to retrieve update manifest.";
+    errorNote.classList.remove("hidden");
+    retryBtn.classList.remove("hidden");
+    retryBtn.onclick = checkUpdatesInModal;
+  }
 }
 
 function closeTopbarMenu() {
@@ -9667,9 +9762,14 @@ document.querySelectorAll(".install-control").forEach((button) => {
 $("updateNowBtn").addEventListener("click", () => {
   performRequiredUpdate();
 });
-$("sidebarInstallBtn").addEventListener("click", () => {
-  closeTopbarMenu();
-  installApp().catch((error) => alert(error.message));
+$("sidebarUpdateBtn").addEventListener("click", () => {
+  openUpdateModal();
+});
+$("closeUpdateModalBtn")?.addEventListener("click", () => {
+  closeUpdateModal();
+});
+$("updateCenterCheckBtn")?.addEventListener("click", () => {
+  checkUpdatesInModal();
 });
 $("shareAppBtn").addEventListener("click", () => {
   closeTopbarMenu();
