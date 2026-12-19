@@ -1,5 +1,5 @@
 /* Metagram Additive Features Stylesheet:
- * 1. Metagram AI Assistant (Velona AI)
+ * 1. Metagram AI Assistant (ABHI AI)
  * 2. Schedule Messages
  * 3. Floating Mini Call & Android PiP
  * 4. Metagram ID + QR Code & Scanner
@@ -775,7 +775,7 @@ body.android-pip-active .mf-modal-layer {
   }
 }
 
-/* --- Velona AI Personal Memory & Suggestions --- */
+/* --- ABHI AI Personal Memory & Suggestions --- */
 .mf-ai-suggestions {
   padding: 6px 14px;
   display: flex;

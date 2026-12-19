@@ -6580,7 +6580,7 @@ function isVelonaAiGloballyEnabled() {
 function requireGlobalAiEnabled(_req, res, next) {
   if (!isVelonaAiGloballyEnabled()) {
     return res.status(503).json({
-      error: "Velona AI is temporarily unavailable.",
+      error: "ABHI AI is temporarily unavailable.",
       code: "AI_GLOBALLY_DISABLED"
     });
   }
@@ -6940,7 +6940,7 @@ app.post("/api/ai/chat", authUser, requirePrivacyUnlocked, requireGlobalAiEnable
     if (conversationId && Array.isArray(messageIds) && messageIds.length > 0) {
       if (!consentAccepted) {
         return res.status(400).json({
-          error: "Please confirm permission before sharing chat messages with Velona AI.",
+          error: "Please confirm permission before sharing chat messages with ABHI AI.",
           code: "CONSENT_REQUIRED"
         });
       }
@@ -6954,7 +6954,7 @@ app.post("/api/ai/chat", authUser, requirePrivacyUnlocked, requireGlobalAiEnable
     } else if (String(manualContextText || "").trim()) {
       if (!consentAccepted) {
         return res.status(400).json({
-          error: "Please confirm permission before sharing pasted messages with Velona AI.",
+          error: "Please confirm permission before sharing pasted messages with ABHI AI.",
           code: "CONSENT_REQUIRED"
         });
       }

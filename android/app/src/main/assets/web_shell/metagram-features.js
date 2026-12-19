@@ -1,5 +1,5 @@
 /* Metagram Additive Features Client Module:
- * 1. Metagram AI Assistant (Velona AI)
+ * 1. Metagram AI Assistant (ABHI AI)
  * 2. Schedule Messages
  * 3. Floating Mini Call & Android PiP
  * 4. Metagram ID + QR Code & Scanner
@@ -125,7 +125,7 @@
                 </div>
                 <label class="mf-ai-consent-row">
                   <input id="mfAiConsentCheckbox" type="checkbox">
-                  <span>I give permission to send only this selected chat text to Velona AI (emails, phone numbers &amp; tokens are redacted automatically).</span>
+                  <span>I give permission to send only this selected chat text to ABHI AI (emails, phone numbers &amp; tokens are redacted automatically).</span>
                 </label>
               </div>
               <div style="padding:0 14px 6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
@@ -319,7 +319,7 @@
       if (!aiState.enabled) {
         badge.textContent = "Unavailable";
         badge.className = "mf-badge danger";
-        showBanner($("mfAiStatusNote"), "Velona AI is temporarily unavailable.", "error");
+        showBanner($("mfAiStatusNote"), "ABHI AI is temporarily unavailable.", "error");
         $("mfAiSendBtn").disabled = true;
         $("mfAiModal").classList.add("hidden");
         clearAiContext();
@@ -389,7 +389,7 @@
       const subtitle = $("mfProfileAiSubtitle");
       if (aiOn) {
         if (icon) icon.textContent = "AI";
-        if (title) title.textContent = "Velona AI & Memory";
+        if (title) title.textContent = "ABHI AI & Memory";
         if (subtitle) subtitle.textContent = "Manage what the AI assistant can remember about you";
       } else {
         if (icon) icon.textContent = "DP";
@@ -462,12 +462,12 @@
 
     host.innerHTML = `
       <div class="mf-ai-memory-card">
-        <p class="mf-ai-privacy-copy">Personal AI memory is private to your account and separate from your chat history. Sensitive details (emails, phone numbers, tokens) are automatically removed before sending to Velona AI. AI never sends chat messages automatically.</p>
+        <p class="mf-ai-privacy-copy">Personal AI memory is private to your account and separate from your chat history. Sensitive details (emails, phone numbers, tokens) are automatically removed before sending to ABHI AI. AI never sends chat messages automatically.</p>
         <label class="setting-toggle profile-setting-row">
           <input id="mfMemoryEnabledToggle" type="checkbox"${settings.memoryEnabled ? " checked" : ""}>
           <span>
             <strong>Personal AI memory</strong>
-            <small>Let Velona AI use your saved preferences and facts for more helpful answers.</small>
+            <small>Let ABHI AI use your saved preferences and facts for more helpful answers.</small>
           </span>
         </label>
         <label class="setting-toggle profile-setting-row">
@@ -1208,7 +1208,7 @@
       const hasCtx = (aiState.sharedConversationId && aiState.sharedMessageIds.length > 0) || Boolean(aiState.sharedManualText);
       const consentAccepted = Boolean($("mfAiConsentCheckbox").checked);
       if (hasCtx && !consentAccepted) {
-        showBanner($("mfAiStatusNote"), "Please confirm permission to send the selected chat context to Velona AI.", "error");
+        showBanner($("mfAiStatusNote"), "Please confirm permission to send the selected chat context to ABHI AI.", "error");
         return;
       }
       if (!prompt && !hasCtx) return;

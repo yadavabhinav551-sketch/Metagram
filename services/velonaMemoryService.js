@@ -115,7 +115,7 @@ export function createVelonaMemoryService({
       ok: false,
       status: 503,
       code: "AI_GLOBALLY_DISABLED",
-      error: "Velona AI is temporarily unavailable."
+      error: "ABHI AI is temporarily unavailable."
     };
   }
 
