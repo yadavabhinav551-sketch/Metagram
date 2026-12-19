@@ -1676,7 +1676,7 @@ function connectSocket() {
   state.socket.on("app:native-update", (_manifest) => {
     if (window.AndroidAppUpdate?.checkForUpdates) {
       try {
-        window.AndroidAppUpdate.checkForUpdates(false);
+        window.AndroidAppUpdate.checkForUpdates(true);
       } catch (err) {
         console.error("Error triggering native update check:", err);
       }
