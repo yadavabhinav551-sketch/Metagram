@@ -1618,6 +1618,177 @@ function markMessageViewedAfterViewing(message, userId, viewSessionId) {
   return true;
 }
 
+const CAPTURE_ALERT_KINDS = new Set(["screenshot", "screen_recording"]);
+const CAPTURE_ALERT_DEDUP_MS = 2500;
+const CAPTURE_ALERT_EVENT_ID_TTL_MS = 60 * 1000;
+const captureAlertDedupMap = new Map();
+const captureAlertEventIds = new Map();
+
+function isCaptureAlert(message) {
+  return Boolean(message && message.type === "system_event" && CAPTURE_ALERT_KINDS.has(message.eventKind));
+}
+
+function hasAllParticipantsViewedAlert(message, conversation = null) {
+  if (!isCaptureAlert(message)) return true;
+  const conv = conversation || db.conversations.find((item) => item.id === message.conversationId);
+  const participants = Array.isArray(conv?.participants) ? conv.participants : [];
+  if (participants.length === 0) return false;
+  const readSet = new Set(Array.isArray(message.readBy) ? message.readBy : []);
+  return participants.every((participantId) => readSet.has(participantId));
+}
+
+function isProtectedCaptureAlert(message, conversation = null) {
+  return isCaptureAlert(message) && !hasAllParticipantsViewedAlert(message, conversation);
+}
+
+function cleanupCaptureAlertDedupCaches(now = Date.now()) {
+  for (const [key, entry] of captureAlertDedupMap.entries()) {
+    if (now - entry.at > CAPTURE_ALERT_DEDUP_MS * 4) captureAlertDedupMap.delete(key);
+  }
+  for (const [key, entry] of captureAlertEventIds.entries()) {
+    if (now - entry.at > CAPTURE_ALERT_EVENT_ID_TTL_MS) captureAlertEventIds.delete(key);
+  }
+}
+
+function createAndBroadcastCaptureEvent({
+  actorUser,
+  conversationId,
+  eventKind = "screenshot",
+  clientEventId = "",
+  source = "android_native"
+}) {
+  if (!actorUser || actorUser.deleted || actorUser.blocked || actorUser.suspended) {
+    return { ok: false, status: 403, error: "Unauthorized" };
+  }
+  const normalizedKind = CAPTURE_ALERT_KINDS.has(eventKind) ? eventKind : null;
+  if (!normalizedKind) {
+    return { ok: false, status: 400, error: "Invalid capture event type." };
+  }
+  const conversation = db.conversations.find(
+    (item) => item.id === conversationId && item.participants.includes(actorUser.id)
+  );
+  if (!conversation) {
+    return { ok: false, status: 404, error: "Conversation not found." };
+  }
+
+  const nowMs = Date.now();
+  cleanupCaptureAlertDedupCaches(nowMs);
+  const cleanClientEventId = String(clientEventId || "").trim().slice(0, 120);
+  if (cleanClientEventId) {
+    const eventKey = `${conversation.id}:${actorUser.id}:${cleanClientEventId}`;
+    const existingById = captureAlertEventIds.get(eventKey);
+    if (existingById) {
+      const existingMsg = db.messages.find((item) => item.id === existingById.messageId);
+      if (existingMsg) return { ok: true, message: existingMsg, deduplicated: true };
+    }
+  }
+
+  const dedupKey = `${conversation.id}:${actorUser.id}:${normalizedKind}`;
+  const recent = captureAlertDedupMap.get(dedupKey);
+  if (recent && nowMs - recent.at < CAPTURE_ALERT_DEDUP_MS) {
+    const existingMsg = db.messages.find((item) => item.id === recent.messageId);
+    if (existingMsg) {
+      if (cleanClientEventId) {
+        captureAlertEventIds.set(`${conversation.id}:${actorUser.id}:${cleanClientEventId}`, {
+          messageId: existingMsg.id,
+          at: nowMs
+        });
+      }
+      return { ok: true, message: existingMsg, deduplicated: true };
+    }
+  }
+
+  const actorName = String(actorUser.displayName || actorUser.userId || "User").trim().slice(0, 80) || "User";
+  const actionText = normalizedKind === "screen_recording"
+    ? `${actorName} started screen recording.`
+    : `${actorName} took a screenshot.`;
+  const nowIso = new Date(nowMs).toISOString();
+  const afterViewingActive = isAfterViewingEnabled(actorUser, conversation.id, conversation);
+  const message = {
+    id: crypto.randomUUID(),
+    conversationId: conversation.id,
+    senderId: actorUser.id,
+    type: "system_event",
+    eventKind: normalizedKind,
+    actorId: actorUser.id,
+    actorName,
+    source: String(source || "android_native").slice(0, 40),
+    text: actionText,
+    ...(cleanClientEventId ? { clientEventId: cleanClientEventId } : {}),
+    media: null,
+    ...(afterViewingActive ? { afterViewing: true } : {}),
+    createdAt: nowIso,
+    deliveredTo: [],
+    deliveredDetails: [],
+    deliveryStatusVersion: 1,
+    readBy: [actorUser.id],
+    readDetails: [{ userId: actorUser.id, at: nowIso }],
+    replyTo: null,
+    reactions: {},
+    deletedFor: [],
+    isDeletedBySender: false,
+    isDeletedByReceiver: false
+  };
+  if (afterViewingActive) {
+    const actorView = activeChatViews.get(actorUser.id);
+    const actorSession = (actorView && actorView.conversationId === conversation.id)
+      ? actorView.viewSessionId
+      : "__away__";
+    markMessageViewedAfterViewing(message, actorUser.id, actorSession);
+  }
+
+  db.messages.push(message);
+  captureAlertDedupMap.set(dedupKey, { messageId: message.id, at: nowMs });
+  if (cleanClientEventId) {
+    captureAlertEventIds.set(`${conversation.id}:${actorUser.id}:${cleanClientEventId}`, {
+      messageId: message.id,
+      at: nowMs
+    });
+  }
+  saveDb();
+
+  io.to([conversation.id, ...conversation.participants]).emit("message:new", message);
+  io.to("admins").emit("admin:message", message);
+
+  const recipientIds = conversation.participants.filter((id) => {
+    if (id === actorUser.id) return false;
+    const recipient = db.users.find((user) => user.id === id);
+    if (!recipient) return false;
+    return !isConversationMutedForUser(recipient, conversation.id)
+      && !isHiddenConversation(conversation, recipient);
+  });
+  const pushPayload = {
+    title: conversation.groupId ? "Metagram Alert" : actorName,
+    body: actionText,
+    icon: "/icons/icon-192.png",
+    tag: conversation.id,
+    data: {
+      conversationId: conversation.id,
+      messageId: message.id,
+      eventKind: normalizedKind
+    }
+  };
+  Promise.allSettled(recipientIds.map((recipientId) => sendPushNotification(recipientId, pushPayload)));
+  const group = conversation.groupId ? db.groups.find((item) => item.id === conversation.groupId) : null;
+  sendFcmEventToUsers(
+    recipientIds,
+    {
+      type: group ? "group" : "message",
+      conversationId: conversation.id,
+      messageId: message.id,
+      senderId: actorUser.id,
+      senderName: actorName,
+      groupName: group?.name || "",
+      title: group ? `${actorName} · ${group.name}` : actorName,
+      body: actionText,
+      timestamp: String(nowMs)
+    },
+    { conversationId: conversation.id, collapseKey: `capture_${conversation.id}_${normalizedKind}` }
+  ).catch(() => {});
+
+  return { ok: true, message, deduplicated: false };
+}
+
 function expireAfterViewingForUser(
   user,
   conversationId = null,
@@ -1642,6 +1813,7 @@ function expireAfterViewingForUser(
       conv = db.conversations.find((item) => item.id === message.conversationId) || null;
       conversationCache.set(message.conversationId, conv);
     }
+    if (isProtectedCaptureAlert(message, conv)) continue;
     if (!isMessageAfterViewingForUser(message, user, conv)) continue;
 
     const stateEntry = message.afterViewingState?.[user.id] || null;
@@ -1676,6 +1848,7 @@ function expireAfterViewingForUser(
 }
 
 function messageExpiredForUser(message, user) {
+  if (isProtectedCaptureAlert(message)) return false;
   const ttlHours = getEffectiveDisappearingHours(user, message.conversationId);
   if (!Number.isFinite(ttlHours) || ttlHours <= 0) return false;
   const createdAt = new Date(message.createdAt).getTime();
@@ -1791,7 +1964,9 @@ function deleteHiddenChatsForUser(user) {
     .filter((conversation) => hiddenIds.has(otherParticipant(conversation, user.id)))
     .map((conversation) => conversation.id));
   for (const message of db.messages) {
-    if (hiddenConversationIds.has(message.conversationId)) deleteForUser(message, user.id);
+    if (hiddenConversationIds.has(message.conversationId) && !isProtectedCaptureAlert(message)) {
+      deleteForUser(message, user.id);
+    }
   }
   user.hiddenUserIds = [];
 }
@@ -4348,6 +4523,25 @@ app.post("/api/conversations/:id/messages", authUser, requirePrivacyUnlocked, (r
   res.json({ ok: true, message: result.message });
 });
 
+app.post("/api/conversations/:id/capture-event", authUser, requirePrivacyUnlocked, (req, res) => {
+  const {
+    eventKind = "screenshot",
+    clientEventId = "",
+    source = "android_native"
+  } = req.body || {};
+  const result = createAndBroadcastCaptureEvent({
+    actorUser: req.user,
+    conversationId: req.params.id,
+    eventKind,
+    clientEventId,
+    source
+  });
+  if (!result.ok) {
+    return res.status(result.status || 400).json({ error: result.error });
+  }
+  res.json({ ok: true, deduplicated: Boolean(result.deduplicated), message: result.message });
+});
+
 app.post("/api/conversations/:id/read", authUser, requirePrivacyUnlocked, async (req, res) => {
   const conversation = db.conversations.find((item) => item.id === req.params.id && item.participants.includes(req.user.id));
   if (!conversation) return res.status(404).json({ error: "Conversation not found." });
@@ -4605,6 +4799,7 @@ app.patch("/api/messages/:id", authUser, requirePrivacyUnlocked, (req, res) => {
   const message = db.messages.find((item) => item.id === req.params.id);
   const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(req.user.id));
   if (!message || !conversation) return res.status(404).json({ error: "Message not found." });
+  if (isCaptureAlert(message)) return res.status(403).json({ error: "System alerts cannot be edited." });
   if (message.senderId !== req.user.id) return res.status(403).json({ error: "Only the sender can edit this message." });
   if (message.media) return res.status(400).json({ error: "Media messages cannot be edited." });
   if (Date.now() - new Date(message.createdAt).getTime() > EDIT_MESSAGE_WINDOW_MS) {
@@ -4649,6 +4844,12 @@ app.post("/api/messages/:id/delete-for-me", authUser, requirePrivacyUnlocked, (r
   const message = db.messages.find((item) => item.id === req.params.id);
   const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(req.user.id));
   if (!message || !conversation) return res.status(404).json({ error: "Message not found." });
+  if (isProtectedCaptureAlert(message, conversation)) {
+    return res.status(403).json({
+      error: "This alert cannot be deleted until all participants have viewed it.",
+      code: "ALERT_UNVIEWED_PROTECTED"
+    });
+  }
   deleteForUser(message, req.user.id);
   if (message.senderId === req.user.id) message.isDeletedBySender = true;
   if (message.senderId !== req.user.id) message.isDeletedByReceiver = true;
@@ -4660,6 +4861,12 @@ app.post("/api/messages/:id/delete-everyone", authUser, requirePrivacyUnlocked, 
   const message = db.messages.find((item) => item.id === req.params.id);
   const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(req.user.id));
   if (!message || !conversation) return res.status(404).json({ error: "Message not found." });
+  if (isProtectedCaptureAlert(message, conversation)) {
+    return res.status(403).json({
+      error: "This alert cannot be deleted until all participants have viewed it.",
+      code: "ALERT_UNVIEWED_PROTECTED"
+    });
+  }
   if (message.senderId !== req.user.id) return res.status(403).json({ error: "Only the sender can delete this message for everyone." });
   if (Date.now() - new Date(message.createdAt).getTime() > DELETE_EVERYONE_WINDOW_MS) {
     return res.status(403).json({ error: "Delete for everyone is available for 5 minutes only." });
@@ -4676,22 +4883,33 @@ app.post("/api/messages/:id/delete-everyone", authUser, requirePrivacyUnlocked, 
 
 app.post("/api/messages/bulk-delete-for-me", authUser, requirePrivacyUnlocked, (req, res) => {
   const ids = Array.isArray(req.body.ids) ? req.body.ids : [];
-  const allowedConversationIds = new Set(db.conversations.filter((item) => item.participants.includes(req.user.id)).map((item) => item.id));
+  const conversationsById = new Map(
+    db.conversations
+      .filter((item) => item.participants.includes(req.user.id))
+      .map((item) => [item.id, item])
+  );
   let count = 0;
+  const skippedProtectedIds = [];
   for (const message of db.messages) {
-    if (ids.includes(message.id) && allowedConversationIds.has(message.conversationId)) {
-      deleteForUser(message, req.user.id);
-      count += 1;
+    if (!ids.includes(message.id)) continue;
+    const conversation = conversationsById.get(message.conversationId);
+    if (!conversation) continue;
+    if (isProtectedCaptureAlert(message, conversation)) {
+      skippedProtectedIds.push(message.id);
+      continue;
     }
+    deleteForUser(message, req.user.id);
+    count += 1;
   }
   saveDb();
-  res.json({ ok: true, count });
+  res.json({ ok: true, count, skippedProtectedIds });
 });
 
 app.post("/api/messages/bulk-delete-everyone", authUser, requirePrivacyUnlocked, (req, res) => {
   const ids = Array.isArray(req.body.ids) ? req.body.ids : [];
   const idSet = new Set(ids);
   const deletedIds = [];
+  const skippedProtectedIds = [];
   const conversationsById = new Map(
     db.conversations
       .filter((item) => item.participants.includes(req.user.id))
@@ -4700,7 +4918,12 @@ app.post("/api/messages/bulk-delete-everyone", authUser, requirePrivacyUnlocked,
   for (const message of db.messages) {
     if (!idSet.has(message.id)) continue;
     const conversation = conversationsById.get(message.conversationId);
-    if (!conversation || message.senderId !== req.user.id) continue;
+    if (!conversation) continue;
+    if (isProtectedCaptureAlert(message, conversation)) {
+      skippedProtectedIds.push(message.id);
+      continue;
+    }
+    if (message.senderId !== req.user.id) continue;
     if (Date.now() - new Date(message.createdAt).getTime() > DELETE_EVERYONE_WINDOW_MS) continue;
     for (const participantId of conversation.participants) deleteForUser(message, participantId);
     message.isDeletedBySender = true;
@@ -4711,19 +4934,24 @@ app.post("/api/messages/bulk-delete-everyone", authUser, requirePrivacyUnlocked,
     io.to("admins").emit("admin:message", message);
   }
   saveDb();
-  res.json({ ok: true, count: deletedIds.length, deletedIds });
+  res.json({ ok: true, count: deletedIds.length, deletedIds, skippedProtectedIds });
 });
 
 app.post("/api/conversations/:id/clear-for-me", authUser, requirePrivacyUnlocked, (req, res) => {
   const conversation = db.conversations.find((item) => item.id === req.params.id && item.participants.includes(req.user.id));
   if (!conversation) return res.status(404).json({ error: "Conversation not found." });
   let count = 0;
+  const skippedProtectedIds = [];
   for (const message of db.messages.filter((item) => item.conversationId === conversation.id)) {
+    if (isProtectedCaptureAlert(message, conversation)) {
+      skippedProtectedIds.push(message.id);
+      continue;
+    }
     deleteForUser(message, req.user.id);
     count += 1;
   }
   saveDb();
-  res.json({ ok: true, count });
+  res.json({ ok: true, count, skippedProtectedIds });
 });
 
 app.post("/api/conversations/:id/delete-user", authUser, requirePrivacyUnlocked, (req, res) => {
@@ -4731,11 +4959,16 @@ app.post("/api/conversations/:id/delete-user", authUser, requirePrivacyUnlocked,
   if (!conversation || conversation.groupId) return res.status(404).json({ error: "Direct conversation not found." });
   const otherId = otherParticipant(conversation, req.user.id);
   req.user.deletedUserIds = [...new Set([...(req.user.deletedUserIds || []), otherId])];
+  const skippedProtectedIds = [];
   for (const message of db.messages.filter((item) => item.conversationId === conversation.id)) {
+    if (isProtectedCaptureAlert(message, conversation)) {
+      skippedProtectedIds.push(message.id);
+      continue;
+    }
     deleteForUser(message, req.user.id);
   }
   saveDb();
-  res.json({ ok: true, user: ownUser(req.user) });
+  res.json({ ok: true, user: ownUser(req.user), skippedProtectedIds });
 });
 
 app.post("/api/conversations/:id/block-user", authUser, requirePrivacyUnlocked, (req, res) => {
@@ -5915,9 +6148,8 @@ app.post("/api/admin/app-updates/release", authAdmin, async (req, res) => {
   if (!build) {
     return res.status(404).json({ error: "Build not found in registered CI builds." });
   }
-  const notes = req.body.notes !== undefined
-    ? String(req.body.notes || "").trim().slice(0, 400)
-    : (build.releaseNotes || "");
+  const rawNotes = req.body.notes !== undefined ? String(req.body.notes || "").trim().slice(0, 400) : "";
+  const notes = rawNotes || (build.releaseNotes || "");
   const activeRelease = normalizeActiveAppRelease({
     enabled: true,
     buildId: build.buildId,
@@ -6932,7 +7164,7 @@ function markMessagesRead(conversationId, readerId, viewSessionId = "") {
     changed = true;
     message.deliveryStatusVersion = 1;
     updatedMessages.push(message);
-    io.to(message.senderId).emit("message:status", {
+    io.to(isCaptureAlert(message) && conversation ? [conversation.id, ...conversation.participants] : message.senderId).emit("message:status", {
       messageId: message.id,
       readBy: message.readBy,
       readDetails: message.readDetails,
@@ -7074,13 +7306,35 @@ io.on("connection", (socket) => {
     respond({ ok: true, expiredIds });
   });
 
+  socket.on("capture:event", (payload = {}, acknowledge) => {
+    const respond = typeof acknowledge === "function" ? acknowledge : () => {};
+    const {
+      conversationId,
+      eventKind = "screenshot",
+      clientEventId = "",
+      source = "android_native"
+    } = payload || {};
+    const result = createAndBroadcastCaptureEvent({
+      actorUser: socket.user,
+      conversationId,
+      eventKind,
+      clientEventId,
+      source
+    });
+    if (!result.ok) {
+      respond({ ok: false, error: result.error });
+      return;
+    }
+    respond({ ok: true, deduplicated: Boolean(result.deduplicated), message: result.message });
+  });
+
   socket.on("message:react", ({ messageId, emoji }) => {
     if (socket.user?.deleted || socket.user?.blocked || socket.user?.suspended) return;
     const allowed = ["👍", "❤️", "😂", "😮"];
     if (!allowed.includes(emoji)) return;
     const message = db.messages.find((item) => item.id === messageId);
     const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(socket.user?.id));
-    if (!message || !conversation) return;
+    if (!message || !conversation || isCaptureAlert(message)) return;
     message.reactions = message.reactions || {};
     if (message.reactions[socket.user.id] === emoji) delete message.reactions[socket.user.id];
     else message.reactions[socket.user.id] = emoji;
