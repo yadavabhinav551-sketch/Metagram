@@ -3469,6 +3469,16 @@ class MainActivity : AppCompatActivity() {
                 }.toString()
             }
         }
+
+        @JavascriptInterface
+        fun shareLatestApk() {
+            if (!isMainFrameProductionOrigin) return
+            mainHandler.post {
+                if (::appUpdateManager.isInitialized && !isCalculatorLocked && !isFinishing && !isDestroyed) {
+                    appUpdateManager.shareLatestVerifiedApk()
+                }
+            }
+        }
     }
 
     inner class AndroidCallPiPBridge {

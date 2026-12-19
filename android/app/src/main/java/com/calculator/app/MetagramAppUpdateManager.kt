@@ -1029,6 +1029,112 @@ class MetagramAppUpdateManager(
         return String.format(Locale.US, "%.1f MB", mb)
     }
 
+    fun shareLatestVerifiedApk() {
+        if (isCalculatorLocked()) return
+        if (!isOnline()) {
+            mainHandler.post {
+                Toast.makeText(activity, R.string.app_update_check_failed, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        mainHandler.post {
+            Toast.makeText(activity, "Preparing latest APK for sharing...", Toast.LENGTH_SHORT).show()
+        }
+        backgroundExecutor.execute {
+            try {
+                val manifest = fetchDirectManifest()
+                if (manifest == null || !manifest.enabled || manifest.apkUrl.isBlank()) {
+                    mainHandler.post {
+                        Toast.makeText(activity, "No published APK available to share.", Toast.LENGTH_SHORT).show()
+                    }
+                    return@execute
+                }
+
+                val updatesDir = File(activity.cacheDir, "updates").apply { mkdirs() }
+                val safeFileName = MetagramAppUpdatePolicy.sanitizeApkFileName(
+                    manifest.apkFileName,
+                    manifest.versionCode
+                )
+                val targetApk = File(updatesDir, safeFileName)
+                val partApk = File(updatesDir, "$safeFileName.part")
+
+                var needsDownload = true
+                if (targetApk.exists() && targetApk.length() > 4L) {
+                    try {
+                        val header = ByteArray(4)
+                        FileInputStream(targetApk).use { input ->
+                            if (input.read(header) == 4 && MetagramAppUpdatePolicy.hasApkZipHeader(header)) {
+                                val computed = calculateFileSha256(targetApk)
+                                if (computed.equals(manifest.apkSha256, ignoreCase = true)) {
+                                    needsDownload = false
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        needsDownload = true
+                    }
+                }
+
+                if (needsDownload) {
+                    if (partApk.exists()) partApk.delete()
+                    val computedSha = downloadApkWithVerifiedRedirects(
+                        initialUrl = manifest.apkUrl,
+                        destination = partApk,
+                        expectedBytes = manifest.apkSizeBytes
+                    )
+                    if (!computedSha.equals(manifest.apkSha256, ignoreCase = true)) {
+                        partApk.delete()
+                        throw SecurityException("Downloaded APK checksum mismatch.")
+                    }
+                    if (targetApk.exists()) targetApk.delete()
+                    if (!partApk.renameTo(targetApk)) {
+                        partApk.copyTo(targetApk, overwrite = true)
+                        partApk.delete()
+                    }
+                    verifyDownloadedApkArchive(targetApk, manifest)
+                }
+
+                val apkUri = FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    targetApk
+                )
+
+                mainHandler.post {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/vnd.android.package-archive"
+                        putExtra(Intent.EXTRA_STREAM, apkUri)
+                        putExtra(Intent.EXTRA_TEXT, "Download and install the latest Metagram app.")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        activity.startActivity(Intent.createChooser(shareIntent, "Share Metagram APK"))
+                    } catch (e: Exception) {
+                        Toast.makeText(activity, "Unable to share APK: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (err: Exception) {
+                Log.w(TAG, "Failed to prepare APK for sharing: ${err.message}")
+                mainHandler.post {
+                    Toast.makeText(activity, "Failed to share APK: ${err.localizedMessage ?: "Unknown error"}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun calculateFileSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buffer = ByteArray(16 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read > 0) digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(Locale.US, it) }
+    }
+
     private class CertMismatchException : SecurityException("Installed package certificate mismatch.")
 
     companion object {
