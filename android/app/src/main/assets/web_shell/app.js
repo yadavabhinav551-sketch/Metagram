@@ -136,6 +136,7 @@ const state = {
   })(),
   replyToMessageId: null,
   reactionPickerMessageId: null,
+  reactionPickerAnchor: null,
   deleteOptionsMessageId: null,
   reactionLongPressTimer: null,
   suppressNextMessageClick: false,
@@ -421,7 +422,7 @@ const EMOJI_OPTIONS = [
   "\u{1F4AF}", "\u2728", "\u{1F634}", "\u{1F914}", "\u{1F62E}", "\u{1F62D}",
   "\u{1F607}", "\u{1F609}", "\u{1F60B}", "\u{1F91D}", "\u{1F64C}", "\u{1F44C}"
 ];
-const DEFAULT_REACTION_EMOJIS = ["\u{1F44D}", "\u2764\uFE0F", "\u{1F602}", "\u{1F62E}"];
+const DEFAULT_REACTION_EMOJIS = ["\u{1F44D}", "\u2764\uFE0F", "\u{1F602}", "\u{1F62E}", "\u{1F622}", "\u{1F64F}"];
 const api = async (url, options = {}) => {
   const { timeoutMs = 8000, signal: externalSignal, headers: customHeaders, ...fetchOptions } = options;
   if (externalSignal?.aborted) {
@@ -4449,6 +4450,9 @@ function renderMessages({ preserveScroll = true } = {}) {
   renderReplyComposer();
   renderEditComposer();
   updateBulkActions();
+  if (state.reactionPickerMessageId) {
+    positionReactionPicker();
+  }
 }
 
 function renderOutgoingStatusMarkup(message, ticks = tickLabel(message)) {
@@ -4550,33 +4554,59 @@ function canDeleteMessageForEveryone(message) {
     && Date.now() - new Date(message.createdAt).getTime() <= 5 * 60 * 1000;
 }
 
+const MESSAGE_ACTION_ICONS = {
+  reply: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 14 4 9 9 4"></polyline><path d="M20 20v-7a4 4 0 0 0-4-4H4"></path></svg>`,
+  save: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>`,
+  saved: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" fill="currentColor"></path></svg>`,
+  edit: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"></path></svg>`,
+  details: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 10v6"></path><path d="M12 7h.01"></path></svg>`,
+  forward: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 14 20 9 15 4"></polyline><path d="M4 20v-7a4 4 0 0 1 4-4h12"></path></svg>`,
+  share: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"></path><polyline points="16 6 12 2 8 6"></polyline><line x1="12" y1="2" x2="12" y2="15"></line></svg>`,
+  delete: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`,
+  retry: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>`,
+  plus: `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>`
+};
+
+function renderMessageActionButton({ attrs, icon, label, extraClass = "" }) {
+  return `<button class="message-action-button${extraClass ? ` ${extraClass}` : ""}" ${attrs} role="menuitem" type="button"><span class="message-action-icon" aria-hidden="true">${MESSAGE_ACTION_ICONS[icon] || ""}</span><span class="message-action-label">${escapeHtml(label)}</span></button>`;
+}
+
 function renderReactionPicker(message) {
   const showDeleteOptions = state.deleteOptionsMessageId === message.id;
   if (message.pending || message.deliveryFailed) {
     return `
       <div class="reaction-picker message-action-popover" role="menu" aria-label="Message actions">
-        ${message.deliveryFailed ? `<button class="message-action-button" data-retry-message="${escapeHtml(message.clientMessageId || message.id)}" type="button">Retry</button>` : ""}
-        <button class="message-action-button" data-action-reply="${message.id}" type="button">Reply</button>
-        <button class="message-action-button danger" data-delete-for-me="${message.id}" type="button">Remove</button>
+        <div class="message-action-grid">
+          ${message.deliveryFailed ? renderMessageActionButton({ attrs: `data-retry-message="${escapeHtml(message.clientMessageId || message.id)}"`, icon: "retry", label: "Retry" }) : ""}
+          ${renderMessageActionButton({ attrs: `data-action-reply="${message.id}"`, icon: "reply", label: "Reply" })}
+          ${renderMessageActionButton({ attrs: `data-delete-for-me="${message.id}"`, icon: "delete", label: "Remove", extraClass: "danger" })}
+        </div>
       </div>
     `;
   }
+  const isStarred = (state.user.starredMessageIds || []).includes(message.id);
   return `
     <div class="reaction-picker message-action-popover" role="menu" aria-label="Message actions">
-      ${renderReactionButtons(message)}
-      <button class="reaction-add" data-add-reaction="${message.id}" type="button" title="Add emoji">+</button>
-      <span class="message-action-divider"></span>
-      <button class="message-action-button" data-action-reply="${message.id}" type="button">Reply</button>
-      <button class="message-action-button" data-star="${message.id}" type="button">${(state.user.starredMessageIds || []).includes(message.id) ? "Unsave" : "Save"}</button>
-      ${canEditMessage(message) ? `<button class="message-action-button" data-edit="${message.id}" type="button">Edit</button>` : ""}
-      ${message.senderId === state.user.id ? `<button class="message-action-button" data-details="${message.id}" type="button">Details</button>` : ""}
-      <button class="message-action-button" data-share-message="${message.id}" type="button">Forward</button>
-      <button class="message-action-button" data-share-outside="${message.id}" type="button">Share outside</button>
-      <button class="message-action-button danger ${showDeleteOptions ? "active" : ""}" data-delete-options="${message.id}" type="button">Delete</button>
+      <div class="reaction-picker-reactions">
+        ${renderReactionButtons(message)}
+        <button class="reaction-add" data-add-reaction="${message.id}" type="button" title="Add emoji" aria-label="Add emoji">${MESSAGE_ACTION_ICONS.plus}</button>
+      </div>
+      <span class="message-action-divider" role="separator"></span>
+      <div class="message-action-grid">
+        ${renderMessageActionButton({ attrs: `data-action-reply="${message.id}"`, icon: "reply", label: "Reply" })}
+        ${renderMessageActionButton({ attrs: `data-star="${message.id}"`, icon: isStarred ? "saved" : "save", label: isStarred ? "Unsave" : "Save" })}
+        ${canEditMessage(message) ? renderMessageActionButton({ attrs: `data-edit="${message.id}"`, icon: "edit", label: "Edit" }) : ""}
+        ${message.senderId === state.user.id ? renderMessageActionButton({ attrs: `data-details="${message.id}"`, icon: "details", label: "Details" }) : ""}
+        ${renderMessageActionButton({ attrs: `data-share-message="${message.id}"`, icon: "forward", label: "Forward" })}
+        ${renderMessageActionButton({ attrs: `data-share-outside="${message.id}"`, icon: "share", label: "Share outside" })}
+        ${renderMessageActionButton({ attrs: `data-delete-options="${message.id}"`, icon: "delete", label: "Delete", extraClass: `danger${showDeleteOptions ? " active" : ""}` })}
+      </div>
       ${showDeleteOptions ? `
-        <span class="message-action-divider delete-divider"></span>
-        <button class="message-action-button danger" data-delete-for-me="${message.id}" type="button">Delete for me</button>
-        ${canDeleteMessageForEveryone(message) ? `<button class="message-action-button danger" data-delete-everyone="${message.id}" type="button">Delete everyone</button>` : ""}
+        <span class="message-action-divider delete-divider" role="separator"></span>
+        <div class="message-action-delete-group">
+          ${renderMessageActionButton({ attrs: `data-delete-for-me="${message.id}"`, icon: "delete", label: "Delete for me", extraClass: "danger" })}
+          ${canDeleteMessageForEveryone(message) ? renderMessageActionButton({ attrs: `data-delete-everyone="${message.id}"`, icon: "delete", label: "Delete everyone", extraClass: "danger" }) : ""}
+        </div>
       ` : ""}
     </div>
   `;
@@ -4836,18 +4866,101 @@ function renderGroupMembersList() {
   `).join("");
 }
 
-function openReactionPicker(messageId, { toggle = true } = {}) {
+function closeReactionPicker() {
+  const previousMessageId = state.reactionPickerMessageId;
+  state.reactionPickerMessageId = null;
+  state.reactionPickerAnchor = null;
+  state.deleteOptionsMessageId = null;
+  if (previousMessageId) {
+    $("messages")?.querySelector(`[data-message="${CSS.escape(previousMessageId)}"] .reaction-picker`)?.remove();
+  }
+}
+
+function positionReactionPicker(anchorPoint = state.reactionPickerAnchor) {
+  const messageId = state.reactionPickerMessageId;
+  if (!messageId) return;
+  const messagesEl = $("messages");
+  if (!messagesEl) return;
+  const article = messagesEl.querySelector(`[data-message="${CSS.escape(messageId)}"]`);
+  const picker = article?.querySelector(".reaction-picker");
+  if (!article || !picker) return;
+
+  const vv = window.visualViewport;
+  const vpLeft = vv ? vv.offsetLeft : 0;
+  const vpTop = vv ? vv.offsetTop : 0;
+  const vpWidth = vv ? vv.width : window.innerWidth;
+  const vpHeight = vv ? vv.height : window.innerHeight;
+  const margin = 10;
+  const gap = 8;
+
+  picker.style.maxHeight = `${Math.max(120, Math.floor(vpHeight - margin * 2))}px`;
+  const maxLeft = vpLeft + vpWidth - margin;
+  const maxTop = vpTop + vpHeight - margin;
+
+  const menuW = picker.offsetWidth;
+  const menuH = picker.offsetHeight;
+
+  let left;
+  let top;
+  let originX = "left";
+  let originY = "top";
+
+  if (anchorPoint && vpWidth > 640) {
+    left = anchorPoint.x;
+    top = anchorPoint.y;
+    if (left + menuW > maxLeft) {
+      left = anchorPoint.x - menuW;
+      originX = "right";
+    }
+    if (top + menuH > maxTop) {
+      top = anchorPoint.y - menuH;
+      originY = "bottom";
+    }
+  } else {
+    const articleRect = article.getBoundingClientRect();
+    const isOwn = article.classList.contains("own");
+    if (isOwn) {
+      left = articleRect.right - menuW;
+      originX = "right";
+    } else {
+      left = articleRect.left;
+      originX = "left";
+    }
+    const spaceAbove = articleRect.top - (vpTop + margin);
+    const spaceBelow = maxTop - articleRect.bottom;
+    if (spaceAbove >= menuH + gap || spaceAbove >= spaceBelow) {
+      top = articleRect.top - menuH - gap;
+      originY = "bottom";
+    } else {
+      top = articleRect.bottom + gap;
+      originY = "top";
+    }
+  }
+
+  left = Math.max(vpLeft + margin, Math.min(left, maxLeft - menuW));
+  top = Math.max(vpTop + margin, Math.min(top, maxTop - menuH));
+
+  picker.style.left = `${Math.round(left)}px`;
+  picker.style.top = `${Math.round(top)}px`;
+  picker.style.transformOrigin = `${originY} ${originX}`;
+}
+
+function openReactionPicker(messageId, { toggle = true, anchorPoint = null } = {}) {
   if (!messageId || state.selectionMode) return;
   const previousMessageId = state.reactionPickerMessageId;
   state.reactionPickerMessageId = toggle && previousMessageId === messageId ? null : messageId;
+  state.reactionPickerAnchor = state.reactionPickerMessageId ? anchorPoint : null;
   state.deleteOptionsMessageId = null;
   if (previousMessageId) {
-    $ ("messages").querySelector(`[data-message="${CSS.escape(previousMessageId)}"] .reaction-picker`)?.remove();
+    $("messages").querySelector(`[data-message="${CSS.escape(previousMessageId)}"] .reaction-picker`)?.remove();
   }
   if (state.reactionPickerMessageId) {
     const message = state.messages.find((item) => item.id === state.reactionPickerMessageId);
-    const article = $ ("messages").querySelector(`[data-message="${CSS.escape(state.reactionPickerMessageId)}"]`);
-    if (message && article) article.insertAdjacentHTML("beforeend", renderReactionPicker(message));
+    const article = $("messages").querySelector(`[data-message="${CSS.escape(state.reactionPickerMessageId)}"]`);
+    if (message && article) {
+      article.insertAdjacentHTML("beforeend", renderReactionPicker(message));
+      positionReactionPicker(anchorPoint);
+    }
   }
 }
 
@@ -7940,6 +8053,10 @@ window.__metagramHandleAndroidBack = () => {
     $("contactDetailsMenuBtn")?.setAttribute("aria-expanded", "false");
     return "handled";
   }
+  if (state.reactionPickerMessageId) {
+    closeReactionPicker();
+    return "handled";
+  }
   if (!$("emojiPicker")?.classList.contains("hidden")) {
     $("emojiPicker").classList.add("hidden");
     return "handled";
@@ -10676,6 +10793,7 @@ $("messages").addEventListener("click", async (event) => {
   }
   if (state.suppressNextMessageClick && !event.target.closest(".reaction-picker")) {
     event.preventDefault();
+    event.stopPropagation();
     state.suppressNextMessageClick = false;
     return;
   }
@@ -10858,8 +10976,53 @@ $("messages").addEventListener("contextmenu", (event) => {
   if (!article || event.target.closest("button, a, input, label")) return;
   event.preventDefault();
   clearReactionLongPress();
-  openReactionPicker(article.dataset.message, { toggle: false });
+  openReactionPicker(article.dataset.message, {
+    toggle: false,
+    anchorPoint: { x: event.clientX, y: event.clientY }
+  });
 });
+
+document.addEventListener("click", (event) => {
+  if (!state.reactionPickerMessageId) return;
+  if (state.suppressNextMessageClick) return;
+  if (event.target.closest(".reaction-picker")) return;
+  closeReactionPicker();
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.reactionPickerMessageId) {
+    closeReactionPicker();
+  }
+});
+
+let reactionPickerPositionRaf = 0;
+function scheduleReactionPickerReposition({ closeIfOffscreen = false } = {}) {
+  if (!state.reactionPickerMessageId || reactionPickerPositionRaf) return;
+  reactionPickerPositionRaf = requestAnimationFrame(() => {
+    reactionPickerPositionRaf = 0;
+    if (!state.reactionPickerMessageId) return;
+    if (closeIfOffscreen) {
+      const messagesEl = $("messages");
+      const article = messagesEl?.querySelector(`[data-message="${CSS.escape(state.reactionPickerMessageId)}"]`);
+      if (!article || !messagesEl) {
+        closeReactionPicker();
+        return;
+      }
+      const listRect = messagesEl.getBoundingClientRect();
+      const articleRect = article.getBoundingClientRect();
+      if (articleRect.bottom < listRect.top || articleRect.top > listRect.bottom) {
+        closeReactionPicker();
+        return;
+      }
+    }
+    positionReactionPicker();
+  });
+}
+
+window.addEventListener("resize", () => scheduleReactionPickerReposition());
+window.visualViewport?.addEventListener("resize", () => scheduleReactionPickerReposition());
+window.visualViewport?.addEventListener("scroll", () => scheduleReactionPickerReposition());
+$("messages").addEventListener("scroll", () => scheduleReactionPickerReposition({ closeIfOffscreen: true }), { passive: true });
 
 $("messageForm").addEventListener("submit", (event) => {
   event.preventDefault();
