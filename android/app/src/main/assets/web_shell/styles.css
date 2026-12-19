@@ -2001,6 +2001,10 @@ input:focus, select:focus {
   text-align: left;
 }
 
+.topbar-action-menu button[hidden], .user-action-menu button[hidden] {
+  display: none;
+}
+
 .topbar-action-menu button:hover, .user-action-menu button:hover {
   background: var(--wa-card-hover);
 }
@@ -2157,6 +2161,73 @@ input:focus, select:focus {
   color: var(--wa-text-muted);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.hidden-vault-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px 8px;
+  border-bottom: 1px solid var(--wa-line);
+}
+
+.hidden-vault-title strong {
+  color: var(--wa-emerald);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+}
+
+.hidden-vault-title small {
+  color: var(--wa-text-muted);
+  font-size: 12px;
+}
+
+.hidden-code-change {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  background: var(--wa-card);
+  border-bottom: 1px solid var(--wa-line);
+}
+
+.hidden-code-change input {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--wa-line);
+  background: var(--wa-bg);
+  color: var(--wa-text-primary);
+  font-size: 13px;
+}
+
+.hidden-code-change .text-button {
+  align-self: flex-start;
+  padding: 4px 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wa-emerald);
+}
+
+.hidden-code-change small {
+  min-height: 16px;
+  color: var(--danger, #e5484d);
+  font-size: 12px;
+}
+
+.hidden-code-change small.success-text,
+.success-text {
+  color: var(--wa-emerald);
+}
+
+.hidden-vault-empty {
+  margin: 0;
+  padding: 18px 16px;
+  color: var(--wa-text-muted);
+  font-size: 13px;
 }
 
 .conversation-list {
@@ -3414,6 +3485,252 @@ input:focus, select:focus {
   border-radius: 10px;
   background: rgba(0, 0, 0, 0.08);
   cursor: pointer;
+}
+
+.system-event-message {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: min(92%, 420px);
+  margin: 6px auto;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(255, 193, 7, 0.14);
+  border: 1px solid rgba(255, 193, 7, 0.34);
+  color: inherit;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  text-align: center;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.system-event-message.screenshot-event {
+  background: rgba(245, 158, 11, 0.15);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.system-event-message .system-event-icon {
+  font-size: 0.9rem;
+  line-height: 1;
+}
+
+.system-event-message .system-event-text {
+  font-weight: 600;
+}
+
+.system-event-message .system-event-time {
+  opacity: 0.72;
+  font-size: 0.7rem;
+}
+
+.system-event-message .system-event-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+  font-size: 0.72rem;
+}
+
+.system-event-message.selected {
+  outline: 2px solid var(--accent, #0ea5e9);
+}
+
+.image-viewer-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  background: #000;
+  color: #fff;
+  opacity: 1;
+  transition: opacity 0.18s ease;
+  overscroll-behavior: contain;
+}
+
+.image-viewer-modal.hidden {
+  display: none !important;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.image-viewer-modal.opening {
+  opacity: 0;
+}
+
+.image-viewer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  z-index: 0;
+}
+
+.image-viewer-topbar {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) 12px calc(14px + env(safe-area-inset-left, 0px));
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.78), rgba(0, 0, 0, 0));
+}
+
+.image-viewer-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.image-viewer-meta strong {
+  font-size: 0.92rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #fff;
+}
+
+.image-viewer-meta span {
+  font-size: 0.75rem;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+.image-viewer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.image-viewer-icon-btn {
+  min-width: 40px;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  background: rgba(20, 20, 20, 0.78);
+  color: #fff;
+  font-size: 0.95rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.image-viewer-icon-btn:hover,
+.image-viewer-icon-btn:focus-visible {
+  background: rgba(255, 255, 255, 0.2);
+  outline: none;
+}
+
+.image-viewer-close-btn {
+  font-size: 1.15rem;
+  padding: 0;
+}
+
+.image-viewer-stage {
+  position: relative;
+  z-index: 2;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
+.image-viewer-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  transform-origin: center center;
+  will-change: transform;
+  transition: transform 0.16s ease-out;
+  pointer-events: none;
+}
+
+.image-viewer-img.dragging {
+  transition: none;
+}
+
+.image-viewer-loading,
+.image-viewer-error {
+  position: absolute;
+  z-index: 4;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 14px 20px;
+  border-radius: 12px;
+  background: rgba(20, 20, 20, 0.85);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 0.88rem;
+}
+
+.image-viewer-spinner {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.28);
+  border-top-color: #fff;
+  animation: image-viewer-spin 0.8s linear infinite;
+}
+
+@keyframes image-viewer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.image-viewer-nav {
+  position: fixed;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 4;
+  width: 44px;
+  height: 44px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 50%;
+  background: rgba(20, 20, 20, 0.72);
+  color: #fff;
+  font-size: 1.7rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.image-viewer-prev {
+  left: max(12px, env(safe-area-inset-left, 0px));
+}
+
+.image-viewer-next {
+  right: max(12px, env(safe-area-inset-right, 0px));
+}
+
+.image-viewer-nav:hover,
+.image-viewer-nav:focus-visible {
+  background: rgba(255, 255, 255, 0.2);
+  outline: none;
+}
+
+body.image-viewer-open {
+  overflow: hidden;
 }
 
 .media-card .message-video {

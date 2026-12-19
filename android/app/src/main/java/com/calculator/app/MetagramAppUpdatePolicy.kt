@@ -133,6 +133,44 @@ object MetagramAppUpdatePolicy {
         return normalizedArchive in normalizedInstalled
     }
 
+    fun isValidVersionForInstall(
+        archiveVersionCode: Long,
+        manifestVersionCode: Long,
+        installedVersionCode: Long
+    ): Boolean {
+        return archiveVersionCode > 0L &&
+            manifestVersionCode > 0L &&
+            archiveVersionCode == manifestVersionCode &&
+            archiveVersionCode > installedVersionCode
+    }
+
+    fun hasApkZipHeader(headerBytes: ByteArray?): Boolean {
+        if (headerBytes == null || headerBytes.size < 4) return false
+        return headerBytes[0] == 0x50.toByte() && // 'P'
+            headerBytes[1] == 0x4B.toByte() && // 'K'
+            headerBytes[2] == 0x03.toByte() &&
+            headerBytes[3] == 0x04.toByte()
+    }
+
+    fun shouldSkipCheck(
+        nowMs: Long,
+        lastSuccessfulCheckMs: Long,
+        lastAttemptMs: Long,
+        successCooldownMs: Long,
+        failureCooldownMs: Long,
+        force: Boolean,
+        hasPendingMandatory: Boolean
+    ): Boolean {
+        if (force || hasPendingMandatory) return false
+        if (lastSuccessfulCheckMs > 0L && nowMs - lastSuccessfulCheckMs < successCooldownMs) {
+            return true
+        }
+        if (lastAttemptMs > 0L && nowMs - lastAttemptMs < failureCooldownMs) {
+            return true
+        }
+        return false
+    }
+
     fun sanitizeApkFileName(rawName: String?, versionCode: Long): String {
         val candidate = rawName.orEmpty()
             .substringAfterLast('/')

@@ -1678,6 +1678,15 @@ function connectSocket() {
   state.socket.on("app:update", async ({ updateNotify } = {}) => {
     await checkRequiredUpdate(updateNotify);
   });
+  state.socket.on("app:native-update", (_manifest) => {
+    if (window.AndroidAppUpdate?.checkForUpdates) {
+      try {
+        window.AndroidAppUpdate.checkForUpdates(false);
+      } catch (err) {
+        console.error("Error triggering native update check:", err);
+      }
+    }
+  });
   state.socket.on("app:animations", ({ animations } = {}) => {
     applyAnimationSettings(animations);
   });
@@ -1718,7 +1727,11 @@ function connectSocket() {
       message.deliveredTo = deliveredTo || message.deliveredTo;
       message.deliveredDetails = deliveredDetails || message.deliveredDetails;
       cacheMessages(message.conversationId);
-      renderMessageDeliveryStatus(message);
+      if (isCaptureAlert(message)) {
+        renderMessages({ preserveScroll: true });
+      } else {
+        renderMessageDeliveryStatus(message);
+      }
       recordViewedAfterViewingMessages(message.conversationId);
       return;
     }
@@ -3211,33 +3224,54 @@ async function toggleConversationLock(conversation = state.activeConversation) {
 async function toggleConversationHidden(conversation) {
   if (!conversation || conversation.groupId) return;
   const action = conversation.hidden ? "unhide-user" : "hide-user";
+  const hadSecret = Boolean(state.user?.hasHiddenChatSecret);
   const body = {};
   if (action === "hide-user") {
-    const secretCode = await requestHiddenChatSecret(Boolean(state.user.hasHiddenChatSecret));
+    const secretCode = await requestHiddenChatSecret(hadSecret);
     if (!secretCode) return;
     body.secretCode = secretCode;
   }
-  const { user } = await api(`/api/conversations/${encodeURIComponent(conversation.id)}/${action}`, {
+  const { user, conversation: updatedConversation } = await api(`/api/conversations/${encodeURIComponent(conversation.id)}/${action}`, {
     method: "POST",
     body: JSON.stringify(body)
   });
-  if (action === "hide-user" && !state.user.hasHiddenChatSecret) {
-    state.user.hasHiddenChatSecret = true;
-    await showAppMessage("Hidden chat secret saved", `Your secret code is ${body.secretCode}. Enter it in the search bar to access hidden chats.`);
-  }
   if (user) state.user = user;
-  conversation.hidden = !conversation.hidden;
-  if (action === "hide-user") conversation.locked = false;
+  else if (action === "hide-user" && !hadSecret && state.user) state.user.hasHiddenChatSecret = true;
+  if (updatedConversation) Object.assign(conversation, updatedConversation);
+  else {
+    conversation.hidden = action === "hide-user";
+    if (action === "hide-user") conversation.locked = false;
+  }
   const isActive = state.activeConversation?.id === conversation.id;
-  if (isActive && conversation.hidden) {
-    state.lockedChatCode = "";
-    state.activeConversation = null;
-    state.messages = [];
-    renderHeader();
-    renderMessages();
-    $("chatView").classList.remove("conversation-open");
+  if (isActive && updatedConversation) {
+    state.activeConversation = updatedConversation;
+  } else if (isActive) {
+    state.activeConversation.hidden = Boolean(conversation.hidden);
+    if (conversation.hidden) state.activeConversation.locked = false;
+  }
+  if (action === "hide-user") {
+    if (state.contactDetailsConversationId === conversation.id) {
+      $("contactDetailsModal")?.classList.add("hidden");
+    }
+    if (isActive) {
+      state.lockedChatCode = "";
+      state.activeConversation = null;
+      state.messages = [];
+      renderHeader();
+      renderMessages();
+      $("chatView").classList.remove("conversation-open");
+    }
+    clearSidebarSearch();
+  } else {
+    state.hiddenConversations = state.hiddenConversations.filter((item) => item.id !== conversation.id);
+    if ($("searchResults")?.querySelector(".hidden-vault-title")) {
+      $("searchResults").innerHTML = renderHiddenVault(state.hiddenConversations);
+    }
   }
   await loadConversations();
+  if (action === "hide-user" && !hadSecret) {
+    await showAppMessage("Hidden chat secret saved", `Your secret code is ${body.secretCode}. Enter it in the search bar to access hidden chats.`);
+  }
 }
 
 async function toggleConversationBlock(conversation) {
@@ -3998,7 +4032,9 @@ function renderConversations() {
       ? "Locked chat"
       : (conversation.lastMessage?.media
         ? `[${conversation.lastMessage.media.kind || "file"}]${conversation.lastMessage.media.originalName ? ` ${conversation.lastMessage.media.originalName}` : ""}`
-        : conversation.lastMessage?.text || "No messages yet");
+        : (isCaptureAlert(conversation.lastMessage)
+          ? formatCaptureAlertText(conversation.lastMessage)
+          : conversation.lastMessage?.text || "No messages yet"));
     const lastIsPending = Boolean(conversation.lastMessage?.pending);
     const pendingUploadState = lastIsPending && conversation.lastMessage?.media
       ? getMediaUploadDisplayState(conversation.lastMessage)
@@ -4456,8 +4492,25 @@ function renderMessages({ preserveScroll = true } = {}) {
       : "";
     previousDateKey = dateKey;
     const own = message.senderId === state.user.id;
-    const ticks = own ? tickLabel(message) : "";
     const selected = state.selectedMessageIds.has(message.id);
+    if (isCaptureAlert(message)) {
+      const alertText = formatCaptureAlertText(message);
+      const protectedAlert = isProtectedCaptureAlert(message, state.activeConversation);
+      const eventIcon = message.eventKind === "screen_recording" ? "🎥" : "📸";
+      const eventClass = message.eventKind === "screen_recording" ? "recording-event" : "screenshot-event";
+      const selectMarkup = state.selectionMode && !protectedAlert
+        ? `<label class="system-event-select"><input type="checkbox" data-select-message="${message.id}" ${selected ? "checked" : ""}></label>`
+        : "";
+      return `
+      ${dateDivider}
+      <div class="system-event-message ${eventClass} ${protectedAlert ? "protected" : ""} ${selected ? "selected" : ""}" data-message="${message.id}" data-system-event="true" data-protected="${protectedAlert ? "true" : "false"}" role="status" aria-live="polite">
+        ${selectMarkup}
+        <span class="system-event-icon" aria-hidden="true">${eventIcon}</span>
+        <span class="system-event-text">${escapeHtml(alertText)}</span>
+        <time class="system-event-time">${new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
+      </div>`;
+    }
+    const ticks = own ? tickLabel(message) : "";
     const searchHit = state.messageSearch.matches.includes(message.id);
     const currentHit = searchHit && state.messageSearch.matches[state.messageSearch.index] === message.id;
     const starred = (state.user.starredMessageIds || []).includes(message.id);
@@ -4578,8 +4631,49 @@ function renderReactionButtons(message) {
   return `<span class="reaction-actions">${options.map((emoji) => `<button class="${current === emoji ? "active" : ""}" data-react="${message.id}" data-emoji="${emoji}" type="button" title="React ${emoji}">${emoji}</button>`).join("")}</span>`;
 }
 
+function isCaptureAlert(message) {
+  return Boolean(message && message.type === "system_event" && (message.eventKind === "screenshot" || message.eventKind === "screen_recording"));
+}
+
+function getConversationParticipantIds(conversation) {
+  if (!conversation) return [];
+  if (Array.isArray(conversation.participants) && conversation.participants.length) {
+    return conversation.participants;
+  }
+  if (Array.isArray(conversation.members) && conversation.members.length) {
+    return conversation.members.map((member) => (typeof member === "string" ? member : member?.id)).filter(Boolean);
+  }
+  return [];
+}
+
+function hasAllParticipantsViewedAlert(message, conversation = state.activeConversation) {
+  if (!isCaptureAlert(message)) return true;
+  const participants = getConversationParticipantIds(conversation);
+  if (!participants.length) return false;
+  const readSet = new Set(Array.isArray(message.readBy) ? message.readBy : []);
+  return participants.every((participantId) => readSet.has(participantId));
+}
+
+function isProtectedCaptureAlert(message, conversation = state.activeConversation) {
+  return isCaptureAlert(message) && !hasAllParticipantsViewedAlert(message, conversation);
+}
+
+function formatCaptureAlertText(message) {
+  if (!isCaptureAlert(message)) return message?.text || "";
+  const isActor = message.actorId === state.user?.id || message.senderId === state.user?.id;
+  if (message.eventKind === "screen_recording") {
+    return isActor
+      ? "You started screen recording."
+      : `${message.actorName || "Someone"} started screen recording.`;
+  }
+  return isActor
+    ? "You took a screenshot."
+    : `${message.actorName || "Someone"} took a screenshot.`;
+}
+
 function canEditMessage(message) {
   return message.senderId === state.user.id
+    && !isCaptureAlert(message)
     && !message.pending
     && !message.deliveryFailed
     && !message.media
@@ -4588,6 +4682,7 @@ function canEditMessage(message) {
 
 function canDeleteMessageForEveryone(message) {
   return message.senderId === state.user.id
+    && !isProtectedCaptureAlert(message, state.activeConversation)
     && !message.pending
     && !message.deliveryFailed
     && Date.now() - new Date(message.createdAt).getTime() <= 5 * 60 * 1000;
@@ -4986,6 +5081,8 @@ function positionReactionPicker(anchorPoint = state.reactionPickerAnchor) {
 
 function openReactionPicker(messageId, { toggle = true, anchorPoint = null } = {}) {
   if (!messageId || state.selectionMode) return;
+  const target = state.messages.find((item) => item.id === messageId);
+  if (isCaptureAlert(target)) return;
   const previousMessageId = state.reactionPickerMessageId;
   state.reactionPickerMessageId = toggle && previousMessageId === messageId ? null : messageId;
   state.reactionPickerAnchor = state.reactionPickerMessageId ? anchorPoint : null;
@@ -5011,7 +5108,7 @@ function clearReactionLongPress() {
 
 function startReactionLongPress(event) {
   const article = event.target.closest("[data-message]");
-  if (!article || event.target.closest("button, a, input, label, select")) return;
+  if (!article || article.dataset.systemEvent === "true" || event.target.closest("button, a, input, label, select")) return;
   clearReactionLongPress();
   state.reactionLongPressTimer = setTimeout(() => {
     state.reactionLongPressTimer = null;
@@ -5342,10 +5439,11 @@ function renderMedia(media, message = null) {
     `;
   }
   if (media.kind === "image") {
+    const viewerMsgIdAttr = message?.id ? ` data-image-viewer-message="${escapeHtml(message.id)}"` : "";
     return `
       <div class="media-card image-card">
         <div class="media-visual-wrap">
-          <img class="message-image" src="${previewUrl}" alt="${escapeHtml(media.originalName)}">
+          <img class="message-image" src="${previewUrl}" alt="${escapeHtml(media.originalName || "Image")}" draggable="false"${viewerMsgIdAttr}>
           ${renderMediaUploadOverlay(uploadState)}
         </div>
         ${media.url ? `<a href="${media.url}" download="${escapeHtml(media.originalName)}">${escapeHtml(media.originalName || "Image")}</a>` : `<small>${escapeHtml(media.originalName || "Image")}</small>`}
@@ -5901,6 +5999,18 @@ function applyRealtimeMessage(message) {
 
   const conversation = state.conversations.find((item) => item.id === message.conversationId);
   if (!conversation) {
+    const isHidden = (state.user?.hiddenConversationIds || []).includes(message.conversationId)
+      || state.hiddenConversations.some((item) => item.id === message.conversationId);
+    if (isHidden) {
+      const hiddenConv = state.hiddenConversations.find((item) => item.id === message.conversationId);
+      if (hiddenConv) {
+        hiddenConv.lastMessage = message;
+        if ($("searchResults")?.querySelector(".hidden-vault-title")) {
+          $("searchResults").innerHTML = renderHiddenVault(state.hiddenConversations);
+        }
+      }
+      return;
+    }
     scheduleConversationRefresh();
     return;
   }
@@ -6293,6 +6403,10 @@ function notifyNewMessage(message) {
   if (!state.user || message.senderId === state.user.id) return;
   if (state.user.notificationEnabled === false) return;
   const conversation = state.conversations.find((item) => item.id === message.conversationId);
+  const isHidden = Boolean(conversation?.hidden)
+    || (state.user?.hiddenConversationIds || []).includes(message.conversationId)
+    || state.hiddenConversations.some((item) => item.id === message.conversationId);
+  if (isHidden) return;
   if (conversation?.muteForever || (conversation?.muteUntil && new Date(conversation.muteUntil).getTime() > Date.now())) return;
   const isCalculatorVisible = !$("calculatorPrivacyView")?.classList.contains("hidden");
   const isChatVisible = !$("chatView")?.classList.contains("hidden");
@@ -6749,6 +6863,7 @@ async function requestHiddenChatSecret(secretExists) {
       ? "Enter your current secret code to hide this chat."
       : "Choose a secret code. Enter it in the search bar later to open hidden chats.",
     label: "Secret code",
+    inputType: "password",
     minLength: 4,
     errorMessage: "Secret code must be at least 4 characters."
   });
@@ -8114,6 +8229,7 @@ window.__metagramHandleAndroidBack = () => {
     return "handled";
   }
   const modalClosers = [
+    ["imageViewerModal", () => closeImageViewer()],
     ["accountFieldModal", () => closeAccountFieldEditor()],
     ["passwordChangeModal", () => closePasswordChangeDialog()],
     ["profileEditModal", () => $("closeProfileEditBtn")?.click()],
@@ -9964,30 +10080,43 @@ $("selectMessagesBtn").addEventListener("click", () => {
 $("cancelSelectBtn").addEventListener("click", exitSelectionMode);
 $("bulkDeleteBtn").addEventListener("click", async () => {
   if (!state.selectedMessageIds.size) return;
-  await api("/api/messages/bulk-delete-for-me", { method: "POST", body: JSON.stringify({ ids: [...state.selectedMessageIds] }) });
-  state.messages = state.messages.filter((message) => !state.selectedMessageIds.has(message.id));
+  const result = await api("/api/messages/bulk-delete-for-me", { method: "POST", body: JSON.stringify({ ids: [...state.selectedMessageIds] }) });
+  const skipped = new Set(result?.skippedProtectedIds || []);
+  state.messages = state.messages.filter((message) => !state.selectedMessageIds.has(message.id) || skipped.has(message.id));
   exitSelectionMode();
+  if (skipped.size) {
+    alert("Unviewed screenshot alerts cannot be deleted until all participants view them.");
+  }
   await loadConversations();
 });
 $("bulkDeleteEveryoneBtn").addEventListener("click", async () => {
   if (state.selectedMessageIds.size < 2) return;
   if (!await showAppConfirm("Delete selected messages for everyone?", "Delete messages")) return;
-  const { deletedIds = [], count = 0 } = await api("/api/messages/bulk-delete-everyone", { method: "POST", body: JSON.stringify({ ids: [...state.selectedMessageIds] }) });
+  const { deletedIds = [], count = 0, skippedProtectedIds = [] } = await api("/api/messages/bulk-delete-everyone", { method: "POST", body: JSON.stringify({ ids: [...state.selectedMessageIds] }) });
   if (!count) {
-    alert("Selected messages delete from everyone ke liye available nahi hain.");
+    alert(skippedProtectedIds.length
+      ? "Unviewed screenshot alerts cannot be deleted until all participants view them."
+      : "Selected messages delete from everyone ke liye available nahi hain.");
     updateBulkActions();
     return;
   }
   const deleted = new Set(deletedIds);
   state.messages = state.messages.filter((message) => !deleted.has(message.id));
   exitSelectionMode();
+  if (skippedProtectedIds.length) {
+    alert("Unviewed screenshot alerts were kept until all participants view them.");
+  }
   await loadConversations();
 });
 $("clearChatBtn").addEventListener("click", async () => {
   if (!state.activeConversation || !await showAppConfirm("Clear this chat from your screen?", "Clear chat")) return;
-  await api(`/api/conversations/${state.activeConversation.id}/clear-for-me`, { method: "POST" });
-  state.messages = [];
+  const result = await api(`/api/conversations/${state.activeConversation.id}/clear-for-me`, { method: "POST" });
+  const skipped = new Set(result?.skippedProtectedIds || []);
+  state.messages = skipped.size ? state.messages.filter((message) => skipped.has(message.id)) : [];
   renderMessages();
+  if (skipped.size) {
+    alert("Unviewed screenshot alerts were kept until all participants view them.");
+  }
   await loadConversations();
 });
 $("searchInput").addEventListener("input", () => {
@@ -10791,11 +10920,11 @@ $("searchResults").addEventListener("click", async (event) => {
     const newSecret = newInput.value.trim();
     message.classList.remove("success-text");
     if (!currentSecret) {
-      message.textContent = "Old secret code dalna zaroori hai.";
+      message.textContent = "Enter your current secret code.";
       return;
     }
-    if (newSecret.length < 4) {
-      message.textContent = "Secret code kam se kam 4 characters ka hona chahiye.";
+    if (newSecret.length < 4 || newSecret.length > 128) {
+      message.textContent = "Secret code must be between 4 and 128 characters.";
       return;
     }
     changeCodeButton.disabled = true;
@@ -10975,8 +11104,20 @@ $("messages").addEventListener("click", async (event) => {
     return;
   }
   const article = event.target.closest("[data-message]");
+  const imageEl = event.target.closest("img.message-image");
+  if (imageEl && !state.selectionMode && !event.target.closest("button, a, .reaction-picker")) {
+    const messageId = imageEl.dataset.imageViewerMessage || article?.dataset.message || "";
+    const message = state.messages.find((item) => item.id === messageId);
+    const src = message?.media?.url || imageEl.getAttribute("src") || "";
+    if (src) {
+      event.preventDefault();
+      openImageViewer(messageId, src);
+      return;
+    }
+  }
   if (state.selectionMode && article && !event.target.closest("button, a")) {
     const id = article.dataset.message;
+    if (article.dataset.protected === "true") return;
     if (state.selectedMessageIds.has(id)) state.selectedMessageIds.delete(id);
     else state.selectedMessageIds.add(id);
     renderMessages();
@@ -11008,7 +11149,12 @@ $("messages").addEventListener("click", async (event) => {
   if (deleteEveryoneButton) {
     const id = deleteEveryoneButton.dataset.deleteEveryone;
     if (!await showAppConfirm("Delete this message for everyone?", "Delete message")) return;
-    await api(`/api/messages/${id}/delete-everyone`, { method: "POST" });
+    try {
+      await api(`/api/messages/${id}/delete-everyone`, { method: "POST" });
+    } catch (error) {
+      alert(error.message);
+      return;
+    }
     state.messages = state.messages.filter((message) => message.id !== id);
     state.selectedMessageIds.delete(id);
     state.reactionPickerMessageId = null;
@@ -11042,7 +11188,12 @@ $("messages").addEventListener("click", async (event) => {
     renderConversations();
     return;
   }
-  await api(`/api/messages/${id}/delete-for-me`, { method: "POST" });
+  try {
+    await api(`/api/messages/${id}/delete-for-me`, { method: "POST" });
+  } catch (error) {
+    alert(error.message);
+    return;
+  }
   state.messages = state.messages.filter((message) => message.id !== id);
   state.reactionPickerMessageId = null;
   state.deleteOptionsMessageId = null;
@@ -11056,7 +11207,7 @@ $("messages").addEventListener("pointerleave", clearReactionLongPress);
 $("messages").addEventListener("pointercancel", clearReactionLongPress);
 $("messages").addEventListener("contextmenu", (event) => {
   const article = event.target.closest("[data-message]");
-  if (!article || event.target.closest("button, a, input, label")) return;
+  if (!article || article.dataset.systemEvent === "true" || event.target.closest("button, a, input, label")) return;
   event.preventDefault();
   clearReactionLongPress();
   openReactionPicker(article.dataset.message, {
@@ -11268,6 +11419,334 @@ window.addEventListener("focus", () => {
   }
 });
 
+const imageViewerState = {
+  open: false,
+  items: [],
+  index: 0,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  minScale: 1,
+  maxScale: 5,
+  pointers: new Map(),
+  pinchStartDist: 0,
+  pinchStartScale: 1,
+  dragStartX: 0,
+  dragStartY: 0,
+  dragStartTx: 0,
+  dragStartTy: 0,
+  lastTapAt: 0,
+  lastTapX: 0,
+  lastTapY: 0,
+  lastCaptureSentAt: 0,
+  previousFocus: null
+};
+
+function getConversationImageViewerItems() {
+  const items = [];
+  for (const message of state.messages || []) {
+    if (!message || message.media?.kind !== "image") continue;
+    if ((message.deletedFor || []).includes(state.user?.id)) continue;
+    const url = message.media.url
+      || (message.media.pendingMediaId ? offlineMediaPreviewUrls.get(message.media.pendingMediaId) : "")
+      || "";
+    if (!url) continue;
+    items.push({
+      messageId: message.id,
+      url,
+      name: message.media.originalName || "Image",
+      createdAt: message.createdAt
+    });
+  }
+  return items;
+}
+
+function clampImageViewerOffsets() {
+  const stage = $("imageViewerStage");
+  const img = $("imageViewerImg");
+  if (!stage || !img || imageViewerState.scale <= 1) {
+    imageViewerState.tx = 0;
+    imageViewerState.ty = 0;
+    return;
+  }
+  const baseWidth = img.clientWidth || stage.clientWidth;
+  const baseHeight = img.clientHeight || stage.clientHeight;
+  const maxTx = Math.max(0, ((baseWidth * imageViewerState.scale) - stage.clientWidth) / 2);
+  const maxTy = Math.max(0, ((baseHeight * imageViewerState.scale) - stage.clientHeight) / 2);
+  imageViewerState.tx = Math.min(maxTx, Math.max(-maxTx, imageViewerState.tx));
+  imageViewerState.ty = Math.min(maxTy, Math.max(-maxTy, imageViewerState.ty));
+}
+
+function applyImageViewerTransform({ dragging = false } = {}) {
+  const img = $("imageViewerImg");
+  if (!img) return;
+  clampImageViewerOffsets();
+  img.classList.toggle("dragging", dragging);
+  img.style.transform = `translate3d(${imageViewerState.tx}px, ${imageViewerState.ty}px, 0) scale(${imageViewerState.scale})`;
+  const resetBtn = $("imageViewerResetZoomBtn");
+  if (resetBtn) {
+    const zoomed = imageViewerState.scale > 1.02;
+    resetBtn.classList.toggle("hidden", !zoomed);
+    resetBtn.textContent = `${imageViewerState.scale.toFixed(1)}x`;
+  }
+}
+
+function resetImageViewerZoom() {
+  imageViewerState.scale = 1;
+  imageViewerState.tx = 0;
+  imageViewerState.ty = 0;
+  applyImageViewerTransform();
+}
+
+function setImageViewerScale(nextScale, focusClientX = null, focusClientY = null, { dragging = false } = {}) {
+  const clamped = Math.min(imageViewerState.maxScale, Math.max(imageViewerState.minScale, nextScale));
+  const stage = $("imageViewerStage");
+  if (stage && focusClientX !== null && focusClientY !== null && clamped !== imageViewerState.scale) {
+    const rect = stage.getBoundingClientRect();
+    const ox = focusClientX - (rect.left + rect.width / 2);
+    const oy = focusClientY - (rect.top + rect.height / 2);
+    const ratio = clamped / imageViewerState.scale;
+    imageViewerState.tx = (imageViewerState.tx - ox) * ratio + ox;
+    imageViewerState.ty = (imageViewerState.ty - oy) * ratio + oy;
+  }
+  imageViewerState.scale = clamped;
+  applyImageViewerTransform({ dragging });
+}
+
+function renderActiveImageViewerItem() {
+  const item = imageViewerState.items[imageViewerState.index];
+  const img = $("imageViewerImg");
+  const loading = $("imageViewerLoading");
+  const errorEl = $("imageViewerError");
+  const titleEl = $("imageViewerTitle");
+  const counterEl = $("imageViewerCounter");
+  const prevBtn = $("imageViewerPrevBtn");
+  const nextBtn = $("imageViewerNextBtn");
+  if (!item || !img) return;
+
+  resetImageViewerZoom();
+  if (titleEl) titleEl.textContent = item.name || "Image";
+  if (counterEl) {
+    counterEl.textContent = imageViewerState.items.length > 1
+      ? `${imageViewerState.index + 1} / ${imageViewerState.items.length}`
+      : "";
+  }
+  const hasMultiple = imageViewerState.items.length > 1;
+  if (prevBtn) {
+    prevBtn.classList.toggle("hidden", !hasMultiple);
+    prevBtn.disabled = imageViewerState.index <= 0;
+  }
+  if (nextBtn) {
+    nextBtn.classList.toggle("hidden", !hasMultiple);
+    nextBtn.disabled = imageViewerState.index >= imageViewerState.items.length - 1;
+  }
+  if (errorEl) errorEl.classList.add("hidden");
+  if (loading) loading.classList.remove("hidden");
+  img.style.visibility = "hidden";
+  img.alt = item.name || "Image preview";
+  if (img.getAttribute("src") === item.url && img.complete) {
+    if (loading) loading.classList.add("hidden");
+    if (img.naturalWidth > 0) {
+      img.style.visibility = "visible";
+    } else if (errorEl) {
+      errorEl.classList.remove("hidden");
+    }
+    return;
+  }
+  img.src = item.url;
+}
+
+function openImageViewer(messageId, fallbackUrl = "") {
+  const modal = $("imageViewerModal");
+  if (!modal) return;
+  const items = getConversationImageViewerItems();
+  let startIndex = items.findIndex((item) => item.messageId === messageId);
+  if (startIndex < 0 && fallbackUrl) {
+    items.push({ messageId: messageId || "preview", url: fallbackUrl, name: "Image", createdAt: new Date().toISOString() });
+    startIndex = items.length - 1;
+  }
+  if (!items.length || startIndex < 0) return;
+
+  imageViewerState.items = items;
+  imageViewerState.index = startIndex;
+  imageViewerState.open = true;
+  imageViewerState.pointers.clear();
+  imageViewerState.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  document.body.classList.add("image-viewer-open");
+  modal.classList.remove("hidden");
+  modal.classList.add("opening");
+  requestAnimationFrame(() => {
+    modal.classList.remove("opening");
+    modal.focus({ preventScroll: true });
+  });
+  renderActiveImageViewerItem();
+}
+
+function closeImageViewer() {
+  const modal = $("imageViewerModal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  imageViewerState.open = false;
+  imageViewerState.pointers.clear();
+  modal.classList.add("hidden");
+  modal.classList.remove("opening");
+  document.body.classList.remove("image-viewer-open");
+  resetImageViewerZoom();
+  if (imageViewerState.previousFocus?.focus) {
+    try { imageViewerState.previousFocus.focus({ preventScroll: true }); } catch {}
+  }
+  imageViewerState.previousFocus = null;
+}
+
+function stepImageViewer(delta) {
+  if (!imageViewerState.open || imageViewerState.items.length < 2) return;
+  const nextIndex = Math.min(imageViewerState.items.length - 1, Math.max(0, imageViewerState.index + delta));
+  if (nextIndex === imageViewerState.index) return;
+  imageViewerState.index = nextIndex;
+  renderActiveImageViewerItem();
+}
+
+function initImageViewer() {
+  const modal = $("imageViewerModal");
+  const stage = $("imageViewerStage");
+  const img = $("imageViewerImg");
+  if (!modal || !stage || !img) return;
+
+  img.addEventListener("load", () => {
+    $("imageViewerLoading")?.classList.add("hidden");
+    $("imageViewerError")?.classList.add("hidden");
+    img.style.visibility = "visible";
+    applyImageViewerTransform();
+  });
+
+  img.addEventListener("error", () => {
+    $("imageViewerLoading")?.classList.add("hidden");
+    img.style.visibility = "hidden";
+    $("imageViewerError")?.classList.remove("hidden");
+  });
+
+  $("closeImageViewerBtn")?.addEventListener("click", closeImageViewer);
+  $("imageViewerResetZoomBtn")?.addEventListener("click", resetImageViewerZoom);
+  $("imageViewerPrevBtn")?.addEventListener("click", () => stepImageViewer(-1));
+  $("imageViewerNextBtn")?.addEventListener("click", () => stepImageViewer(1));
+  modal.querySelectorAll("[data-image-viewer-close]").forEach((el) => {
+    el.addEventListener("click", closeImageViewer);
+  });
+
+  stage.addEventListener("wheel", (event) => {
+    if (!imageViewerState.open) return;
+    event.preventDefault();
+    const step = event.deltaY < 0 ? 0.35 : -0.35;
+    setImageViewerScale(imageViewerState.scale + step, event.clientX, event.clientY);
+  }, { passive: false });
+
+  stage.addEventListener("pointerdown", (event) => {
+    if (!imageViewerState.open) return;
+    try { stage.setPointerCapture?.(event.pointerId); } catch {}
+    imageViewerState.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (imageViewerState.pointers.size === 2) {
+      const [a, b] = [...imageViewerState.pointers.values()];
+      imageViewerState.pinchStartDist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      imageViewerState.pinchStartScale = imageViewerState.scale;
+    } else if (imageViewerState.pointers.size === 1) {
+      imageViewerState.dragStartX = event.clientX;
+      imageViewerState.dragStartY = event.clientY;
+      imageViewerState.dragStartTx = imageViewerState.tx;
+      imageViewerState.dragStartTy = imageViewerState.ty;
+    }
+  });
+
+  stage.addEventListener("pointermove", (event) => {
+    if (!imageViewerState.open || !imageViewerState.pointers.has(event.pointerId)) return;
+    imageViewerState.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (imageViewerState.pointers.size === 2) {
+      const [a, b] = [...imageViewerState.pointers.values()];
+      const dist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const midX = (a.x + b.x) / 2;
+      const midY = (a.y + b.y) / 2;
+      const nextScale = imageViewerState.pinchStartScale * (dist / imageViewerState.pinchStartDist);
+      setImageViewerScale(nextScale, midX, midY, { dragging: true });
+    } else if (imageViewerState.pointers.size === 1 && imageViewerState.scale > 1.02) {
+      imageViewerState.tx = imageViewerState.dragStartTx + (event.clientX - imageViewerState.dragStartX);
+      imageViewerState.ty = imageViewerState.dragStartTy + (event.clientY - imageViewerState.dragStartY);
+      applyImageViewerTransform({ dragging: true });
+    }
+  });
+
+  const endPointer = (event) => {
+    if (!imageViewerState.pointers.has(event.pointerId)) return;
+    const wasSingle = imageViewerState.pointers.size === 1;
+    imageViewerState.pointers.delete(event.pointerId);
+    if (wasSingle && event.type === "pointerup") {
+      const moveDist = Math.hypot(event.clientX - imageViewerState.dragStartX, event.clientY - imageViewerState.dragStartY);
+      if (moveDist < 12) {
+        const now = Date.now();
+        if (now - imageViewerState.lastTapAt < 300 && Math.hypot(event.clientX - imageViewerState.lastTapX, event.clientY - imageViewerState.lastTapY) < 40) {
+          if (imageViewerState.scale > 1.05) {
+            resetImageViewerZoom();
+          } else {
+            setImageViewerScale(2.5, event.clientX, event.clientY);
+          }
+          imageViewerState.lastTapAt = 0;
+        } else {
+          imageViewerState.lastTapAt = now;
+          imageViewerState.lastTapX = event.clientX;
+          imageViewerState.lastTapY = event.clientY;
+        }
+      } else if (imageViewerState.scale <= 1.02 && Math.abs(event.clientX - imageViewerState.dragStartX) > 65 && Math.abs(event.clientY - imageViewerState.dragStartY) < 60) {
+        stepImageViewer(event.clientX < imageViewerState.dragStartX ? 1 : -1);
+      }
+    }
+    if (imageViewerState.scale < 1.02) resetImageViewerZoom();
+    else applyImageViewerTransform({ dragging: false });
+  };
+
+  stage.addEventListener("pointerup", endPointer);
+  stage.addEventListener("pointercancel", endPointer);
+
+  document.addEventListener("keydown", (event) => {
+    if (!imageViewerState.open) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeImageViewer();
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stepImageViewer(-1);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stepImageViewer(1);
+    }
+  });
+}
+
+window.__metagramOnNativeCapture = async (eventKind = "screenshot") => {
+  try {
+    const normalizedKind = eventKind === "screen_recording" ? "screen_recording" : "screenshot";
+    const privacyVisible = !$("calculatorPrivacyView")?.classList.contains("hidden");
+    const chatVisible = !$("chatView")?.classList.contains("hidden");
+    const convOpen = $("chatView")?.classList.contains("conversation-open") || imageViewerState.open;
+    const conversationId = state.activeConversation?.id;
+    if (privacyVisible || !chatVisible || !convOpen || !conversationId || !state.user?.id) {
+      return { ok: false, skipped: true };
+    }
+    const now = Date.now();
+    if (now - imageViewerState.lastCaptureSentAt < 1500) {
+      return { ok: true, deduplicated: true };
+    }
+    imageViewerState.lastCaptureSentAt = now;
+    const clientEventId = `native_${normalizedKind}_${now}_${Math.random().toString(36).slice(2, 8)}`;
+    return await api(`/api/conversations/${conversationId}/capture-event`, {
+      method: "POST",
+      body: JSON.stringify({
+        eventKind: normalizedKind,
+        clientEventId,
+        source: "android_native"
+      })
+    });
+  } catch (error) {
+    return { ok: false, error: error?.message || "Capture event failed" };
+  }
+};
+
 window.__metagramApp = {
   api,
   getUser: () => state.user || null,
@@ -11285,9 +11764,20 @@ window.__metagramApp = {
   toggleMute: () => toggleCallMute(),
   toggleCamera: () => toggleCallCamera(),
   endCall: (notify = true) => endCall(notify),
-  startConversationWithUser: (userId) => startConversationWithUser(userId)
+  startConversationWithUser: (userId) => startConversationWithUser(userId),
+  openImageViewer: (messageId, fallbackUrl = "") => openImageViewer(messageId, fallbackUrl),
+  closeImageViewer: () => closeImageViewer(),
+  getImageViewerState: () => ({
+    open: imageViewerState.open,
+    index: imageViewerState.index,
+    total: imageViewerState.items.length,
+    scale: imageViewerState.scale,
+    tx: imageViewerState.tx,
+    ty: imageViewerState.ty
+  })
 };
 
+initImageViewer();
 renderEmojiPicker();
 if ($("cameraSelect")) $("cameraSelect").value = state.cameraFacingMode;
 enhanceNativeSelects();

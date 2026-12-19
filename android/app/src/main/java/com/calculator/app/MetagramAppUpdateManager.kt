@@ -13,10 +13,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.view.LayoutInflater
-import android.view.View
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -34,7 +35,9 @@ import com.google.android.play.core.install.model.InstallStatus
 import com.google.android.play.core.install.model.UpdateAvailability
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -51,6 +54,10 @@ class MetagramAppUpdateManager(
     private val isOnline: () -> Boolean,
     private val onOverlayVisibilityChanged: (Boolean) -> Unit
 ) {
+    private val prefs by lazy {
+        activity.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
     private val playAppUpdateManager: AppUpdateManager by lazy {
         AppUpdateManagerFactory.create(activity.applicationContext)
     }
@@ -59,8 +66,10 @@ class MetagramAppUpdateManager(
     private var progressBar: ProgressBar? = null
     private var progressText: TextView? = null
     private var currentDialogManifest: MetagramAppUpdatePolicy.DirectUpdateManifest? = null
-    private var dismissedOptionalVersionCode: Long? = null
-    private var lastCheckElapsedMs: Long = 0L
+    private var pendingMandatoryManifest: MetagramAppUpdatePolicy.DirectUpdateManifest? = null
+    private var lastSuccessfulCheckMs: Long = 0L
+    private var lastAttemptMs: Long = 0L
+    private var startupRetryScheduled: Boolean = false
     private var isChecking: Boolean = false
     private var isDownloading: Boolean = false
     private val downloadCancelled = AtomicBoolean(false)
@@ -68,6 +77,13 @@ class MetagramAppUpdateManager(
     private var pendingInstallApk: File? = null
     private var pendingInstallManifest: MetagramAppUpdatePolicy.DirectUpdateManifest? = null
     private var receiverRegistered = false
+
+    private val startupRetryRunnable = Runnable {
+        startupRetryScheduled = false
+        if (!isCalculatorLocked() && isOnline() && !activity.isFinishing && !activity.isDestroyed) {
+            checkForUpdates(force = true)
+        }
+    }
 
     private val playUpdateLauncher: ActivityResultLauncher<IntentSenderRequest> =
         activity.registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { _ ->
@@ -98,8 +114,12 @@ class MetagramAppUpdateManager(
             if (intent?.action != MetagramApkInstallReceiver.ACTION_INSTALL_RESULT) return
             val success = intent.getBooleanExtra(MetagramApkInstallReceiver.EXTRA_SUCCESS, false)
             val message = intent.getStringExtra(MetagramApkInstallReceiver.EXTRA_MESSAGE).orEmpty()
-            val manifest = currentDialogManifest ?: pendingInstallManifest
+            val manifest = currentDialogManifest ?: pendingInstallManifest ?: pendingMandatoryManifest
             if (success) {
+                pendingMandatoryManifest = null
+                pendingInstallApk = null
+                pendingInstallManifest = null
+                clearDismissedOptionalVersion()
                 dismissCurrentDialog()
                 return
             }
@@ -114,6 +134,11 @@ class MetagramAppUpdateManager(
 
     fun register() {
         if (receiverRegistered) return
+        // Clean up any stale dismissed version code once the installed build catches up or surpasses it.
+        val dismissed = getDismissedOptionalVersion()
+        if (dismissed != null && BuildConfig.VERSION_CODE.toLong() >= dismissed) {
+            clearDismissedOptionalVersion()
+        }
         ContextCompat.registerReceiver(
             activity,
             installResultReceiver,
@@ -124,7 +149,10 @@ class MetagramAppUpdateManager(
     }
 
     fun unregister() {
+        mainHandler.removeCallbacks(startupRetryRunnable)
+        startupRetryScheduled = false
         downloadCancelled.set(true)
+        isDownloading = false
         dismissCurrentDialog()
         if (!receiverRegistered) return
         try {
@@ -136,37 +164,137 @@ class MetagramAppUpdateManager(
     }
 
     fun onCalculatorLocked() {
+        mainHandler.removeCallbacks(startupRetryRunnable)
+        startupRetryScheduled = false
         downloadCancelled.set(true)
         isDownloading = false
         dismissCurrentDialog()
     }
 
-    fun checkForUpdates(force: Boolean = false) {
-        if (isCalculatorLocked() || !isOnline()) return
+    fun getInstalledVersionInfoJson(): String {
+        return JSONObject().apply {
+            put("applicationId", BuildConfig.APPLICATION_ID)
+            put("versionName", BuildConfig.VERSION_NAME)
+            put("versionCode", BuildConfig.VERSION_CODE)
+        }.toString()
+    }
+
+    fun checkForUpdates(
+        force: Boolean = false,
+        ignoreOptionalDismissal: Boolean = false,
+        userInitiated: Boolean = false
+    ) {
+        if (isCalculatorLocked()) return
+        if (!isOnline()) {
+            if (userInitiated) {
+                mainHandler.post {
+                    Toast.makeText(
+                        activity,
+                        R.string.app_update_check_failed,
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            return
+        }
         if (isDownloading) return
+
+        // If a mandatory update is already known and not currently visible (e.g. user cancelled
+        // the system installer or backed out of Settings), show it again right away.
+        val knownMandatory = pendingMandatoryManifest
+        if (knownMandatory != null && activeDialog?.isShowing != true && !force) {
+            showUpdatePrompt(knownMandatory)
+        }
+
         val now = System.currentTimeMillis()
-        if (!force && (isChecking || now - lastCheckElapsedMs < MIN_CHECK_INTERVAL_MS)) return
+        if (isChecking) return
+        if (MetagramAppUpdatePolicy.shouldSkipCheck(
+                nowMs = now,
+                lastSuccessfulCheckMs = lastSuccessfulCheckMs,
+                lastAttemptMs = lastAttemptMs,
+                successCooldownMs = MIN_CHECK_INTERVAL_MS,
+                failureCooldownMs = FAILURE_RETRY_COOLDOWN_MS,
+                force = force || userInitiated,
+                hasPendingMandatory = knownMandatory != null
+            )
+        ) {
+            return
+        }
 
         if (resolveInstalledChannel() == MetagramAppUpdatePolicy.UpdateChannel.PLAY_STORE) {
-            lastCheckElapsedMs = now
+            lastAttemptMs = now
+            lastSuccessfulCheckMs = now
             checkPlayStoreUpdate()
             return
         }
 
-        lastCheckElapsedMs = now
+        lastAttemptMs = now
         isChecking = true
         backgroundExecutor.execute {
             try {
                 val manifest = fetchDirectManifest()
                 mainHandler.post {
                     isChecking = false
+                    if (manifest != null) {
+                        lastSuccessfulCheckMs = System.currentTimeMillis()
+                        mainHandler.removeCallbacks(startupRetryRunnable)
+                        startupRetryScheduled = false
+                    } else if (!userInitiated && !startupRetryScheduled) {
+                        scheduleStartupRetry()
+                    }
                     if (isCalculatorLocked() || activity.isFinishing || activity.isDestroyed) return@post
-                    handleDirectManifest(manifest)
+                    if (manifest == null) {
+                        if (userInitiated) {
+                            Toast.makeText(
+                                activity,
+                                R.string.app_update_check_failed,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        return@post
+                    }
+                    handleDirectManifest(
+                        manifest = manifest,
+                        ignoreOptionalDismissal = ignoreOptionalDismissal,
+                        userInitiated = userInitiated
+                    )
                 }
-            } catch (_: Exception) {
-                mainHandler.post { isChecking = false }
+            } catch (err: Exception) {
+                Log.w(TAG, "Direct update check failed: ${err.message}")
+                mainHandler.post {
+                    isChecking = false
+                    if (userInitiated && !activity.isFinishing && !activity.isDestroyed) {
+                        Toast.makeText(
+                            activity,
+                            R.string.app_update_check_failed,
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else if (!startupRetryScheduled) {
+                        scheduleStartupRetry()
+                    }
+                }
             }
         }
+    }
+
+    private fun scheduleStartupRetry() {
+        if (startupRetryScheduled || isCalculatorLocked()) return
+        startupRetryScheduled = true
+        mainHandler.postDelayed(startupRetryRunnable, STARTUP_RETRY_DELAY_MS)
+    }
+
+    private fun getDismissedOptionalVersion(): Long? {
+        val value = prefs.getLong(KEY_DISMISSED_OPTIONAL_VERSION, -1L)
+        return if (value > 0L) value else null
+    }
+
+    private fun saveDismissedOptionalVersion(versionCode: Long) {
+        if (versionCode <= 0L) return
+        prefs.edit().putLong(KEY_DISMISSED_OPTIONAL_VERSION, versionCode).apply()
+    }
+
+    private fun clearDismissedOptionalVersion() {
+        prefs.edit().remove(KEY_DISMISSED_OPTIONAL_VERSION).apply()
     }
 
     private fun resolveInstalledChannel(): MetagramAppUpdatePolicy.UpdateChannel {
@@ -226,7 +354,10 @@ class MetagramAppUpdateManager(
         }
         return try {
             val status = conn.responseCode
-            if (status !in 200..299) return null
+            if (status !in 200..299) {
+                Log.w(TAG, "Manifest endpoint returned HTTP $status")
+                return null
+            }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             parseManifestJson(body)
         } finally {
@@ -274,25 +405,67 @@ class MetagramAppUpdateManager(
                 releasedAt = json.optString("releasedAt", "").trim().ifBlank { null },
                 googlePlayEnabled = json.optBoolean("googlePlayEnabled", false)
             )
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            Log.w(TAG, "Failed to parse update manifest: ${err.message}")
             null
         }
     }
 
-    private fun handleDirectManifest(manifest: MetagramAppUpdatePolicy.DirectUpdateManifest?) {
-        if (manifest != null && !manifest.enabled) {
+    private fun handleDirectManifest(
+        manifest: MetagramAppUpdatePolicy.DirectUpdateManifest,
+        ignoreOptionalDismissal: Boolean,
+        userInitiated: Boolean
+    ) {
+        if (!manifest.enabled) {
+            pendingMandatoryManifest = null
             dismissCurrentDialog()
+            if (userInitiated) {
+                Toast.makeText(
+                    activity,
+                    activity.getString(R.string.app_update_up_to_date, BuildConfig.VERSION_NAME),
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
             return
         }
+
+        val dismissedVersion = if (ignoreOptionalDismissal) null else getDismissedOptionalVersion()
+        if (manifest.versionCode > BuildConfig.VERSION_CODE.toLong() &&
+            dismissedVersion != null &&
+            manifest.versionCode > dismissedVersion
+        ) {
+            clearDismissedOptionalVersion()
+        }
+
         val decision = MetagramAppUpdatePolicy.evaluateDirectUpdate(
             manifest = manifest,
             installedVersionCode = BuildConfig.VERSION_CODE.toLong(),
             installedPackageName = BuildConfig.APPLICATION_ID,
-            dismissedOptionalVersionCode = dismissedOptionalVersionCode
+            dismissedOptionalVersionCode = if (ignoreOptionalDismissal) null else getDismissedOptionalVersion()
         )
         when (decision) {
-            MetagramAppUpdatePolicy.DirectUpdateDecision.None -> Unit
-            is MetagramAppUpdatePolicy.DirectUpdateDecision.Prompt -> showUpdatePrompt(decision.manifest)
+            MetagramAppUpdatePolicy.DirectUpdateDecision.None -> {
+                if (manifest.versionCode <= BuildConfig.VERSION_CODE.toLong()) {
+                    pendingMandatoryManifest = null
+                    clearDismissedOptionalVersion()
+                    if (currentDialogManifest != null) dismissCurrentDialog()
+                }
+                if (userInitiated) {
+                    Toast.makeText(
+                        activity,
+                        activity.getString(R.string.app_update_up_to_date, BuildConfig.VERSION_NAME),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            is MetagramAppUpdatePolicy.DirectUpdateDecision.Prompt -> {
+                pendingMandatoryManifest = if (decision.manifest.mode == MetagramAppUpdatePolicy.UpdateMode.MANDATORY) {
+                    decision.manifest
+                } else {
+                    null
+                }
+                showUpdatePrompt(decision.manifest)
+            }
         }
     }
 
@@ -310,22 +483,27 @@ class MetagramAppUpdateManager(
         currentDialogManifest = manifest
         val isMandatory = manifest.mode == MetagramAppUpdatePolicy.UpdateMode.MANDATORY
         val title = if (isMandatory) {
-            activity.getString(R.string.app_update_mandatory_title, manifest.versionName)
+            activity.getString(R.string.app_update_mandatory_title)
         } else {
-            activity.getString(R.string.app_update_optional_title, manifest.versionName)
+            activity.getString(R.string.app_update_optional_title)
         }
-        val sizeSuffix = if (manifest.apkSizeBytes > 0L) {
-            "\n\nSize: ${formatMb(manifest.apkSizeBytes)}"
-        } else {
-            ""
+
+        val bodyBuilder = StringBuilder()
+        bodyBuilder.append("New version: v${manifest.versionName} (build ${manifest.versionCode})")
+        if (isMandatory) {
+            bodyBuilder.append("\n\n").append(activity.getString(R.string.app_update_mandatory_notice))
         }
-        val body = (manifest.notes.ifBlank {
+        val notes = manifest.notes.ifBlank {
             activity.getString(R.string.app_update_default_notes)
-        }) + sizeSuffix
+        }
+        bodyBuilder.append("\n\n").append(notes)
+        if (manifest.apkSizeBytes > 0L) {
+            bodyBuilder.append("\n\nSize: ${formatMb(manifest.apkSizeBytes)}")
+        }
 
         val builder = MaterialAlertDialogBuilder(activity)
             .setTitle(title)
-            .setMessage(body)
+            .setMessage(bodyBuilder.toString())
             .setCancelable(!isMandatory)
             .setPositiveButton(R.string.app_update_now) { _, _ ->
                 startDirectDownloadAndInstall(manifest)
@@ -333,11 +511,11 @@ class MetagramAppUpdateManager(
 
         if (!isMandatory) {
             builder.setNegativeButton(R.string.app_update_later) { dialog, _ ->
-                dismissedOptionalVersionCode = manifest.versionCode
+                saveDismissedOptionalVersion(manifest.versionCode)
                 dialog.dismiss()
             }
             builder.setOnCancelListener {
-                dismissedOptionalVersionCode = manifest.versionCode
+                saveDismissedOptionalVersion(manifest.versionCode)
                 activeDialog = null
                 currentDialogManifest = null
             }
@@ -380,6 +558,7 @@ class MetagramAppUpdateManager(
 
                 if (downloadCancelled.get()) {
                     partApk.delete()
+                    mainHandler.post { isDownloading = false }
                     return@execute
                 }
 
@@ -404,10 +583,12 @@ class MetagramAppUpdateManager(
                 mainHandler.post {
                     isDownloading = false
                     if (isCalculatorLocked() || activity.isFinishing || activity.isDestroyed) return@post
-                    progressText?.setText(R.string.app_update_installing)
+                    progressBar?.isIndeterminate = false
+                    progressBar?.progress = 100
+                    progressText?.setText(R.string.app_update_download_complete)
                     proceedToInstall(targetApk, manifest)
                 }
-            } catch (error: CertMismatchException) {
+            } catch (_: CertMismatchException) {
                 partApk.delete()
                 targetApk.delete()
                 mainHandler.post {
@@ -480,36 +661,58 @@ class MetagramAppUpdateManager(
 
         val activeConn = conn ?: throw IllegalStateException("Failed to connect for update download.")
         return try {
-            val totalBytes = activeConn.contentLengthLong.takeIf { it > 0L } ?: expectedBytes
+            val contentLength = activeConn.contentLengthLong
+            val totalBytes = contentLength.takeIf { it > 0L } ?: expectedBytes
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(16 * 1024)
             var downloaded = 0L
             var lastReportedPct = -1
+            var lastReportedBytes = 0L
 
             activeConn.inputStream.use { input ->
                 FileOutputStream(destination).use { output ->
                     while (true) {
                         if (downloadCancelled.get()) break
                         val read = input.read(buffer)
-                        if (read <= 0) break
+                        if (read < 0) break
+                        if (read == 0) continue
                         output.write(buffer, 0, read)
                         digest.update(buffer, 0, read)
                         downloaded += read
 
                         if (totalBytes > 0L) {
                             val pct = ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                            if (pct != lastReportedPct) {
+                            if (pct != lastReportedPct || downloaded - lastReportedBytes >= 256 * 1024L) {
                                 lastReportedPct = pct
+                                lastReportedBytes = downloaded
+                                val labelText = "${activity.getString(R.string.app_update_downloading)}\n" +
+                                    "$pct% complete (${formatMb(downloaded)} / ${formatMb(totalBytes)})"
                                 mainHandler.post {
                                     progressBar?.isIndeterminate = false
                                     progressBar?.progress = pct
-                                    progressText?.text = activity.getString(R.string.app_update_downloading) +
-                                        " ($pct%)"
+                                    progressText?.text = labelText
                                 }
+                            }
+                        } else if (downloaded - lastReportedBytes >= 128 * 1024L) {
+                            lastReportedBytes = downloaded
+                            val labelText = "${activity.getString(R.string.app_update_downloading)}\n" +
+                                "${formatMb(downloaded)} downloaded"
+                            mainHandler.post {
+                                progressBar?.isIndeterminate = true
+                                progressText?.text = labelText
                             }
                         }
                     }
                     output.fd.sync()
+                }
+            }
+
+            if (!downloadCancelled.get()) {
+                if (downloaded <= 0L) {
+                    throw IOException("Downloaded update file is empty. Please retry.")
+                }
+                if (contentLength > 0L && downloaded < contentLength) {
+                    throw IOException("Download was interrupted before completing. Please retry.")
                 }
             }
 
@@ -523,6 +726,16 @@ class MetagramAppUpdateManager(
         apkFile: File,
         manifest: MetagramAppUpdatePolicy.DirectUpdateManifest
     ) {
+        if (!apkFile.exists() || apkFile.length() < 4L) {
+            throw SecurityException("Downloaded file is not a valid APK.")
+        }
+        val header = ByteArray(4)
+        FileInputStream(apkFile).use { input ->
+            if (input.read(header) < 4 || !MetagramAppUpdatePolicy.hasApkZipHeader(header)) {
+                throw SecurityException("Downloaded file is not a valid APK archive.")
+            }
+        }
+
         val pm = activity.packageManager
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             PackageManager.GET_SIGNING_CERTIFICATES
@@ -537,8 +750,13 @@ class MetagramAppUpdateManager(
             throw SecurityException("APK package name mismatch (${archiveInfo.packageName}).")
         }
         val archiveVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
-        if (archiveVersionCode != manifest.versionCode) {
-            throw SecurityException("APK versionCode mismatch ($archiveVersionCode != ${manifest.versionCode}).")
+        if (!MetagramAppUpdatePolicy.isValidVersionForInstall(
+                archiveVersionCode = archiveVersionCode,
+                manifestVersionCode = manifest.versionCode,
+                installedVersionCode = BuildConfig.VERSION_CODE.toLong()
+            )
+        ) {
+            throw SecurityException("APK version is older or does not match the release manifest.")
         }
 
         val archiveCerts = extractCertSha256List(archiveInfo)
@@ -626,7 +844,7 @@ class MetagramAppUpdateManager(
             .apply {
                 if (!isMandatory) {
                     setNegativeButton(R.string.app_update_later) { d, _ ->
-                        dismissedOptionalVersionCode = manifest.versionCode
+                        saveDismissedOptionalVersion(manifest.versionCode)
                         pendingInstallApk = null
                         pendingInstallManifest = null
                         d.dismiss()
@@ -718,8 +936,14 @@ class MetagramAppUpdateManager(
         progressBar = bar
         progressText = label
 
+        val title = if (isMandatory) {
+            activity.getString(R.string.app_update_mandatory_title)
+        } else {
+            activity.getString(R.string.app_update_optional_title)
+        }
+
         val builder = MaterialAlertDialogBuilder(activity)
-            .setTitle(activity.getString(R.string.app_update_optional_title, manifest.versionName))
+            .setTitle(title)
             .setView(view)
             .setCancelable(false)
 
@@ -727,7 +951,7 @@ class MetagramAppUpdateManager(
             builder.setNegativeButton(R.string.app_update_cancel) { dialog, _ ->
                 downloadCancelled.set(true)
                 isDownloading = false
-                dismissedOptionalVersionCode = manifest.versionCode
+                saveDismissedOptionalVersion(manifest.versionCode)
                 dialog.dismiss()
             }
         }
@@ -748,9 +972,9 @@ class MetagramAppUpdateManager(
         val builder = MaterialAlertDialogBuilder(activity)
             .setTitle(
                 if (isMandatory) {
-                    activity.getString(R.string.app_update_mandatory_title, manifest.versionName)
+                    activity.getString(R.string.app_update_mandatory_title)
                 } else {
-                    activity.getString(R.string.app_update_optional_title, manifest.versionName)
+                    activity.getString(R.string.app_update_optional_title)
                 }
             )
             .setMessage(errorMessage)
@@ -760,7 +984,7 @@ class MetagramAppUpdateManager(
             }
         if (!isMandatory) {
             builder.setNegativeButton(R.string.app_update_later) { dialog, _ ->
-                dismissedOptionalVersionCode = manifest.versionCode
+                saveDismissedOptionalVersion(manifest.versionCode)
                 dialog.dismiss()
             }
         }
@@ -779,7 +1003,7 @@ class MetagramAppUpdateManager(
             .setMessage(R.string.app_update_cert_mismatch_message)
             .setCancelable(!isMandatory)
             .setPositiveButton(R.string.permission_not_now) { dialog, _ ->
-                if (!isMandatory) dismissedOptionalVersionCode = manifest.versionCode
+                if (!isMandatory) saveDismissedOptionalVersion(manifest.versionCode)
                 dialog.dismiss()
             }
         val dialog = builder.create()
@@ -808,7 +1032,12 @@ class MetagramAppUpdateManager(
     private class CertMismatchException : SecurityException("Installed package certificate mismatch.")
 
     companion object {
-        private const val MIN_CHECK_INTERVAL_MS = 15_000L
+        private const val TAG = "MetagramAppUpdate"
+        private const val PREFS_NAME = "metagram_app_update_prefs"
+        private const val KEY_DISMISSED_OPTIONAL_VERSION = "dismissed_optional_version_code"
+        private const val MIN_CHECK_INTERVAL_MS = 60_000L
+        private const val FAILURE_RETRY_COOLDOWN_MS = 5_000L
+        private const val STARTUP_RETRY_DELAY_MS = 3_000L
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 12_000
         private const val DOWNLOAD_READ_TIMEOUT_MS = 30_000

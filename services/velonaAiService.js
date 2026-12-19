@@ -483,7 +483,7 @@ export function createVelonaAiService({
       ok: false,
       status: 503,
       code: "AI_GLOBALLY_DISABLED",
-      error: "Velona AI is temporarily unavailable."
+      error: "ABHI AI is temporarily unavailable."
     };
   }
 
@@ -667,13 +667,13 @@ export function createVelonaAiService({
       const errCode = String(data?.error?.code || "");
       const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
       if (response.status === 401 || errCode === "INVALID_KEY") {
-        return { ok: false, status: 502, code: "PROVIDER_AUTH_FAILED", error: "Velona AI authentication failed on the server." };
+        return { ok: false, status: 502, code: "PROVIDER_AUTH_FAILED", error: "ABHI AI authentication failed on the server." };
       }
       if (response.status === 402 || errCode === "INSUFFICIENT_CREDITS") {
-        return { ok: false, status: 503, code: "INSUFFICIENT_CREDITS", error: "Velona AI account credits are exhausted." };
+        return { ok: false, status: 503, code: "INSUFFICIENT_CREDITS", error: "ABHI AI account credits are exhausted." };
       }
       if (response.status === 403 || errCode === "ACCOUNT_SUSPENDED") {
-        return { ok: false, status: 503, code: "ACCOUNT_SUSPENDED", error: "Velona AI provider account is restricted." };
+        return { ok: false, status: 503, code: "ACCOUNT_SUSPENDED", error: "ABHI AI provider account is restricted." };
       }
       if (response.status === 429 || errCode === "RATE_LIMIT_EXCEEDED") {
         return { ok: false, status: 429, code: "RATE_LIMIT_EXCEEDED", retryAfterMs, error: "AI is temporarily busy. Please try again in a moment." };
@@ -690,8 +690,8 @@ export function createVelonaAiService({
         status: isAbort ? 504 : 502,
         code: isAbort ? "TIMEOUT" : "NETWORK_ERROR",
         error: isAbort
-          ? "Velona AI timed out. Please try a shorter prompt."
-          : "Could not reach Velona AI. Please try again."
+          ? "ABHI AI timed out. Please try a shorter prompt."
+          : "Could not reach ABHI AI. Please try again."
       };
     }
   }
@@ -746,7 +746,7 @@ export function createVelonaAiService({
       enabled,
       globallyDisabled: !enabled,
       configured: config.configured,
-      provider: "Velona AI",
+      provider: "ABHI AI",
       autoModelRouting: Boolean(config.configured),
       tasks: [...ALLOWED_TASKS]
     };
@@ -849,7 +849,7 @@ export function createVelonaAiService({
         ok: false,
         status: 400,
         code: "CONSENT_REQUIRED",
-        error: "Please confirm permission before sharing selected chat messages with Velona AI."
+        error: "Please confirm permission before sharing selected chat messages with ABHI AI."
       };
     }
 
