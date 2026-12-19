@@ -1678,6 +1678,15 @@ function connectSocket() {
   state.socket.on("app:update", async ({ updateNotify } = {}) => {
     await checkRequiredUpdate(updateNotify);
   });
+  state.socket.on("app:native-update", (_manifest) => {
+    if (window.AndroidAppUpdate?.checkForUpdates) {
+      try {
+        window.AndroidAppUpdate.checkForUpdates(false);
+      } catch (err) {
+        console.error("Error triggering native update check:", err);
+      }
+    }
+  });
   state.socket.on("app:animations", ({ animations } = {}) => {
     applyAnimationSettings(animations);
   });
