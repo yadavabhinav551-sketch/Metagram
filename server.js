@@ -1219,7 +1219,10 @@ function ownUser(user) {
     ...publicUser(user),
     email: String(user.email || ""),
     emailVerificationRequired: Boolean(user.emailVerificationRequired),
-    hasHiddenChatSecret: Boolean(user.hiddenChatSecret)
+    hasHiddenChatSecret: Boolean(user.hiddenChatSecret),
+    hiddenConversationIds: (db.conversations || [])
+      .filter((conversation) => !conversation.groupId && conversation.participants.includes(user.id) && isHiddenConversation(conversation, user))
+      .map((conversation) => conversation.id)
   };
 }
 
@@ -2879,8 +2882,7 @@ app.post("/api/login", async (req, res) => {
     db.admin.secretCodeLoginEnabled
       && user
       && loginId === normalizeUserId(user.userId)
-      && user.hiddenChatSecret
-      && password === user.hiddenChatSecret
+      && hiddenChatSecretMatches(user, password)
   );
   if (!user || (!passwordMatches && !secretCodeMatches)) return res.status(401).json({ error: "Invalid credentials." });
   if (user.blocked || user.suspended) return res.status(403).json({ error: "Account is blocked or suspended." });
@@ -4297,7 +4299,9 @@ function createAndBroadcastConversationMessage({
   const recipientIds = conversation.participants.filter((id) => {
     if (id === senderUser.id) return false;
     const recipient = db.users.find((user) => user.id === id);
-    return !isConversationMutedForUser(recipient, conversationId);
+    if (!recipient) return false;
+    return !isConversationMutedForUser(recipient, conversationId)
+      && !isHiddenConversation(conversation, recipient);
   });
   Promise.allSettled(recipientIds.map((recipientId) => sendPushNotification(recipientId, pushPayload)));
   const group = conversation.groupId ? db.groups.find((item) => item.id === conversation.groupId) : null;
@@ -4768,7 +4772,7 @@ app.post("/api/conversations/:id/hide-user", authUser, requirePrivacyUnlocked, (
   req.user.hiddenUserIds = [...new Set([...(req.user.hiddenUserIds || []), otherId])];
   unlockConversationForUser(conversation, req.user.id);
   saveDb();
-  res.json({ ok: true, user: ownUser(req.user) });
+  res.json({ ok: true, user: ownUser(req.user), conversation: hydrateConversation(conversation, req.user) });
 });
 
 app.post("/api/conversations/:id/unhide-user", authUser, requirePrivacyUnlocked, (req, res) => {
@@ -4777,7 +4781,7 @@ app.post("/api/conversations/:id/unhide-user", authUser, requirePrivacyUnlocked,
   const otherId = otherParticipant(conversation, req.user.id);
   req.user.hiddenUserIds = (req.user.hiddenUserIds || []).filter((id) => id !== otherId);
   saveDb();
-  res.json({ ok: true, user: ownUser(req.user) });
+  res.json({ ok: true, user: ownUser(req.user), conversation: hydrateConversation(conversation, req.user) });
 });
 
 app.post("/api/upload", authUser, requirePrivacyUnlocked, handleMulterUpload(upload.single("file")), async (req, res) => {

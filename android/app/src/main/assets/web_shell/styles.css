@@ -2001,6 +2001,10 @@ input:focus, select:focus {
   text-align: left;
 }
 
+.topbar-action-menu button[hidden], .user-action-menu button[hidden] {
+  display: none;
+}
+
 .topbar-action-menu button:hover, .user-action-menu button:hover {
   background: var(--wa-card-hover);
 }
@@ -2157,6 +2161,73 @@ input:focus, select:focus {
   color: var(--wa-text-muted);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.hidden-vault-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 16px 8px;
+  border-bottom: 1px solid var(--wa-line);
+}
+
+.hidden-vault-title strong {
+  color: var(--wa-emerald);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+}
+
+.hidden-vault-title small {
+  color: var(--wa-text-muted);
+  font-size: 12px;
+}
+
+.hidden-code-change {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  background: var(--wa-card);
+  border-bottom: 1px solid var(--wa-line);
+}
+
+.hidden-code-change input {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--wa-line);
+  background: var(--wa-bg);
+  color: var(--wa-text-primary);
+  font-size: 13px;
+}
+
+.hidden-code-change .text-button {
+  align-self: flex-start;
+  padding: 4px 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wa-emerald);
+}
+
+.hidden-code-change small {
+  min-height: 16px;
+  color: var(--danger, #e5484d);
+  font-size: 12px;
+}
+
+.hidden-code-change small.success-text,
+.success-text {
+  color: var(--wa-emerald);
+}
+
+.hidden-vault-empty {
+  margin: 0;
+  padding: 18px 16px;
+  color: var(--wa-text-muted);
+  font-size: 13px;
 }
 
 .conversation-list {

@@ -3211,33 +3211,54 @@ async function toggleConversationLock(conversation = state.activeConversation) {
 async function toggleConversationHidden(conversation) {
   if (!conversation || conversation.groupId) return;
   const action = conversation.hidden ? "unhide-user" : "hide-user";
+  const hadSecret = Boolean(state.user?.hasHiddenChatSecret);
   const body = {};
   if (action === "hide-user") {
-    const secretCode = await requestHiddenChatSecret(Boolean(state.user.hasHiddenChatSecret));
+    const secretCode = await requestHiddenChatSecret(hadSecret);
     if (!secretCode) return;
     body.secretCode = secretCode;
   }
-  const { user } = await api(`/api/conversations/${encodeURIComponent(conversation.id)}/${action}`, {
+  const { user, conversation: updatedConversation } = await api(`/api/conversations/${encodeURIComponent(conversation.id)}/${action}`, {
     method: "POST",
     body: JSON.stringify(body)
   });
-  if (action === "hide-user" && !state.user.hasHiddenChatSecret) {
-    state.user.hasHiddenChatSecret = true;
-    await showAppMessage("Hidden chat secret saved", `Your secret code is ${body.secretCode}. Enter it in the search bar to access hidden chats.`);
-  }
   if (user) state.user = user;
-  conversation.hidden = !conversation.hidden;
-  if (action === "hide-user") conversation.locked = false;
+  else if (action === "hide-user" && !hadSecret && state.user) state.user.hasHiddenChatSecret = true;
+  if (updatedConversation) Object.assign(conversation, updatedConversation);
+  else {
+    conversation.hidden = action === "hide-user";
+    if (action === "hide-user") conversation.locked = false;
+  }
   const isActive = state.activeConversation?.id === conversation.id;
-  if (isActive && conversation.hidden) {
-    state.lockedChatCode = "";
-    state.activeConversation = null;
-    state.messages = [];
-    renderHeader();
-    renderMessages();
-    $("chatView").classList.remove("conversation-open");
+  if (isActive && updatedConversation) {
+    state.activeConversation = updatedConversation;
+  } else if (isActive) {
+    state.activeConversation.hidden = Boolean(conversation.hidden);
+    if (conversation.hidden) state.activeConversation.locked = false;
+  }
+  if (action === "hide-user") {
+    if (state.contactDetailsConversationId === conversation.id) {
+      $("contactDetailsModal")?.classList.add("hidden");
+    }
+    if (isActive) {
+      state.lockedChatCode = "";
+      state.activeConversation = null;
+      state.messages = [];
+      renderHeader();
+      renderMessages();
+      $("chatView").classList.remove("conversation-open");
+    }
+    clearSidebarSearch();
+  } else {
+    state.hiddenConversations = state.hiddenConversations.filter((item) => item.id !== conversation.id);
+    if ($("searchResults")?.querySelector(".hidden-vault-title")) {
+      $("searchResults").innerHTML = renderHiddenVault(state.hiddenConversations);
+    }
   }
   await loadConversations();
+  if (action === "hide-user" && !hadSecret) {
+    await showAppMessage("Hidden chat secret saved", `Your secret code is ${body.secretCode}. Enter it in the search bar to access hidden chats.`);
+  }
 }
 
 async function toggleConversationBlock(conversation) {
@@ -5901,6 +5922,18 @@ function applyRealtimeMessage(message) {
 
   const conversation = state.conversations.find((item) => item.id === message.conversationId);
   if (!conversation) {
+    const isHidden = (state.user?.hiddenConversationIds || []).includes(message.conversationId)
+      || state.hiddenConversations.some((item) => item.id === message.conversationId);
+    if (isHidden) {
+      const hiddenConv = state.hiddenConversations.find((item) => item.id === message.conversationId);
+      if (hiddenConv) {
+        hiddenConv.lastMessage = message;
+        if ($("searchResults")?.querySelector(".hidden-vault-title")) {
+          $("searchResults").innerHTML = renderHiddenVault(state.hiddenConversations);
+        }
+      }
+      return;
+    }
     scheduleConversationRefresh();
     return;
   }
@@ -6293,6 +6326,10 @@ function notifyNewMessage(message) {
   if (!state.user || message.senderId === state.user.id) return;
   if (state.user.notificationEnabled === false) return;
   const conversation = state.conversations.find((item) => item.id === message.conversationId);
+  const isHidden = Boolean(conversation?.hidden)
+    || (state.user?.hiddenConversationIds || []).includes(message.conversationId)
+    || state.hiddenConversations.some((item) => item.id === message.conversationId);
+  if (isHidden) return;
   if (conversation?.muteForever || (conversation?.muteUntil && new Date(conversation.muteUntil).getTime() > Date.now())) return;
   const isCalculatorVisible = !$("calculatorPrivacyView")?.classList.contains("hidden");
   const isChatVisible = !$("chatView")?.classList.contains("hidden");
@@ -6749,6 +6786,7 @@ async function requestHiddenChatSecret(secretExists) {
       ? "Enter your current secret code to hide this chat."
       : "Choose a secret code. Enter it in the search bar later to open hidden chats.",
     label: "Secret code",
+    inputType: "password",
     minLength: 4,
     errorMessage: "Secret code must be at least 4 characters."
   });
@@ -10791,11 +10829,11 @@ $("searchResults").addEventListener("click", async (event) => {
     const newSecret = newInput.value.trim();
     message.classList.remove("success-text");
     if (!currentSecret) {
-      message.textContent = "Old secret code dalna zaroori hai.";
+      message.textContent = "Enter your current secret code.";
       return;
     }
-    if (newSecret.length < 4) {
-      message.textContent = "Secret code kam se kam 4 characters ka hona chahiye.";
+    if (newSecret.length < 4 || newSecret.length > 128) {
+      message.textContent = "Secret code must be between 4 and 128 characters.";
       return;
     }
     changeCodeButton.disabled = true;
