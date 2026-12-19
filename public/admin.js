@@ -407,6 +407,19 @@ function renderSettings() {
   $("animationSettingsStatus").textContent = animations.enabled
     ? "Animation preferences apply across the website."
     : "All website animations are currently turned off.";
+  const velonaAiEnabled = adminState.settings.velonaAiEnabled !== false;
+  if ($("velonaAiToggle")) {
+    $("velonaAiToggle").checked = velonaAiEnabled;
+  }
+  if ($("velonaAiStatus")) {
+    const configured = Boolean(adminState.settings.velonaAiConfigured);
+    const updatedLabel = adminState.settings.velonaAiUpdatedAt
+      ? `Updated ${new Date(adminState.settings.velonaAiUpdatedAt).toLocaleString()}`
+      : "Default setting";
+    $("velonaAiStatus").textContent = velonaAiEnabled
+      ? `ON · ${configured ? "Provider key configured" : "Waiting for VELONA_API_KEY on server"} · ${updatedLabel}`
+      : `OFF · All AI requests and UI controls disabled (saved memories preserved) · ${updatedLabel}`;
+  }
   const updateNotify = adminState.settings.updateNotify || {};
   $("updateNotifyToggle").checked = Boolean(updateNotify.enabled);
   $("updateNotifyMessage").value = updateNotify.message || "Please update the app to continue.";
@@ -1606,6 +1619,29 @@ $("secretCodeLoginToggle").addEventListener("change", async (event) => {
   } catch (error) {
     event.target.checked = !enabled;
     $("settingsMessage").textContent = error.message;
+  }
+});
+
+$("velonaAiToggle")?.addEventListener("change", async (event) => {
+  const enabled = event.target.checked;
+  event.target.disabled = true;
+  if ($("velonaAiStatus")) $("velonaAiStatus").textContent = "Saving Velona AI setting...";
+  try {
+    const { settings } = await adminApi("/api/admin/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ velonaAiEnabled: enabled })
+    });
+    adminState.settings = settings;
+    renderSettings();
+    $("settingsMessage").textContent = enabled
+      ? "Velona AI enabled globally."
+      : "Velona AI disabled globally. Existing memories remain preserved.";
+  } catch (error) {
+    event.target.checked = !enabled;
+    if ($("velonaAiStatus")) $("velonaAiStatus").textContent = error.message;
+    $("settingsMessage").textContent = error.message;
+  } finally {
+    event.target.disabled = false;
   }
 });
 

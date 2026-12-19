@@ -18,3 +18,9 @@ google-services.json
 android/app/google-services.json
 play-service-account.json
 *-service-account*.json
+
+# IDE and Gradle build outputs (prevent accidental staging of untracked files)
+.idea/
+android/.gradle/
+android/app/build/
+android/build/

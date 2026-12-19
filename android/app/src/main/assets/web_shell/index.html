@@ -286,7 +286,7 @@
               <button id="topbarMenuBtn" class="icon-button" type="button" title="More options">⋮</button>
               <div id="topbarActionMenu" class="topbar-action-menu hidden" role="menu" aria-label="More options">
                 <button id="profileBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"></circle><path d="M5 20c.6-3.4 3.2-5.5 7-5.5s6.4 2.1 7 5.5"></path></svg></span> Profile</button>
-                <button id="openAiAssistantBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path></svg></span> Metagram AI</button>
+                <button id="openAiAssistantBtn" class="hidden" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path></svg></span> Metagram AI</button>
                 <button id="adminModeBtn" class="hidden" type="button" role="menuitem">Switch to Admin</button>
                 <button id="forgotHiddenSecretBtn" type="button" role="menuitem">Forgot hidden chat code?</button>
                 <button id="sidebarInstallBtn" type="button" role="menuitem"><span class="menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"></path><path d="M5 17v3h14v-3"></path></svg></span> Install App</button>
@@ -355,6 +355,7 @@
           </header>
           <div id="chatOptionsMenu" class="topbar-action-menu chat-options-menu hidden" role="menu" aria-label="Chat options">
             <button id="chatAfterViewingMenuBtn" type="button" role="menuitem">After viewing: Off</button>
+            <button id="chatAiToggleMenuBtn" class="hidden" type="button" role="menuitem">AI in this chat: Off</button>
             <button id="chatDisappearingMenuBtn" type="button" role="menuitem">Disappearing settings</button>
             <button id="chatPinMenuBtn" type="button" role="menuitem">Pin chat</button>
             <button id="chatArchiveMenuBtn" type="button" role="menuitem">Archive chat</button>
@@ -559,6 +560,16 @@
             </div>
             <small id="contactDisappearingNote" class="contact-setting-note">This only changes what is retained in your account for this chat.</small>
           </section>
+          <section id="contactAiSection" class="contact-setting-section hidden" aria-labelledby="contactAiHeading">
+            <h2 id="contactAiHeading">Velona AI</h2>
+            <label class="setting-toggle contact-disappearing-toggle">
+              <input id="contactAiToggle" type="checkbox">
+              <span>
+                <strong>Allow AI in this chat</strong>
+                <small>Off by default. When on, you can explicitly share selected messages from this chat with Velona AI.</small>
+              </span>
+            </label>
+          </section>
           <div class="contact-chat-actions">
             <button id="contactLockChatBtn" class="contact-lock-button" type="button">Lock chat</button>
             <button id="contactHideChatBtn" class="contact-lock-button" type="button">Hide chat</button>
@@ -686,6 +697,11 @@
           <fieldset class="profile-section profile-settings-card">
             <legend><span class="profile-section-icon" aria-hidden="true">ID</span><span><strong>Metagram ID &amp; QR Code</strong><small>Share your unique @ID or scan someone else's QR to chat</small></span></legend>
             <div id="mfProfileIdCard"></div>
+          </fieldset>
+
+          <fieldset id="mfProfileAiSection" class="profile-section profile-settings-card hidden">
+            <legend><span id="mfProfileAiIcon" class="profile-section-icon" aria-hidden="true">DP</span><span><strong id="mfProfileAiTitle">Saved Data &amp; Privacy</strong><small id="mfProfileAiSubtitle">View or delete previously saved account data</small></span></legend>
+            <div id="mfProfileAiCard"></div>
           </fieldset>
 
           <fieldset class="profile-section profile-settings-card">
