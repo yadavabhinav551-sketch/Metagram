@@ -7056,6 +7056,11 @@ async function uploadMediaToConversation(file, conversationId, text = "", replyT
 }
 
 async function uploadCallRecording(file, conversationId, callType = "voice") {
+  const arrayBuffer = await file.arrayBuffer();
+  const hashBuffer = await crypto.subtle.digest("SHA-256", arrayBuffer);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  const sha256 = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+
   const form = new FormData();
   form.append("file", file);
   form.append("conversationId", conversationId);
@@ -7065,7 +7070,8 @@ async function uploadCallRecording(file, conversationId, callType = "voice") {
     method: "POST",
     headers: {
       Authorization: `Bearer ${state.token}`,
-      ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {})
+      ...(state.privacyToken ? { "X-Privacy-Token": state.privacyToken } : {}),
+      "X-Recording-Sha256": sha256
     },
     body: form
   });
