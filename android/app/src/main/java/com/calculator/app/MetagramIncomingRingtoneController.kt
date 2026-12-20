@@ -209,51 +209,42 @@ object MetagramIncomingRingtoneController {
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
 
-        var startedPlayer: MediaPlayer? = null
+        // Primary: RingtoneManager.getRingtone (most reliable for system ringtones across background/FCM services)
         try {
-            val player = MediaPlayer().apply {
-                setAudioAttributes(attributes)
-                setDataSource(appContext, ringtoneUri)
-                isLooping = true
-                prepare()
-            }
-            if (player == null) {
-                throw IllegalStateException("MediaPlayer.create returned null")
-            }
-            var shouldRelease = false
-            synchronized(lock) {
-                if (generation != targetGeneration || activeConversationId != conversationId) {
-                    shouldRelease = true
-                } else {
-                    mediaPlayer = player
-                    startedPlayer = player
+            val ringtone = RingtoneManager.getRingtone(appContext, ringtoneUri)
+            if (ringtone != null) {
+                ringtone.audioAttributes = attributes
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    ringtone.isLooping = true
                 }
-            }
-            if (shouldRelease) {
-                runCatching { player.release() }
+                var shouldSkip = false
+                synchronized(lock) {
+                    if (generation != targetGeneration || activeConversationId != conversationId) {
+                        shouldSkip = true
+                    } else {
+                        fallbackRingtone = ringtone
+                    }
+                }
+                if (shouldSkip) {
+                    runCatching { ringtone.stop() }
+                    return
+                }
+                ringtone.play()
+                val ringStartedTs = System.currentTimeMillis()
+                val dispatchToReceiveMs = if (serverTimestampMs > 0L) receivedTimestampMs - serverTimestampMs else -1L
+                val receiveToRingMs = ringStartedTs - receivedTimestampMs
+                val totalDelayMs = if (serverTimestampMs > 0L) ringStartedTs - serverTimestampMs else receiveToRingMs
+                Log.i(
+                    TAG,
+                    "Default RingtoneManager started instantly (conv=$conversationId, uri=$ringtoneUri, dispatchToReceiveMs=$dispatchToReceiveMs, receiveToRingMs=$receiveToRingMs, totalDelayMs=$totalDelayMs)"
+                )
                 return
             }
-            player.start()
-            val ringStartedTs = System.currentTimeMillis()
-            val dispatchToReceiveMs = if (serverTimestampMs > 0L) receivedTimestampMs - serverTimestampMs else -1L
-            val receiveToRingMs = ringStartedTs - receivedTimestampMs
-            val totalDelayMs = if (serverTimestampMs > 0L) ringStartedTs - serverTimestampMs else receiveToRingMs
-            Log.i(
-                TAG,
-                "Default ringtone started instantly (conv=$conversationId, uri=$ringtoneUri, dispatchToReceiveMs=$dispatchToReceiveMs, receiveToRingMs=$receiveToRingMs, totalDelayMs=$totalDelayMs)"
-            )
-            return
         } catch (t: Throwable) {
-            Log.w(TAG, "MediaPlayer.create failed (${t.message}); trying standard MediaPlayer prepare fallback")
-            runCatching { startedPlayer?.release() }
-            synchronized(lock) {
-                if (mediaPlayer == startedPlayer) {
-                    mediaPlayer = null
-                }
-            }
+            Log.w(TAG, "RingtoneManager play failed (${t.message}); trying MediaPlayer fallback")
         }
 
-        // Fallback standard MediaPlayer prepare
+        // Fallback: MediaPlayer
         try {
             val player = MediaPlayer().apply {
                 setAudioAttributes(attributes)
@@ -267,7 +258,6 @@ object MetagramIncomingRingtoneController {
                     shouldRelease = true
                 } else {
                     mediaPlayer = player
-                    startedPlayer = player
                 }
             }
             if (shouldRelease) {
@@ -275,10 +265,9 @@ object MetagramIncomingRingtoneController {
                 return
             }
             player.start()
-            Log.i(TAG, "Standard MediaPlayer fallback started (conv=$conversationId)")
-            return
+            Log.i(TAG, "MediaPlayer fallback started (conv=$conversationId)")
         } catch (t: Throwable) {
-            Log.w(TAG, "Standard MediaPlayer fallback failed: ${t.message}")
+            Log.w(TAG, "MediaPlayer fallback failed: ${t.message}")
         }
     }
 
