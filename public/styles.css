@@ -1147,26 +1147,28 @@ body.app-booting #updateRequiredView {
 .calculator-shell {
   width: 100%;
   height: 100dvh;
-  max-width: 480px;
+  max-width: 440px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  padding: max(12px, env(safe-area-inset-top)) 16px max(20px, env(safe-area-inset-bottom));
+  justify-content: flex-end;
+  padding: max(10px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
   background: #000000;
   user-select: none;
+  box-sizing: border-box;
 }
 
 .calculator-toolbar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 10px 8px;
+  padding: 6px 4px;
   color: rgba(255, 255, 255, 0.4);
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.5px;
   text-transform: uppercase;
+  flex-shrink: 0;
 }
 
 .calculator-mode-toggle {
@@ -1184,46 +1186,51 @@ body.app-booting #updateRequiredView {
 }
 
 .calculator-display {
-  flex: 1;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   justify-content: flex-end;
-  padding: 12px 8px;
-  margin-bottom: 8px;
+  padding: 8px 4px;
+  margin-top: auto;
+  margin-bottom: 12px;
   word-break: break-all;
   text-align: right;
   font-family: var(--font-calc);
+  flex-shrink: 0;
 }
 
 #calculatorHistory {
-  min-height: 24px;
-  font-size: 20px;
+  min-height: 22px;
+  font-size: clamp(16px, 4vw, 22px);
   color: #8e8e93;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
   font-weight: 300;
 }
 
 #calculatorDisplay {
-  font-size: clamp(52px, 14vw, 84px);
+  font-size: clamp(48px, 13vw, 76px);
   font-weight: 300;
   color: #ffffff;
-  line-height: 1.05;
+  line-height: 1.1;
   letter-spacing: -1px;
 }
 
 .calculator-keys {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
-  margin-top: 6px;
+  gap: 10px;
+  margin-top: 4px;
   flex-shrink: 0;
+  width: 100%;
 }
 
 .calculator-advanced-row {
+  display: grid;
   grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
   margin-bottom: 8px;
   flex-shrink: 0;
+  width: 100%;
 }
 
 .calculator-keys button {
