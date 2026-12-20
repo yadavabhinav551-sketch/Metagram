@@ -312,6 +312,16 @@
                 </section>
 
                 <section class="panel settings-card">
+                  <div class="section-heading"><div><h3>Call ring timeout</h3><p>Configure how long incoming calls ring before timing out (10–120 seconds).</p></div></div>
+                  <label class="stack">
+                    <span>Ring timeout (seconds)</span>
+                    <input id="callRingTimeoutInput" type="number" min="10" max="120" step="1" value="30">
+                  </label>
+                  <div class="update-notify-actions"><button id="saveCallRingTimeoutBtn" class="primary" type="button">Save timeout</button></div>
+                  <small id="callRingTimeoutStatus" class="settings-note" role="status" aria-live="polite"></small>
+                </section>
+
+                <section class="panel settings-card">
                   <div class="section-heading"><div><h3>Velona AI</h3><p>Master control for the Metagram AI assistant across the website and Android app.</p></div></div>
                   <label class="setting-toggle">
                     <input id="velonaAiToggle" type="checkbox">

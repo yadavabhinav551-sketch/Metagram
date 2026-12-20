@@ -73,6 +73,7 @@ const privacyCodePasswordFailures = new Map();
 const adminCredentialOtps = new Map();
 const adminCredentialOtpRequests = new Map();
 const adminEmailTestRequests = new Map();
+const activeCallTimeouts = new Map();
 const EMAIL_AUTH_OTP_TTL_MS = 10 * 60 * 1000;
 const EMAIL_AUTH_OTP_REQUEST_INTERVAL_MS = 60 * 1000;
 const MANUAL_SIGNUP_AVAILABILITY_WINDOW_MS = 60 * 1000;
@@ -5586,6 +5587,7 @@ app.get("/api/admin/overview", authAdmin, (_req, res) => {
       secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
+      callRingTimeoutSeconds: Number(db.admin.callRingTimeoutSeconds || 30),
       velonaAiEnabled: isVelonaAiGloballyEnabled(),
       velonaAiUpdatedAt: db.admin.velonaAiUpdatedAt || null,
       velonaAiConfigured: velonaAiService.getPublicStatus().configured,
@@ -6028,6 +6030,13 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
       ...req.body.animations
     };
   }
+  if (req.body.callRingTimeoutSeconds !== undefined) {
+    const timeout = Number(req.body.callRingTimeoutSeconds);
+    if (!Number.isInteger(timeout) || timeout < 10 || timeout > 120) {
+      return res.status(400).json({ error: "Call ring timeout must be between 10 and 120 seconds." });
+    }
+    db.admin.callRingTimeoutSeconds = timeout;
+  }
   if (req.body.updateNotify && typeof req.body.updateNotify === "object") {
     const currentUpdate = db.admin.updateNotify || defaultDb.admin.updateNotify;
     const enabled = typeof req.body.updateNotify.enabled === "boolean"
@@ -6046,6 +6055,13 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
   saveDb();
   const updateNotify = db.admin.updateNotify || defaultDb.admin.updateNotify;
   const animations = normalizeAnimationSettings(db.admin.animations);
+  if (req.body.callRingTimeoutSeconds !== undefined) {
+    const timeout = Number(req.body.callRingTimeoutSeconds);
+    if (!Number.isInteger(timeout) || timeout < 10 || timeout > 120) {
+      return res.status(400).json({ error: "Call ring timeout must be between 10 and 120 seconds." });
+    }
+    db.admin.callRingTimeoutSeconds = timeout;
+  }
   if (req.body.updateNotify && typeof req.body.updateNotify === "object") {
     io.emit("app:update", {
       updateNotify: {
@@ -7426,6 +7442,43 @@ io.on("connection", (socket) => {
     if (!peerId) return;
     const normalizedCallType = callType === "video" ? "video" : "voice";
     const callerName = socket.user.displayName || socket.user.userId || "User";
+
+    if (activeCallTimeouts.has(conversation.id)) {
+      clearTimeout(activeCallTimeouts.get(conversation.id));
+      activeCallTimeouts.delete(conversation.id);
+    }
+    const timeoutSeconds = Number(db.admin.callRingTimeoutSeconds || 30);
+    const clampedTimeout = Math.max(10, Math.min(120, timeoutSeconds));
+    const timeoutHandle = setTimeout(() => {
+      activeCallTimeouts.delete(conversation.id);
+      io.to(peerId).emit("call:ended", { conversationId: conversation.id, fromUserId: socket.user.id, callStatus: "no_answer" });
+      io.to(socket.user.id).emit("call:ended", { conversationId: conversation.id, fromUserId: peerId, callStatus: "no_answer" });
+      sendFcmEventToUsers(
+        [peerId, socket.user.id],
+        {
+          type: "call_ended",
+          conversationId: conversation.id,
+          senderId: socket.user.id,
+          senderName: callerName,
+          callStatus: "no_answer",
+          timestamp: String(Date.now())
+        },
+        {
+          conversationId: conversation.id,
+          respectMute: false,
+          ttlMs: 45000,
+          webPushPayload: {
+            title: "Missed call",
+            body: `Missed call from ${callerName}`,
+            icon: "/icons/calculator-192.png",
+            tag: `missed_${conversation.id}`,
+            data: { conversationId: conversation.id }
+          }
+        }
+      ).catch(() => {});
+    }, clampedTimeout * 1000);
+    activeCallTimeouts.set(conversation.id, timeoutHandle);
+
     io.to(peerId).emit("call:incoming", {
       conversationId: conversation.id,
       fromUserId: socket.user.id,
@@ -7467,6 +7520,10 @@ io.on("connection", (socket) => {
 
   socket.on("call:accept", ({ conversationId, targetUserId }) => {
     if (!socket.user || !targetUserId) return;
+    if (activeCallTimeouts.has(conversationId)) {
+      clearTimeout(activeCallTimeouts.get(conversationId));
+      activeCallTimeouts.delete(conversationId);
+    }
     const conversation = db.conversations.find((item) => item.id === conversationId && !item.groupId && item.participants.includes(socket.user.id) && item.participants.includes(targetUserId));
     if (!conversation) return;
     io.to(targetUserId).emit("call:accepted", { conversationId, fromUserId: socket.user.id });
@@ -7485,6 +7542,10 @@ io.on("connection", (socket) => {
 
   socket.on("call:reject", ({ conversationId, targetUserId }) => {
     if (!socket.user || !targetUserId) return;
+    if (activeCallTimeouts.has(conversationId)) {
+      clearTimeout(activeCallTimeouts.get(conversationId));
+      activeCallTimeouts.delete(conversationId);
+    }
     io.to(targetUserId).emit("call:rejected", { conversationId, fromUserId: socket.user.id });
     sendFcmEventToUsers(
       [targetUserId, socket.user.id],
@@ -7502,6 +7563,10 @@ io.on("connection", (socket) => {
 
   socket.on("call:end", ({ conversationId, targetUserId, callStatus }) => {
     if (!socket.user || !targetUserId) return;
+    if (activeCallTimeouts.has(conversationId)) {
+      clearTimeout(activeCallTimeouts.get(conversationId));
+      activeCallTimeouts.delete(conversationId);
+    }
     const status = ["missed", "no_answer", "cancelled"].includes(callStatus) ? callStatus : "completed";
     io.to(targetUserId).emit("call:ended", { conversationId, fromUserId: socket.user.id, callStatus: status });
     const senderLabel = socket.user.displayName || socket.user.userId || "User";
