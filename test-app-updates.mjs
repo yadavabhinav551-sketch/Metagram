@@ -10,6 +10,21 @@ function normalizeSha256Hex(value) {
   return SHA256_REGEX.test(clean) ? clean : "";
 }
 
+function evaluateUpdateManifest(manifest, installedVersionCode, installedPackageName) {
+  if (!manifest || !manifest.enabled) return { action: "none" };
+  if (manifest.applicationId !== installedPackageName) return { action: "none", reason: "package_id_mismatch" };
+  if (manifest.versionCode <= 0 || manifest.versionCode <= installedVersionCode) {
+    return { action: "none", reason: "older_or_equal_version" };
+  }
+  if (normalizeSha256Hex(manifest.signingCertSha256) !== PRODUCTION_CERT) {
+    return { action: "none", reason: "wrong_signing_certificate" };
+  }
+  if (!SHA256_REGEX.test(normalizeSha256Hex(manifest.apkSha256))) {
+    return { action: "none", reason: "invalid_apk_checksum" };
+  }
+  return { action: "prompt", manifest };
+}
+
 test("App update SHA-256 normalization and validation", () => {
   const validHash = PRODUCTION_CERT;
   assert.strictEqual(normalizeSha256Hex(validHash), validHash);
@@ -19,14 +34,70 @@ test("App update SHA-256 normalization and validation", () => {
 });
 
 test("App update signing certificate and apk sha256 verification", () => {
+  const apkContent = Buffer.from("apk-binary-content");
+  const apkSha256 = crypto.createHash("sha256").update(apkContent).digest("hex");
+
   const manifest = {
-    apkSha256: crypto.createHash("sha256").update("apk-content").digest("hex"),
+    enabled: true,
+    applicationId: "com.calculator.app",
+    versionCode: 25,
+    versionName: "1.0.24",
+    apkSha256,
     signingCertSha256: PRODUCTION_CERT
   };
 
-  const normalizedApkSha = normalizeSha256Hex(manifest.apkSha256);
-  const normalizedCertSha = normalizeSha256Hex(manifest.signingCertSha256);
+  const decision = evaluateUpdateManifest(manifest, 22, "com.calculator.app");
+  assert.strictEqual(decision.action, "prompt");
+});
 
-  assert.match(normalizedApkSha, SHA256_REGEX);
-  assert.strictEqual(normalizedCertSha, PRODUCTION_CERT);
+test("App update rejects wrong signing certificate", () => {
+  const manifest = {
+    enabled: true,
+    applicationId: "com.calculator.app",
+    versionCode: 25,
+    versionName: "1.0.24",
+    apkSha256: "a".repeat(64),
+    signingCertSha256: "f".repeat(64) // wrong cert
+  };
+
+  const decision = evaluateUpdateManifest(manifest, 22, "com.calculator.app");
+  assert.strictEqual(decision.action, "none");
+  assert.strictEqual(decision.reason, "wrong_signing_certificate");
+});
+
+test("App update rejects package ID mismatch", () => {
+  const manifest = {
+    enabled: true,
+    applicationId: "com.other.app",
+    versionCode: 25,
+    versionName: "1.0.24",
+    apkSha256: "a".repeat(64),
+    signingCertSha256: PRODUCTION_CERT
+  };
+
+  const decision = evaluateUpdateManifest(manifest, 22, "com.calculator.app");
+  assert.strictEqual(decision.action, "none");
+  assert.strictEqual(decision.reason, "package_id_mismatch");
+});
+
+test("App update rejects older or equal version", () => {
+  const manifestEqual = {
+    enabled: true,
+    applicationId: "com.calculator.app",
+    versionCode: 22,
+    versionName: "1.0.21",
+    apkSha256: "a".repeat(64),
+    signingCertSha256: PRODUCTION_CERT
+  };
+  const decisionEqual = evaluateUpdateManifest(manifestEqual, 22, "com.calculator.app");
+  assert.strictEqual(decisionEqual.action, "none");
+  assert.strictEqual(decisionEqual.reason, "older_or_equal_version");
+
+  const manifestOlder = {
+    ...manifestEqual,
+    versionCode: 20
+  };
+  const decisionOlder = evaluateUpdateManifest(manifestOlder, 22, "com.calculator.app");
+  assert.strictEqual(decisionOlder.action, "none");
+  assert.strictEqual(decisionOlder.reason, "older_or_equal_version");
 });

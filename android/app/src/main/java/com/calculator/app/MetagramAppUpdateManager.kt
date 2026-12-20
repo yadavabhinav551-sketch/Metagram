@@ -2,6 +2,7 @@ package com.calculator.app
 
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -910,6 +911,7 @@ class MetagramAppUpdateManager(
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                clipData = ClipData.newUri(activity.contentResolver, "APK", apkUri)
             }
             onOverlayVisibilityChanged(true)
             activity.startActivity(installIntent)
