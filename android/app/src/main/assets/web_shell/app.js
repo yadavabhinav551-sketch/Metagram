@@ -1549,7 +1549,7 @@ function showChat() {
   syncProfileIdentity();
   syncPrivacySettings();
   syncMessageAutoDeleteSettings();
-  syncNotificationSettings();
+  syncProfileSettings();
   clearPrivacyAwayLock();
   syncAndroidSystemBars();
   syncNotificationPreferencesToNative();
@@ -2346,27 +2346,7 @@ async function shareWithDeviceOrCopy({ title = "Metagram", text = "", url = "", 
 }
 
 async function shareApp() {
-  if (window.AndroidAppUpdate?.shareLatestApk) {
-    try {
-      window.AndroidAppUpdate.shareLatestApk();
-      return;
-    } catch (err) {
-      console.error("Native shareLatestApk error:", err);
-    }
-  }
-  try {
-    const res = await api("/api/app-update/manifest");
-    if (res && res.enabled && res.apkUrl) {
-      await shareWithDeviceOrCopy({
-        title: "Metagram APK",
-        text: "Download and install the latest Metagram app.",
-        url: res.apkUrl,
-        copiedAlert: "APK download link copied."
-      });
-      return;
-    }
-  } catch {}
-  const appUrl = new URL("/", location.origin).href;
+  const appUrl = "https://metagram-wfbe.onrender.com/";
   await shareWithDeviceOrCopy({
     title: "Metagram",
     text: "Download and install the latest Metagram app.",
@@ -2517,9 +2497,10 @@ function syncActiveConversationToAndroid(conversationId = "") {
   });
 }
 
-function syncNotificationSettings() {
-  if (!$("notificationToggle") || !state.user) return;
-  $("notificationToggle").checked = state.user.notificationEnabled !== false;
+function syncProfileSettings() {
+  if (!state.user) return;
+  if ($("notificationToggle")) $("notificationToggle").checked = state.user.notificationEnabled !== false;
+  if ($("showMobileToggle")) $("showMobileToggle").checked = state.user.showMobileNumber !== false;
   syncNotificationPreferencesToNative();
 }
 
@@ -2569,6 +2550,37 @@ $("notificationToggle")?.addEventListener("change", async (event) => {
     syncNotificationPreferencesToNative({ requestPermission: false });
     if ($("profileMessage")) {
       $("profileMessage").textContent = error?.message || "Could not update notification setting.";
+      $("profileMessage").classList.remove("success-text");
+    }
+  }
+});
+
+$("showMobileToggle")?.addEventListener("change", async (event) => {
+  if (!state.user) return;
+  const nextShow = event.target.checked === true;
+  const previousShow = state.user.showMobileNumber !== false;
+  state.user.showMobileNumber = nextShow;
+  cacheCurrentUser();
+  try {
+    const result = await api("/api/me", {
+      method: "PATCH",
+      body: JSON.stringify({ showMobileNumber: nextShow })
+    });
+    if (result?.user) {
+      state.user = result.user;
+      cacheCurrentUser();
+      $("showMobileToggle").checked = state.user.showMobileNumber !== false;
+    }
+    if ($("profileMessage")) {
+      $("profileMessage").textContent = nextShow ? "Mobile number is now visible to other users." : "Mobile number is now hidden from other users.";
+      $("profileMessage").classList.add("success-text");
+    }
+  } catch (error) {
+    state.user.showMobileNumber = previousShow;
+    $("showMobileToggle").checked = previousShow;
+    cacheCurrentUser();
+    if ($("profileMessage")) {
+      $("profileMessage").textContent = error?.message || "Could not update mobile number visibility.";
       $("profileMessage").classList.remove("success-text");
     }
   }
@@ -9252,7 +9264,7 @@ $("profileBtn").addEventListener("click", () => {
   $("accountFieldModal").classList.add("hidden");
   $("passwordChangeModal").classList.add("hidden");
   syncPrivacySettings();
-  syncNotificationSettings();
+  syncProfileSettings();
   syncMessageAutoDeleteSettings();
   $("profileMessage").textContent = "";
   $("profileMessage").classList.remove("success-text");

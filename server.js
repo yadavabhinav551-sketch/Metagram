@@ -1116,7 +1116,15 @@ function startSelfPing() {
   }, SELF_PING_INTERVAL_MS);
 }
 
-function publicUser(user) {
+function canViewMobile(user, viewer) {
+  if (!user) return false;
+  if (user.showMobileNumber !== false) return true;
+  if (viewer?.role === "admin") return true;
+  if (viewer?.id && user.id && viewer.id === user.id) return true;
+  return false;
+}
+
+function publicUser(user, viewer = null) {
   if (!user) return null;
   const {
     passwordHash,
@@ -1142,6 +1150,10 @@ function publicUser(user) {
     ttlHours: Number(user.messageAutoDelete?.ttlHours || 0)
   };
   safe.notificationEnabled = user.notificationEnabled !== false;
+  safe.showMobileNumber = user.showMobileNumber !== false;
+  if (!canViewMobile(user, viewer)) {
+    safe.mobile = "";
+  }
   return safe;
 }
 
@@ -3804,6 +3816,13 @@ app.patch("/api/me", authUser, requirePrivacyUnlocked, async (req, res) => {
     if (!nextEnabled) {
       closeNotificationStreamsForUser(req.user.id);
     }
+  }
+  if (req.body.showMobileNumber !== undefined) {
+    const rawShow = req.body.showMobileNumber;
+    const nextShow = typeof rawShow === "string"
+      ? rawShow.trim().toLowerCase() === "true"
+      : Boolean(rawShow);
+    req.user.showMobileNumber = nextShow;
   }
   if (Array.isArray(reactionEmojis)) {
     req.user.reactionEmojis = [...new Set(reactionEmojis.map((item) => String(item || "").trim()).filter(Boolean))].slice(0, 12);
