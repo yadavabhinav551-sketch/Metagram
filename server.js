@@ -5268,8 +5268,37 @@ app.post("/api/groups/:id/leave", authUser, requirePrivacyUnlocked, (req, res) =
 
 app.post("/api/call-recordings", authUser, requirePrivacyUnlocked, handleMulterUpload(upload.single("file")), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "Recording file is required." });
+  const clientSha256 = String(req.headers["x-recording-sha256"] || "").trim().toLowerCase();
+  const sha256Regex = /^[0-9a-f]{64}$/;
+  if (!clientSha256 || !sha256Regex.test(clientSha256)) {
+    if (req.file?.path) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+    }
+    return res.status(400).json({ error: "Missing or invalid recording SHA-256 checksum header." });
+  }
+  try {
+    const fileBuffer = fs.readFileSync(req.file.path);
+    const serverSha256 = crypto.createHash("sha256").update(fileBuffer).digest("hex");
+    const clientBuf = Buffer.from(clientSha256, "hex");
+    const serverBuf = Buffer.from(serverSha256, "hex");
+    if (clientBuf.length !== serverBuf.length || !crypto.timingSafeEqual(clientBuf, serverBuf)) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+      return res.status(400).json({ error: "Recording integrity verification failed (checksum mismatch)." });
+    }
+  } catch (err) {
+    if (req.file?.path) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+    }
+    return res.status(400).json({ error: "Recording integrity verification failed." });
+  }
+
   const conversation = db.conversations.find((item) => item.id === req.body.conversationId && item.participants.includes(req.user.id));
-  if (!conversation) return res.status(404).json({ error: "Conversation not found." });
+  if (!conversation) {
+    if (req.file?.path) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+    }
+    return res.status(404).json({ error: "Conversation not found." });
+  }
   const callType = req.body.callType === "video" ? "Video" : "Voice";
   try {
     req.file.mimetype = normalizeUploadedMediaMimeType(req.file);
