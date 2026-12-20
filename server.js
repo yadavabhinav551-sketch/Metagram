@@ -5274,6 +5274,14 @@ app.post("/api/call-recordings", authUser, requirePrivacyUnlocked, handleMulterU
     if (req.file?.path) {
       try { fs.unlinkSync(req.file.path); } catch {}
     }
+    io.to("admins").emit("admin:recording-error", {
+      category: "recording_upload_error",
+      subcategory: "invalid_checksum",
+      timestamp: new Date().toISOString(),
+      conversationId: req.body.conversationId || "unknown",
+      userId: req.user?.id || "unknown",
+      error: "Missing or invalid recording SHA-256 checksum header."
+    });
     return res.status(400).json({ error: "Missing or invalid recording SHA-256 checksum header." });
   }
   try {
@@ -5283,12 +5291,28 @@ app.post("/api/call-recordings", authUser, requirePrivacyUnlocked, handleMulterU
     const serverBuf = Buffer.from(serverSha256, "hex");
     if (clientBuf.length !== serverBuf.length || !crypto.timingSafeEqual(clientBuf, serverBuf)) {
       try { fs.unlinkSync(req.file.path); } catch {}
+      io.to("admins").emit("admin:recording-error", {
+        category: "recording_upload_error",
+        subcategory: "checksum_mismatch",
+        timestamp: new Date().toISOString(),
+        conversationId: req.body.conversationId || "unknown",
+        userId: req.user?.id || "unknown",
+        error: "Recording integrity verification failed (checksum mismatch)."
+      });
       return res.status(400).json({ error: "Recording integrity verification failed (checksum mismatch)." });
     }
   } catch (err) {
     if (req.file?.path) {
       try { fs.unlinkSync(req.file.path); } catch {}
     }
+    io.to("admins").emit("admin:recording-error", {
+      category: "recording_upload_error",
+      subcategory: "integrity_error",
+      timestamp: new Date().toISOString(),
+      conversationId: req.body.conversationId || "unknown",
+      userId: req.user?.id || "unknown",
+      error: err.message || "Recording integrity verification failed."
+    });
     return res.status(400).json({ error: "Recording integrity verification failed." });
   }
 
@@ -5310,6 +5334,14 @@ app.post("/api/call-recordings", authUser, requirePrivacyUnlocked, handleMulterU
     } catch (cleanupError) {
       console.error("Could not remove failed call recording upload:", cleanupError.message || cleanupError);
     }
+    io.to("admins").emit("admin:recording-error", {
+      category: "recording_upload_error",
+      subcategory: "finalization_error",
+      timestamp: new Date().toISOString(),
+      conversationId: req.body.conversationId || "unknown",
+      userId: req.user?.id || "unknown",
+      error: error.message || "Could not finalize recording."
+    });
     console.error("Call recording finalization failed:", error.message || error);
     return res.status(500).json({ error: "Could not finalize the recording. Please record again." });
   }
