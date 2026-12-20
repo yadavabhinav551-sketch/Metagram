@@ -70,6 +70,7 @@ object MetagramPushTokenManager {
         cachedUserJson: String?
     ): Boolean {
         if (explicitlyLoggedOut) return false
+        if (hasStoredPreference) return storedPreference
         val rawUser = cachedUserJson?.trim().orEmpty()
         if (rawUser.isNotEmpty() && rawUser != "null" && rawUser != "undefined") {
             val match = Regex(""""notificationEnabled"\s*:\s*(true|false)""", RegexOption.IGNORE_CASE)
@@ -78,7 +79,6 @@ object MetagramPushTokenManager {
                 return match.groupValues[1].equals("true", ignoreCase = true)
             }
         }
-        if (hasStoredPreference) return storedPreference
         return true
     }
 
@@ -207,7 +207,7 @@ object MetagramPushTokenManager {
             editor.putString(KEY_CACHED_USER_JSON, cleanUser)
             try {
                 val parsed = JSONObject(cleanUser)
-                if (parsed.has("notificationEnabled")) {
+                if (parsed.has("notificationEnabled") && !sp.contains(KEY_NOTIFICATIONS_ENABLED)) {
                     editor.putBoolean(KEY_NOTIFICATIONS_ENABLED, parsed.optBoolean("notificationEnabled", true))
                 }
             } catch (_: Exception) {
