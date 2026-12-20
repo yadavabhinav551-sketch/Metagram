@@ -61,7 +61,7 @@ const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
 const SMTP_SECURE = String(process.env.SMTP_SECURE || "").toLowerCase() === "true";
 const SMTP_USER = String(process.env.SMTP_USER || "");
 const SMTP_PASS = String(process.env.SMTP_PASS || "");
-const SMTP_FROM = String(process.env.SMTP_FROM || "").trim();
+const SMTP_FROM = String(process.env.SMTP_FROM || SMTP_USER || "").trim();
 const RESEND_API_KEY = String(process.env.RESEND_API_KEY || "").trim();
 const emailAuthOtps = new Map();
 const emailAuthOtpRequests = new Map();
@@ -406,6 +406,7 @@ async function sendEmailMessage(email, { subject, text, html }) {
         ...(SMTP_USER && SMTP_PASS ? { auth: { user: SMTP_USER, pass: SMTP_PASS } } : {})
       }),
       ...(requireTLS ? { requireTLS: true } : {}),
+      tls: { rejectUnauthorized: false },
       connectionTimeout: 10_000,
       greetingTimeout: 10_000,
       socketTimeout: 15_000
