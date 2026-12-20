@@ -211,11 +211,15 @@ object MetagramIncomingRingtoneController {
 
         var startedPlayer: MediaPlayer? = null
         try {
-            val player = MediaPlayer().apply {
-                setAudioAttributes(attributes)
-                setDataSource(appContext, ringtoneUri)
+            val player = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                MediaPlayer.create(appContext, ringtoneUri, attributes, audioManager?.generateAudioSessionId() ?: 0)
+            } else {
+                MediaPlayer.create(appContext, ringtoneUri)
+            }?.apply {
                 isLooping = true
-                prepare()
+            }
+            if (player == null) {
+                throw IllegalStateException("MediaPlayer.create returned null")
             }
             var shouldRelease = false
             synchronized(lock) {
@@ -237,11 +241,11 @@ object MetagramIncomingRingtoneController {
             val totalDelayMs = if (serverTimestampMs > 0L) ringStartedTs - serverTimestampMs else receiveToRingMs
             Log.i(
                 TAG,
-                "Default ringtone started (conv=$conversationId, uri=$ringtoneUri, dispatchToReceiveMs=$dispatchToReceiveMs, receiveToRingMs=$receiveToRingMs, totalDelayMs=$totalDelayMs)"
+                "Default ringtone started instantly (conv=$conversationId, uri=$ringtoneUri, dispatchToReceiveMs=$dispatchToReceiveMs, receiveToRingMs=$receiveToRingMs, totalDelayMs=$totalDelayMs)"
             )
             return
         } catch (t: Throwable) {
-            Log.w(TAG, "MediaPlayer default ringtone failed (${t.message}); trying RingtoneManager fallback")
+            Log.w(TAG, "MediaPlayer.create failed (${t.message}); trying standard MediaPlayer prepare fallback")
             runCatching { startedPlayer?.release() }
             synchronized(lock) {
                 if (mediaPlayer == startedPlayer) {
@@ -250,31 +254,32 @@ object MetagramIncomingRingtoneController {
             }
         }
 
-        // Fallback to RingtoneManager.getRingtone using device default URI
+        // Fallback standard MediaPlayer prepare
         try {
-            val ringtone = RingtoneManager.getRingtone(appContext, ringtoneUri) ?: return
-            ringtone.audioAttributes = attributes
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                ringtone.isLooping = true
+            val player = MediaPlayer().apply {
+                setAudioAttributes(attributes)
+                setDataSource(appContext, ringtoneUri)
+                isLooping = true
+                prepare()
             }
-            var shouldSkip = false
+            var shouldRelease = false
             synchronized(lock) {
                 if (generation != targetGeneration || activeConversationId != conversationId) {
-                    shouldSkip = true
+                    shouldRelease = true
                 } else {
-                    fallbackRingtone = ringtone
+                    mediaPlayer = player
+                    startedPlayer = player
                 }
             }
-            if (shouldSkip) {
-                runCatching { ringtone.stop() }
+            if (shouldRelease) {
+                runCatching { player.release() }
                 return
             }
-            ringtone.play()
-            val ringStartedTs = System.currentTimeMillis()
-            val receiveToRingMs = ringStartedTs - receivedTimestampMs
-            Log.i(TAG, "Default RingtoneManager fallback started (conv=$conversationId, receiveToRingMs=$receiveToRingMs)")
+            player.start()
+            Log.i(TAG, "Standard MediaPlayer fallback started (conv=$conversationId)")
+            return
         } catch (t: Throwable) {
-            Log.w(TAG, "Fallback ringtone failed: ${t.message}")
+            Log.w(TAG, "Standard MediaPlayer fallback failed: ${t.message}")
         }
     }
 
