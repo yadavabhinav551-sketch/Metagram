@@ -411,6 +411,9 @@ function renderSettings() {
   if ($("velonaAiToggle")) {
     $("velonaAiToggle").checked = velonaAiEnabled;
   }
+  if ($("callRingTimeoutInput")) {
+    $("callRingTimeoutInput").value = adminState.settings.callRingTimeoutSeconds || 30;
+  }
   if ($("velonaAiStatus")) {
     const configured = Boolean(adminState.settings.velonaAiConfigured);
     const updatedLabel = adminState.settings.velonaAiUpdatedAt
@@ -1642,6 +1645,30 @@ $("velonaAiToggle")?.addEventListener("change", async (event) => {
     $("settingsMessage").textContent = error.message;
   } finally {
     event.target.disabled = false;
+  }
+});
+
+$("saveCallRingTimeoutBtn")?.addEventListener("click", async () => {
+  const timeoutVal = Number($("callRingTimeoutInput")?.value);
+  if (!Number.isInteger(timeoutVal) || timeoutVal < 10 || timeoutVal > 120) {
+    if ($("callRingTimeoutStatus")) $("callRingTimeoutStatus").textContent = "Call ring timeout must be between 10 and 120 seconds.";
+    $("settingsMessage").textContent = "Call ring timeout must be between 10 and 120 seconds.";
+    return;
+  }
+  if ($("callRingTimeoutStatus")) $("callRingTimeoutStatus").textContent = "Saving ring timeout...";
+  $("settingsMessage").textContent = "Saving call ring timeout...";
+  try {
+    const { settings } = await adminApi("/api/admin/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ callRingTimeoutSeconds: timeoutVal })
+    });
+    adminState.settings = settings;
+    renderSettings();
+    if ($("callRingTimeoutStatus")) $("callRingTimeoutStatus").textContent = `Call ring timeout saved to ${timeoutVal}s.`;
+    $("settingsMessage").textContent = `Call ring timeout saved to ${timeoutVal}s.`;
+  } catch (error) {
+    if ($("callRingTimeoutStatus")) $("callRingTimeoutStatus").textContent = error.message;
+    $("settingsMessage").textContent = error.message;
   }
 });
 
