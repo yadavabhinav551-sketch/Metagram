@@ -66,6 +66,12 @@ class MetagramFcmService : FirebaseMessagingService() {
 
             when (payload.type) {
                 MetagramPushType.CALL_INCOMING -> {
+                    MetagramIncomingRingtoneController.startRinging(
+                        context = applicationContext,
+                        conversationId = payload.conversationId,
+                        serverTimestampMs = payload.timestampMillis,
+                        receivedTimestampMs = receivedAtMs
+                    )
                     MetagramNotificationHelper.showIncomingCallNotification(applicationContext, payload)
                 }
                 MetagramPushType.CALL_ENDED -> {
