@@ -211,12 +211,11 @@ object MetagramIncomingRingtoneController {
 
         var startedPlayer: MediaPlayer? = null
         try {
-            val player = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                MediaPlayer.create(appContext, ringtoneUri, attributes, audioManager?.generateAudioSessionId() ?: 0)
-            } else {
-                MediaPlayer.create(appContext, ringtoneUri)
-            }?.apply {
+            val player = MediaPlayer().apply {
+                setAudioAttributes(attributes)
+                setDataSource(appContext, ringtoneUri)
                 isLooping = true
+                prepare()
             }
             if (player == null) {
                 throw IllegalStateException("MediaPlayer.create returned null")
