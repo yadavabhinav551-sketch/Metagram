@@ -38,3 +38,37 @@ test("Push notification OFF preference suppresses eligible FCM recipients", () =
   const eligible = getEligible(["u-1", "u-2", "u-3"]);
   assert.deepStrictEqual(eligible, ["u-1", "u-3"]);
 });
+
+test("Mobile number visibility privacy rules", () => {
+  function canViewMobile(user, viewer) {
+    if (!user) return false;
+    if (user.showMobileNumber !== false) return true;
+    if (viewer?.role === "admin") return true;
+    if (viewer?.id && user.id && viewer.id === user.id) return true;
+    return false;
+  }
+
+  function publicUser(user, viewer = null) {
+    const safe = { ...user };
+    if (!canViewMobile(user, viewer)) {
+      safe.mobile = "";
+    }
+    return safe;
+  }
+
+  const alice = { id: "u-1", mobile: "+919876543210", showMobileNumber: false };
+  const bob = { id: "u-2", mobile: "+919123456789", showMobileNumber: true };
+  const adminViewer = { role: "admin" };
+
+  // 1. Normal user viewing another user with hidden number -> mobile redacted
+  assert.strictEqual(publicUser(alice, bob).mobile, "");
+
+  // 2. Owner viewing their own hidden number -> mobile visible
+  assert.strictEqual(publicUser(alice, alice).mobile, "+919876543210");
+
+  // 3. Admin viewing hidden number -> mobile visible
+  assert.strictEqual(publicUser(alice, adminViewer).mobile, "+919876543210");
+
+  // 4. Normal user viewing user with showMobileNumber = true -> mobile visible
+  assert.strictEqual(publicUser(bob, alice).mobile, "+919123456789");
+});
