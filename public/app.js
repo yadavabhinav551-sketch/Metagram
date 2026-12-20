@@ -1951,6 +1951,7 @@ async function consumePendingLaunchAction() {
 async function bootstrap() {
   setAppReady();
   registerPwa();
+  setInstallButtonsVisible(true);
   showPendingShareError();
   captureLaunchActionFromUrl(location.href);
   restorePersistedSessionFromAndroid();
@@ -2296,7 +2297,7 @@ function registerPwa() {
   }
 }
 
-function setInstallButtonsVisible(visible) {
+function setInstallButtonsVisible(visible = true) {
   const show = Boolean(visible) && !isAndroidNativeApp();
   document.querySelectorAll(".install-control").forEach((button) => {
     button.classList.toggle("hidden", !show);
@@ -2305,15 +2306,30 @@ function setInstallButtonsVisible(visible) {
 
 async function installApp() {
   if (isAndroidNativeApp()) return;
-  if (!state.installPrompt) {
-    alert("Browser menu se Install app ya Add to Home screen option use karein.");
-    return;
+  const isAndroid = /android/i.test(navigator.userAgent);
+  if (!isAndroid) {
+    if (!confirm("The Metagram APK is intended for Android devices. Do you still want to download the APK?")) {
+      return;
+    }
   }
-  state.installPrompt.prompt();
-  await state.installPrompt.userChoice;
-  state.installPrompt = null;
-  setInstallButtonsVisible(false);
-  ensureTopbarControlsVisible();
+  try {
+    const response = await fetch("/api/app-update/manifest", { headers: { "Cache-Control": "no-store" } });
+    if (response.ok) {
+      const res = await response.json();
+      if (res && res.enabled && res.apkUrl) {
+        const a = document.createElement("a");
+        a.href = res.apkUrl;
+        a.download = res.apkFileName || "Metagram.apk";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return;
+      }
+    }
+  } catch (error) {
+    console.error("APK download error:", error);
+  }
+  alert("Latest Android APK is currently unavailable for download. Please check back later.");
 }
 
 async function shareWithDeviceOrCopy({ title = "Metagram", text = "", url = "", copiedAlert = "Copied to clipboard." }) {
