@@ -406,7 +406,6 @@ async function sendEmailMessage(email, { subject, text, html }) {
         ...(SMTP_USER && SMTP_PASS ? { auth: { user: SMTP_USER, pass: SMTP_PASS } } : {})
       }),
       ...(requireTLS ? { requireTLS: true } : {}),
-      tls: { rejectUnauthorized: false },
       connectionTimeout: 10_000,
       greetingTimeout: 10_000,
       socketTimeout: 15_000
