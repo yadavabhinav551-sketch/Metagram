@@ -1859,6 +1859,7 @@ function connectSocket() {
   });
   state.socket.on("call:accepted", async ({ conversationId, fromUserId }) => {
     if (!state.call.active || state.call.conversationId !== conversationId || state.call.peerId !== fromUserId) return;
+    stopCallerRingback();
     const callSessionId = state.call.callSessionId;
     clearTimeout(state.call.ringTimeout);
     state.call.ringTimeout = null;
@@ -1892,11 +1893,13 @@ function connectSocket() {
   });
   state.socket.on("call:rejected", ({ conversationId }) => {
     if (state.call.conversationId !== conversationId) return;
+    stopCallerRingback();
     endCall(false, "declined");
     alert("Call declined.");
   });
   state.socket.on("call:ended", ({ conversationId, callStatus }) => {
     if (state.call.conversationId !== conversationId) return;
+    stopCallerRingback();
     endCall(false, state.call.direction === "outgoing" && callStatus === "missed" ? "no_answer" : null);
   });
   state.socket.on("call:signal", ({ conversationId, fromUserId, signal }) => {
@@ -7996,6 +7999,7 @@ async function startCall(type = "voice") {
   syncCallDurationTimer();
   syncCallUiState();
   persistCallHistory(state.call, "calling");
+  startCallerRingback();
   state.socket.emit("call:invite", { conversationId: state.activeConversation.id, callType: type });
   armCallRingTimeout();
 }
@@ -8469,7 +8473,76 @@ async function handleCallSignal({ conversationId, fromUserId, signal }) {
   return nextChain;
 }
 
+let callerRingbackAudioCtx = null;
+let callerRingbackInterval = null;
+
+function startCallerRingback() {
+  stopCallerRingback();
+  try {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return;
+    callerRingbackAudioCtx = new AudioContextClass();
+    if (callerRingbackAudioCtx.state === "suspended") {
+      callerRingbackAudioCtx.resume().catch(() => {});
+    }
+
+    const playRingbackBurst = () => {
+      if (!callerRingbackAudioCtx || state.call.connectedAt || !state.call.active || state.call.direction !== "outgoing") return;
+      try {
+        const now = callerRingbackAudioCtx.currentTime;
+        const osc1 = callerRingbackAudioCtx.createOscillator();
+        const osc2 = callerRingbackAudioCtx.createOscillator();
+        const gain = callerRingbackAudioCtx.createGain();
+
+        osc1.type = "sine";
+        osc1.frequency.setValueAtTime(400, now); // 400 Hz (telecom standard)
+        osc2.type = "sine";
+        osc2.frequency.setValueAtTime(450, now); // 450 Hz (telecom standard)
+
+        gain.gain.setValueAtTime(0, now);
+        // First pulse: 0.4s on
+        gain.gain.linearRampToValueAtTime(0.08, now + 0.04);
+        gain.gain.setValueAtTime(0.08, now + 0.4);
+        gain.gain.linearRampToValueAtTime(0, now + 0.45);
+        // Second pulse: 0.4s on (after 0.2s off)
+        gain.gain.setValueAtTime(0, now + 0.65);
+        gain.gain.linearRampToValueAtTime(0.08, now + 0.69);
+        gain.gain.setValueAtTime(0.08, now + 1.09);
+        gain.gain.linearRampToValueAtTime(0, now + 1.14);
+
+        osc1.connect(gain);
+        osc2.connect(gain);
+        gain.connect(callerRingbackAudioCtx.destination);
+
+        osc1.start(now);
+        osc2.start(now);
+        osc1.stop(now + 1.2);
+        osc2.stop(now + 1.2);
+      } catch {}
+    };
+
+    playRingbackBurst();
+    callerRingbackInterval = setInterval(playRingbackBurst, 3000); // 3-second cycle matching telecom standard cadence
+  } catch (e) {
+    console.warn("Caller ringback start failed:", e);
+  }
+}
+
+function stopCallerRingback() {
+  if (callerRingbackInterval) {
+    clearInterval(callerRingbackInterval);
+    callerRingbackInterval = null;
+  }
+  if (callerRingbackAudioCtx) {
+    try {
+      callerRingbackAudioCtx.close();
+    } catch {}
+    callerRingbackAudioCtx = null;
+  }
+}
+
 function endCall(notifyPeer = true, status = null) {
+  stopCallerRingback();
   const call = { ...state.call };
   const { conversationId, peerId } = call;
   if (conversationId) {
