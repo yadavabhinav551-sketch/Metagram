@@ -71,7 +71,7 @@ if (requireCiVersioning && (!hasVersionCodeProp || !hasVersionNameProp)) {
     throw new GradleException('Release build requires valid -PmetagramVersionCode (positive integer) and -PmetagramVersionName (non-empty string).')
 }
 
-def resolvedVersionCode = 1
+def resolvedVersionCode = 25
 if (hasVersionCodeProp) {
     if (!ciVersionCodeRaw || !ciVersionCodeRaw.isInteger()) {
         throw new GradleException("Invalid -PmetagramVersionCode value '${ciVersionCodeRaw ?: ''}'; expected a positive integer.")
@@ -82,7 +82,7 @@ if (hasVersionCodeProp) {
     }
 }
 
-def resolvedVersionName = "1.0.0"
+def resolvedVersionName = "1.0.24"
 if (hasVersionNameProp) {
     if (!ciVersionNameRaw) {
         throw new GradleException('Invalid -PmetagramVersionName; value must be a non-empty string.')
