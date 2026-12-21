@@ -810,7 +810,7 @@ async function sendMessageToGroup(conversationId) {
 }
 
 async function deleteGroup(groupId) {
-  if (!confirm("Delete this group and its admin conversation? This cannot be undone.")) return;
+  if (!await confirm("Delete this group and its admin conversation? This cannot be undone.")) return;
   await adminApi(`/api/admin/groups/${encodeURIComponent(groupId)}`, { method: "DELETE" });
   await loadOverview();
 }
@@ -916,7 +916,7 @@ async function clearActiveTranscript() {
   if (!conversationId) return;
   const conversation = adminState.conversations.find((item) => item.id === conversationId);
   const title = conversation?.group?.name || conversation?.members?.filter(Boolean).map((user) => user.displayName).join(" ↔ ") || "this chat";
-  if (!confirm(`Clear all messages from ${title}? This will remove them for every user.`)) return;
+  if (!await confirm(`Clear all messages from ${title}? This will remove them for every user.`)) return;
   $("clearTranscriptBtn").disabled = true;
   try {
     await adminApi(`/api/admin/conversations/${conversationId}/messages`, { method: "DELETE" });
@@ -948,7 +948,7 @@ async function toggleActiveConversationHiddenStatus() {
 }
 
 async function cleanupClusterData(cluster, buttonId) {
-  if (!confirm(`This will permanently remove all non-essential data from the ${cluster} cluster. Admin credentials and required login state will remain. Continue?`)) return;
+  if (!await confirm(`This will permanently remove all non-essential data from the ${cluster} cluster. Admin credentials and required login state will remain. Continue?`)) return;
   const button = $(buttonId);
   if (!button) return;
   button.disabled = true;
@@ -968,7 +968,7 @@ async function deleteActiveConversationFromAdmin() {
   if (!conversationId) return;
   const conversation = adminState.conversations.find((item) => item.id === conversationId);
   const title = conversation?.group?.name || conversation?.members?.filter(Boolean).map((user) => user.displayName).join(" ↔ ") || "this chat";
-  if (!confirm(`Delete ${title} from admin panel only? Users will still keep their chat.`)) return;
+  if (!await confirm(`Delete ${title} from admin panel only? Users will still keep their chat.`)) return;
   $("deleteAdminConversationBtn").disabled = true;
   try {
     await adminApi(`/api/admin/conversations/${conversationId}`, { method: "DELETE" });
@@ -1247,7 +1247,7 @@ $("adminUsers").addEventListener("click", async (event) => {
   if (action === "blocked") await updateUser(user.id, { blocked: !user.blocked });
   if (action === "deleted") await updateUser(user.id, { deleted: !user.deleted });
   if (action === "remove") {
-    if (!confirm(`Permanently remove ${user.displayName} from the users section? This cannot be undone.`)) return;
+    if (!await confirm(`Permanently remove ${user.displayName} from the users section? This cannot be undone.`)) return;
     await adminApi(`/api/admin/users/${user.id}/permanent`, { method: "DELETE" });
     await loadOverview();
   }
@@ -1781,7 +1781,7 @@ $("restoreBtn").addEventListener("click", async () => {
     $("settingsMessage").textContent = "Select a JSON backup first.";
     return;
   }
-  if (!confirm("Restore this backup? Current server data will be replaced.")) return;
+  if (!await confirm("Restore this backup? Current server data will be replaced.")) return;
   const text = await file.text();
   let backup;
   try {
@@ -2019,7 +2019,7 @@ $("refreshAppBuildsBtn")?.addEventListener("click", async () => {
 
 $("disableActiveReleaseBtn")?.addEventListener("click", async () => {
   const btn = $("disableActiveReleaseBtn");
-  if (!confirm("Disable the active Android update release? Users will no longer be prompted for this build.")) return;
+  if (!await confirm("Disable the active Android update release? Users will no longer be prompted for this build.")) return;
   btn.disabled = true;
   $("appUpdatesMessage").textContent = "Disabling active release…";
   try {
@@ -2042,7 +2042,7 @@ $("appBuildHistoryList")?.addEventListener("click", async (event) => {
   const mode = btn.dataset.releaseMode === "mandatory" ? "mandatory" : "optional";
   const build = (adminState.appUpdates?.builds || []).find((item) => item.buildId === buildId);
   const label = build ? `v${build.versionName} (build ${build.versionCode})` : buildId;
-  if (mode === "mandatory" && !confirm(`Push MANDATORY update for ${label}? Users on older versions will be required to update before continuing.`)) {
+  if (mode === "mandatory" && !await confirm(`Push MANDATORY update for ${label}? Users on older versions will be required to update before continuing.`)) {
     return;
   }
   btn.disabled = true;

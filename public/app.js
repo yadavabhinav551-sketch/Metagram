@@ -1897,6 +1897,12 @@ function connectSocket() {
     endCall(false, "declined");
     alert("Call declined.");
   });
+  state.socket.on("call:busy", ({ conversationId, busyUserName }) => {
+    if (state.call.conversationId && state.call.conversationId !== conversationId) return;
+    stopCallerRingback();
+    endCall(false, "busy");
+    showAppMessage("Call Busy", `${busyUserName || "User"} is busy on another call.`);
+  });
   state.socket.on("call:ended", ({ conversationId, callStatus }) => {
     if (state.call.conversationId !== conversationId) return;
     stopCallerRingback();
@@ -2308,7 +2314,7 @@ async function installApp() {
   if (isAndroidNativeApp()) return;
   const isAndroid = /android/i.test(navigator.userAgent);
   if (!isAndroid) {
-    if (!confirm("The Metagram APK is intended for Android devices. Do you still want to download the APK?")) {
+    if (!await confirm("The Metagram APK is intended for Android devices. Do you still want to download the APK?")) {
       return;
     }
   }
@@ -2518,6 +2524,66 @@ function syncProfileSettings() {
   if ($("notificationToggle")) $("notificationToggle").checked = state.user.notificationEnabled !== false;
   if ($("showMobileToggle")) $("showMobileToggle").checked = state.user.showMobileNumber !== false;
   syncNotificationPreferencesToNative();
+  loadBlockedUsers();
+}
+
+async function loadBlockedUsers() {
+  const container = $("blockedUsersList");
+  if (!container) return;
+  try {
+    const res = await api("/api/users/blocked");
+    const users = Array.isArray(res?.users) ? res.users : [];
+    if (!users.length) {
+      container.innerHTML = `<p class="section-empty">No blocked users.</p>`;
+      return;
+    }
+    container.innerHTML = users.map((u) => `
+      <div class="blocked-user-row">
+        <div class="blocked-user-info">
+          <span class="avatar sm">${esc(u.displayName?.[0] || u.userId?.[0] || "U")}</span>
+          <div>
+            <strong>${esc(u.displayName || u.userId)}</strong>
+            <small>@${esc(u.userId)}</small>
+          </div>
+        </div>
+        <button class="secondary sm" type="button" data-unblock-id="${esc(u.id)}">Unblock</button>
+      </div>
+    `).join("");
+  } catch {
+    container.innerHTML = `<p class="section-empty">Could not load blocked users.</p>`;
+  }
+}
+
+$("blockedUsersList")?.addEventListener("click", async (event) => {
+  const btn = event.target.closest("[data-unblock-id]");
+  if (!btn) return;
+  const userId = btn.dataset.unblockId;
+  try {
+    const res = await api(`/api/users/${encodeURIComponent(userId)}/unblock`, { method: "POST" });
+    if (res?.user) {
+      state.user = res.user;
+      cacheCurrentUser();
+    }
+    loadBlockedUsers();
+    showAppMessage("Unblocked", "User has been unblocked successfully.");
+  } catch (error) {
+    showAppMessage("Unblock Failed", error.message);
+  }
+});
+
+async function blockUser(userId, userName) {
+  const confirmed = await showAppConfirm(`You will no longer receive messages or calls from ${userName || "this user"}.`, "Block User?");
+  if (!confirmed) return;
+  try {
+    const res = await api(`/api/users/${encodeURIComponent(userId)}/block`, { method: "POST" });
+    if (res?.user) {
+      state.user = res.user;
+      cacheCurrentUser();
+    }
+    showAppMessage("Blocked", "User has been blocked.");
+  } catch (error) {
+    showAppMessage("Block Failed", error.message);
+  }
 }
 
 $("notificationToggle")?.addEventListener("change", async (event) => {
@@ -3233,6 +3299,14 @@ async function showAppConfirm(message, title = "Please confirm") {
   });
   return result !== null;
 }
+
+window.alert = function (msg) {
+  showAppMessage("Notice", String(msg || ""));
+};
+
+window.confirm = async function (msg) {
+  return await showAppConfirm(String(msg || ""), "Please confirm");
+};
 
 async function promptForLockPin(action) {
   if (!state.user) return null;

@@ -37,7 +37,7 @@ const CODING_PROMPT_RE = /(```|\bfunction\b|\bconst\b|\blet\b|\bclass\b|\bimport
 const COMPLEX_REASONING_RE = /(\bcompare\b|\banalyze\b|\banalyse\b|\barchitecture\b|\bstrategy\b|\bstep[- ]by[- ]step\b|\bplan\b|\bexplain why\b|\btrade-?offs?\b|\bsummarize\b|\bdetailed\b|\bin depth\b)/i;
 
 const TASK_SYSTEM_PROMPTS = {
-  chat: "You are Metagram AI, a helpful, concise, privacy-conscious assistant fluent in both English and Hindi (including Hinglish). Respond in the same language the user uses unless asked otherwise.",
+  chat: "You are Abhi AI, a helpful, concise, privacy-conscious assistant fluent in both English and Hindi (including Hinglish). Respond in the same language the user uses unless asked otherwise.",
   smart_reply: "Generate 3 short, natural, ready-to-send reply suggestions for the given message/conversation. Keep the same language (Hindi/Hinglish/English). Format as a clean numbered list (1., 2., 3.) with no extra preamble.",
   write: "Draft a clear, natural message based on the user's request. Match the requested tone and language (Hindi/Hinglish/English). Return the ready-to-send message clearly.",
   rewrite: "Rewrite the provided message to be clearer, more polished, and natural while preserving its original meaning and language (Hindi/Hinglish/English). Provide the improved message directly.",
@@ -756,7 +756,7 @@ export function createVelonaAiService({
     if (!isGloballyEnabled()) return globallyDisabledError();
     const config = getVelonaConfig(env);
     if (!config.configured) {
-      return { ok: false, status: 503, code: "NOT_CONFIGURED", error: "Metagram AI is not configured yet." };
+      return { ok: false, status: 503, code: "NOT_CONFIGURED", error: "Abhi AI is not configured yet." };
     }
     if (!consentAccepted) {
       return { ok: false, status: 400, code: "CONSENT_REQUIRED", error: "Please confirm permission before summarizing chat messages." };
@@ -816,7 +816,7 @@ export function createVelonaAiService({
         ok: false,
         status: 503,
         code: "NOT_CONFIGURED",
-        error: "Metagram AI is not configured yet. Set VELONA_API_KEY on the server."
+        error: "Abhi AI is not configured yet. Set VELONA_API_KEY on the server."
       };
     }
 

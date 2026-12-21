@@ -74,6 +74,7 @@ const adminCredentialOtps = new Map();
 const adminCredentialOtpRequests = new Map();
 const adminEmailTestRequests = new Map();
 const activeCallTimeouts = new Map();
+const activeCallSessions = new Map();
 const EMAIL_AUTH_OTP_TTL_MS = 10 * 60 * 1000;
 const EMAIL_AUTH_OTP_REQUEST_INTERVAL_MS = 60 * 1000;
 const MANUAL_SIGNUP_AVAILABILITY_WINDOW_MS = 60 * 1000;
@@ -1233,6 +1234,7 @@ function ownUser(user) {
     email: String(user.email || ""),
     emailVerificationRequired: Boolean(user.emailVerificationRequired),
     hasHiddenChatSecret: Boolean(user.hiddenChatSecret),
+    blockedUserIds: user.blockedUserIds || [],
     hiddenConversationIds: (db.conversations || [])
       .filter((conversation) => !conversation.groupId && conversation.participants.includes(user.id) && isHiddenConversation(conversation, user))
       .map((conversation) => conversation.id)
@@ -3868,6 +3870,29 @@ app.post("/api/me/avatar", authUser, requirePrivacyUnlocked, handleMulterUpload(
   res.json({ user: ownUser(req.user) });
 });
 
+app.post("/api/users/:id/block", authUser, requirePrivacyUnlocked, (req, res) => {
+  const target = db.users.find((u) => u.id === req.params.id && !u.deleted);
+  if (!target) return res.status(404).json({ error: "User not found." });
+  if (target.id === req.user.id) return res.status(400).json({ error: "You cannot block yourself." });
+  req.user.blockedUserIds = [...new Set([...(req.user.blockedUserIds || []), target.id])];
+  saveDb();
+  res.json({ ok: true, user: ownUser(req.user) });
+});
+
+app.post("/api/users/:id/unblock", authUser, requirePrivacyUnlocked, (req, res) => {
+  const target = db.users.find((u) => u.id === req.params.id);
+  if (!target) return res.status(404).json({ error: "User not found." });
+  req.user.blockedUserIds = (req.user.blockedUserIds || []).filter((id) => id !== target.id);
+  saveDb();
+  res.json({ ok: true, user: ownUser(req.user) });
+});
+
+app.get("/api/users/blocked", authUser, requirePrivacyUnlocked, (req, res) => {
+  const blockedIds = req.user.blockedUserIds || [];
+  const users = blockedIds.map((id) => publicUser(db.users.find((u) => u.id === id), req.user)).filter(Boolean);
+  res.json({ users });
+});
+
 app.patch("/api/privacy/settings", authUser, async (req, res) => {
   if (privacyModeEnabled(req.user) && !verifyPrivacyToken(req.user, req.headers["x-privacy-token"])) {
     return res.status(423).json({ error: "Privacy session required." });
@@ -4417,6 +4442,13 @@ function createAndBroadcastConversationMessage({
   );
   if (!conversation) {
     return { ok: false, status: 404, error: "Conversation not found.", retryable: false };
+  }
+  if (!conversation.groupId) {
+    const recipientId = otherParticipant(conversation, senderUser.id);
+    const recipient = db.users.find((item) => item.id === recipientId);
+    if (recipient && ((senderUser.blockedUserIds || []).includes(recipientId) || (recipient.blockedUserIds || []).includes(senderUser.id))) {
+      return { ok: false, status: 403, error: "Cannot send message to this user.", retryable: false };
+    }
   }
   if (!messageText && !media) {
     return { ok: false, status: 400, error: "Message cannot be empty.", retryable: false };
@@ -7459,6 +7491,23 @@ io.on("connection", (socket) => {
     if (!conversation) return;
     const peerId = otherParticipant(conversation, socket.user.id);
     if (!peerId) return;
+    const peer = db.users.find((item) => item.id === peerId);
+    if (!peer) return;
+
+    if ((socket.user.blockedUserIds || []).includes(peerId) || (peer.blockedUserIds || []).includes(socket.user.id)) {
+      socket.emit("call:ended", { conversationId: conversation.id, fromUserId: peerId, callStatus: "blocked" });
+      return;
+    }
+
+    for (const [convId, session] of activeCallSessions.entries()) {
+      if (convId !== conversation.id && (session.callerId === peerId || session.recipientId === peerId)) {
+        const peerName = peer.displayName || peer.userId || "User";
+        socket.emit("call:busy", { conversationId: conversation.id, busyUserId: peerId, busyUserName: peerName });
+        return;
+      }
+    }
+    activeCallSessions.set(conversation.id, { callerId: socket.user.id, recipientId: peerId });
+
     const normalizedCallType = callType === "video" ? "video" : "voice";
     const callerName = socket.user.displayName || socket.user.userId || "User";
 
@@ -7470,6 +7519,7 @@ io.on("connection", (socket) => {
     const clampedTimeout = Math.max(10, Math.min(120, timeoutSeconds));
     const timeoutHandle = setTimeout(() => {
       activeCallTimeouts.delete(conversation.id);
+      activeCallSessions.delete(conversation.id);
       io.to(peerId).emit("call:ended", { conversationId: conversation.id, fromUserId: socket.user.id, callStatus: "no_answer" });
       io.to(socket.user.id).emit("call:ended", { conversationId: conversation.id, fromUserId: peerId, callStatus: "no_answer" });
       sendFcmEventToUsers(
@@ -7543,6 +7593,7 @@ io.on("connection", (socket) => {
       clearTimeout(activeCallTimeouts.get(conversationId));
       activeCallTimeouts.delete(conversationId);
     }
+    activeCallSessions.delete(conversationId);
     const conversation = db.conversations.find((item) => item.id === conversationId && !item.groupId && item.participants.includes(socket.user.id) && item.participants.includes(targetUserId));
     if (!conversation) return;
     io.to(targetUserId).emit("call:accepted", { conversationId, fromUserId: socket.user.id });
@@ -7565,6 +7616,7 @@ io.on("connection", (socket) => {
       clearTimeout(activeCallTimeouts.get(conversationId));
       activeCallTimeouts.delete(conversationId);
     }
+    activeCallSessions.delete(conversationId);
     io.to(targetUserId).emit("call:rejected", { conversationId, fromUserId: socket.user.id });
     sendFcmEventToUsers(
       [targetUserId, socket.user.id],
@@ -7586,6 +7638,7 @@ io.on("connection", (socket) => {
       clearTimeout(activeCallTimeouts.get(conversationId));
       activeCallTimeouts.delete(conversationId);
     }
+    activeCallSessions.delete(conversationId);
     const status = ["missed", "no_answer", "cancelled"].includes(callStatus) ? callStatus : "completed";
     io.to(targetUserId).emit("call:ended", { conversationId, fromUserId: socket.user.id, callStatus: status });
     const senderLabel = socket.user.displayName || socket.user.userId || "User";
@@ -7635,6 +7688,12 @@ io.on("connection", (socket) => {
         clearActiveChatView(socket.user.id);
         socket.user.lastSeenAt = new Date().toISOString();
         saveDb();
+        for (const [convId, session] of activeCallSessions.entries()) {
+          if (session.callerId === socket.user.id || session.recipientId === socket.user.id) {
+            activeCallSessions.delete(convId);
+            activeCallTimeouts.delete(convId);
+          }
+        }
       }
       io.emit("presence", presencePayload());
     }

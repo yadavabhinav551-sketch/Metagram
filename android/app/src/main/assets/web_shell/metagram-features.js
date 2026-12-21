@@ -1,5 +1,5 @@
 /* Metagram Additive Features Client Module:
- * 1. Metagram AI Assistant (ABHI AI)
+ * 1. Abhi AI Assistant
  * 2. Schedule Messages
  * 3. Floating Mini Call & Android PiP
  * 4. Metagram ID + QR Code & Scanner
@@ -95,13 +95,13 @@
     const container = document.createElement("div");
     container.id = "mfModalsRoot";
     container.innerHTML = `
-      <!-- Feature 1: Metagram AI Assistant -->
-      <section id="mfAiModal" class="mf-modal-layer hidden" role="dialog" aria-modal="true" aria-label="Metagram AI Assistant">
+      <!-- Feature 1: Abhi AI Assistant -->
+      <section id="mfAiModal" class="mf-modal-layer hidden" role="dialog" aria-modal="true" aria-label="Abhi AI Assistant">
         <div class="mf-card mf-card-wide">
           <header class="mf-header">
             <div class="mf-header-title">
               <div>
-                <strong>Metagram AI Assistant</strong>
+                <strong>Abhi AI Assistant</strong>
                 <small>Simple assistant for Hindi &amp; English · Private by default</small>
               </div>
               <span id="mfAiStatusBadge" class="mf-badge muted">Checking...</span>
@@ -263,7 +263,7 @@
     const host = $("mfAiMessages");
     if (!host) return;
     if (!aiState.activeMessages.length) {
-      host.innerHTML = `<div class="mf-empty">Ask Metagram AI in <strong>English</strong> or <strong>Hindi</strong>. Choose a quick mode above for Smart Reply, Rewrite, Translate, Summarize, or Extract Info.<br><br><small>Privacy: AI never reads your private chats automatically. Only text you explicitly approve is shared.</small></div>`;
+      host.innerHTML = `<div class="mf-empty">Ask Abhi AI in <strong>English</strong> or <strong>Hindi</strong>. Choose a quick mode above for Smart Reply, Rewrite, Translate, Summarize, or Extract Info.<br><br><small>Privacy: AI never reads your private chats automatically. Only text you explicitly approve is shared.</small></div>`;
       return;
     }
     host.innerHTML = aiState.activeMessages.map((m) => `
@@ -329,7 +329,7 @@
       badge.textContent = aiState.configured ? "Ready" : "Not ready";
       badge.className = `mf-badge${aiState.configured ? "" : " warn"}`;
       if (!aiState.configured) {
-        showBanner($("mfAiStatusNote"), "Metagram AI is not configured on the server yet.", "");
+        showBanner($("mfAiStatusNote"), "Abhi AI is not configured on the server yet.", "");
       } else {
         showBanner($("mfAiStatusNote"), "");
       }
@@ -1193,7 +1193,7 @@
       }
     });
     $("mfAiPasteContextBtn").addEventListener("click", () => {
-      const text = window.prompt("Paste the messages you want Metagram AI to analyze:");
+      const text = window.prompt("Paste the messages you want Abhi AI to analyze:");
       if (!text?.trim()) return;
       aiState.sharedConversationId = null;
       aiState.sharedMessageIds = [];
