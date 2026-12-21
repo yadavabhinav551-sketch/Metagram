@@ -785,10 +785,11 @@ class MetagramAppUpdateManager(
             val signingInfo = info.signingInfo
             if (signingInfo == null) {
                 emptyArray()
-            } else if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
             } else {
-                signingInfo.signingCertificateHistory
+                val list = mutableListOf<android.content.pm.Signature>()
+                signingInfo.apkContentsSigners?.let { list.addAll(it) }
+                signingInfo.signingCertificateHistory?.let { list.addAll(it) }
+                list.toTypedArray()
             }
         } else {
             @Suppress("DEPRECATION")
@@ -801,7 +802,7 @@ class MetagramAppUpdateManager(
             } catch (_: Exception) {
                 null
             }
-        }
+        }.distinct()
     }
 
     private fun proceedToInstall(
