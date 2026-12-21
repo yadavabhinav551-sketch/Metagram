@@ -2368,6 +2368,18 @@ async function shareWithDeviceOrCopy({ title = "Metagram", text = "", url = "", 
 }
 
 async function shareApp() {
+  try {
+    const res = await api("/api/app-update/manifest");
+    if (res && res.enabled && res.apkUrl) {
+      await shareWithDeviceOrCopy({
+        title: `Metagram v${res.versionName || ""} (build ${res.versionCode || ""})`,
+        text: `Download and install Metagram v${res.versionName || ""} (build ${res.versionCode || ""}).`,
+        url: res.apkUrl,
+        copiedAlert: "APK download link copied."
+      });
+      return;
+    }
+  } catch {}
   const appUrl = "https://metagram-wfbe.onrender.com/";
   await shareWithDeviceOrCopy({
     title: "Metagram",
@@ -2424,10 +2436,30 @@ async function checkUpdatesInModal() {
       try { info = JSON.parse(window.AndroidAppUpdate.getInstalledVersionInfo()); } catch {}
     }
 
-    if (!manifest.enabled || !manifest.versionCode || manifest.versionCode <= (info.versionCode || 1)) {
-      latestEl.textContent = manifest.versionName ? `v${manifest.versionName} (build ${manifest.versionCode})` : `v${info.versionName} (build ${info.versionCode})`;
-      statusEl.textContent = "You're using the latest version of Metagram.";
+    if (!manifest.enabled || !manifest.versionCode) {
+      latestEl.textContent = `v${info.versionName} (build ${info.versionCode})`;
+      statusEl.textContent = "No active update release is currently published by Admin.";
+      statusEl.style.color = "var(--wa-text-secondary, #667781)";
+      return;
+    }
+
+    latestEl.textContent = `v${manifest.versionName} (build ${manifest.versionCode})`;
+    if (manifest.versionCode < (info.versionCode || 1)) {
+      statusEl.textContent = `Selected release v${manifest.versionName} (build ${manifest.versionCode}) is older than installed version (rollback candidate - manual installation required).`;
+      statusEl.style.color = "var(--wa-warn, #f0ad4e)";
+      if (manifest.notes) {
+        notesText.textContent = manifest.notes;
+        notesContainer.classList.remove("hidden");
+      }
+      return;
+    }
+    if (manifest.versionCode === (info.versionCode || 1)) {
+      statusEl.textContent = `Selected release v${manifest.versionName} (build ${manifest.versionCode}) matches your installed version.`;
       statusEl.style.color = "var(--wa-emerald, #00a884)";
+      if (manifest.notes) {
+        notesText.textContent = manifest.notes;
+        notesContainer.classList.remove("hidden");
+      }
       return;
     }
 
