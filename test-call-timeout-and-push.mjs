@@ -72,3 +72,56 @@ test("Mobile number visibility privacy rules", () => {
   // 4. Normal user viewing user with showMobileNumber = true -> mobile visible
   assert.strictEqual(publicUser(bob, alice).mobile, "+919123456789");
 });
+
+test("User blocking enforcement rules", () => {
+  const users = [
+    { id: "u-1", blockedUserIds: ["u-2"] },
+    { id: "u-2", blockedUserIds: [] }
+  ];
+
+  function canSendOrCall(senderId, recipientId) {
+    const sender = users.find(u => u.id === senderId);
+    const recipient = users.find(u => u.id === recipientId);
+    if (!sender || !recipient) return false;
+    if ((sender.blockedUserIds || []).includes(recipientId)) return false;
+    if ((recipient.blockedUserIds || []).includes(senderId)) return false;
+    return true;
+  }
+
+  assert.strictEqual(canSendOrCall("u-2", "u-1"), false);
+  assert.strictEqual(canSendOrCall("u-1", "u-2"), false);
+  assert.strictEqual(canSendOrCall("u-2", "u-3"), false);
+});
+
+test("Active call session reservation and busy detection", () => {
+  const activeCallSessions = new Map();
+
+  function inviteCall(convId, callerId, recipientId) {
+    for (const [cId, session] of activeCallSessions.entries()) {
+      if (cId !== convId && (session.callerId === recipientId || session.recipientId === recipientId)) {
+        return { status: "busy", busyUser: recipientId };
+      }
+      if (cId !== convId && (session.callerId === callerId || session.recipientId === callerId)) {
+        return { status: "busy", busyUser: callerId };
+      }
+    }
+    activeCallSessions.set(convId, { callerId, recipientId });
+    return { status: "ringing" };
+  }
+
+  // A calls B (conv-1)
+  const res1 = inviteCall("conv-1", "user-a", "user-b");
+  assert.strictEqual(res1.status, "ringing");
+
+  // C calls B while A and B are talking (conv-2) -> B is busy
+  const res2 = inviteCall("conv-2", "user-c", "user-b");
+  assert.strictEqual(res2.status, "busy");
+  assert.strictEqual(res2.busyUser, "user-b");
+
+  // End conv-1
+  activeCallSessions.delete("conv-1");
+
+  // Now C can call B successfully
+  const res3 = inviteCall("conv-3", "user-c", "user-b");
+  assert.strictEqual(res3.status, "ringing");
+});
