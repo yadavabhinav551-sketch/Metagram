@@ -2618,10 +2618,9 @@ async function blockUser(userId, userName) {
   }
 }
 
-$("notificationToggle")?.addEventListener("change", async (event) => {
+$("notificationToggle")?.addEventListener("change", (event) => {
   if (!state.user) return;
   const nextEnabled = event.target.checked === true;
-  const previousEnabled = state.user.notificationEnabled !== false;
   state.user.notificationEnabled = nextEnabled;
   cacheCurrentUser();
   syncNotificationPreferencesToNative({ requestPermission: nextEnabled });
@@ -2632,71 +2631,20 @@ $("notificationToggle")?.addEventListener("change", async (event) => {
       unregisterPushSubscription().catch(() => {});
     }
   }
-  try {
-    const result = await api("/api/me", {
-      method: "PATCH",
-      body: JSON.stringify({ notificationEnabled: nextEnabled })
-    });
-    if (result?.user) {
-      state.user = result.user;
-      cacheCurrentUser();
-      const confirmed = state.user.notificationEnabled !== false;
-      $("notificationToggle").checked = confirmed;
-      syncNotificationPreferencesToNative({ requestPermission: confirmed });
-    }
-    if ($("profileMessage")) {
-      $("profileMessage").textContent = nextEnabled ? "Push notifications enabled." : "Push notifications disabled.";
-      $("profileMessage").classList.add("success-text");
-    }
-  } catch (error) {
-    if (error?.offline) {
-      if ($("profileMessage")) {
-        $("profileMessage").textContent = nextEnabled
-          ? "Connect to internet to enable notifications on server."
-          : "Notifications muted on this device. Connect to internet to sync.";
-        $("profileMessage").classList.remove("success-text");
-      }
-      return;
-    }
-    state.user.notificationEnabled = previousEnabled;
-    $("notificationToggle").checked = previousEnabled;
-    cacheCurrentUser();
-    syncNotificationPreferencesToNative({ requestPermission: false });
-    if ($("profileMessage")) {
-      $("profileMessage").textContent = error?.message || "Could not update notification setting.";
-      $("profileMessage").classList.remove("success-text");
-    }
+  if ($("profileMessage")) {
+    $("profileMessage").textContent = nextEnabled ? "Push notifications enabled." : "Push notifications disabled.";
+    $("profileMessage").classList.add("success-text");
   }
 });
 
-$("showMobileToggle")?.addEventListener("change", async (event) => {
+$("showMobileToggle")?.addEventListener("change", (event) => {
   if (!state.user) return;
   const nextShow = event.target.checked === true;
-  const previousShow = state.user.showMobileNumber !== false;
   state.user.showMobileNumber = nextShow;
   cacheCurrentUser();
-  try {
-    const result = await api("/api/me", {
-      method: "PATCH",
-      body: JSON.stringify({ showMobileNumber: nextShow })
-    });
-    if (result?.user) {
-      state.user = result.user;
-      cacheCurrentUser();
-      $("showMobileToggle").checked = state.user.showMobileNumber !== false;
-    }
-    if ($("profileMessage")) {
-      $("profileMessage").textContent = nextShow ? "Mobile number is now visible to other users." : "Mobile number is now hidden from other users.";
-      $("profileMessage").classList.add("success-text");
-    }
-  } catch (error) {
-    state.user.showMobileNumber = previousShow;
-    $("showMobileToggle").checked = previousShow;
-    cacheCurrentUser();
-    if ($("profileMessage")) {
-      $("profileMessage").textContent = error?.message || "Could not update mobile number visibility.";
-      $("profileMessage").classList.remove("success-text");
-    }
+  if ($("profileMessage")) {
+    $("profileMessage").textContent = nextShow ? "Mobile number visible." : "Mobile number hidden.";
+    $("profileMessage").classList.add("success-text");
   }
 });
 
@@ -10971,6 +10919,7 @@ $("profileForm").addEventListener("submit", async (event) => {
   const form = new FormData(event.target);
   const body = {
     notificationEnabled: $("notificationToggle")?.checked === true,
+    showMobileNumber: $("showMobileToggle")?.checked === true,
     messageAutoDelete: {
       enabled: $("messageAutoDeleteToggle").checked,
       ttlHours: Number($("messageAutoDeleteTtl")?.value || 24)
