@@ -479,11 +479,11 @@
         </div>
       </section>
 
-      <section id="detailsModal" class="modal-layer hidden">
+      <section id="detailsModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-labelledby="detailsTitle">
         <div class="modal-card">
           <header>
             <strong id="detailsTitle">Message details</strong>
-            <button id="closeDetailsBtn" class="icon-button" type="button" title="Close">✕</button>
+            <button id="closeDetailsBtn" class="icon-button" type="button" title="Close" aria-label="Close message details">✕</button>
           </header>
           <div id="detailsBody" class="details-body"></div>
         </div>
@@ -577,26 +577,26 @@
         </div>
       </section>
 
-      <section id="statusViewerModal" class="modal-layer hidden">
+      <section id="statusViewerModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-labelledby="statusViewerTitle">
         <div class="modal-card status-viewer-card">
           <header>
             <strong id="statusViewerTitle">Status</strong>
-            <button id="closeStatusViewerBtn" class="icon-button" type="button" title="Close">✕</button>
+            <button id="closeStatusViewerBtn" class="icon-button" type="button" title="Close" aria-label="Close status viewer">✕</button>
           </header>
           <div id="statusViewerBody" class="status-viewer-body"></div>
           <div id="statusViewerMeta" class="status-viewer-meta"></div>
         </div>
       </section>
 
-      <section id="groupModal" class="modal-layer hidden">
+      <section id="groupModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-labelledby="groupModalTitle">
         <form id="groupFormUser" class="modal-card">
           <header>
-            <strong>Group Details</strong>
-            <button id="closeGroupBtn" class="icon-button" type="button" title="Close">✕</button>
+            <strong id="groupModalTitle">Group Details</strong>
+            <button id="closeGroupBtn" class="icon-button" type="button" title="Close" aria-label="Close group details">✕</button>
           </header>
-          <input name="name" id="groupNameInput" placeholder="Group name">
-          <input name="description" id="groupDescriptionInput" placeholder="Description">
-          <input id="groupMemberInput" placeholder="Add member by User ID or mobile">
+          <input name="name" id="groupNameInput" placeholder="Group name" aria-label="Group name">
+          <input name="description" id="groupDescriptionInput" placeholder="Description" aria-label="Group description">
+          <input id="groupMemberInput" placeholder="Add member by User ID or mobile" aria-label="Add member">
           <div id="groupMembersList" class="group-members-list"></div>
           <label class="setting-toggle contact-disappearing-toggle">
             <input id="groupAfterViewingToggle" type="checkbox">
@@ -611,11 +611,11 @@
         </form>
       </section>
 
-      <section id="createGroupModal" class="modal-layer hidden">
+      <section id="createGroupModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-labelledby="createGroupTitle">
         <form id="createGroupForm" class="modal-card create-group-card">
           <header>
-            <strong>Create a community group</strong>
-            <button id="closeCreateGroupBtn" class="icon-button" type="button" title="Close">✕</button>
+            <strong id="createGroupTitle">Create a community group</strong>
+            <button id="closeCreateGroupBtn" class="icon-button" type="button" title="Close" aria-label="Close create group">✕</button>
           </header>
           <label>
             Group name
@@ -702,7 +702,7 @@
         </div>
       </section>
 
-      <section id="profileModal" class="modal-layer hidden">
+      <section id="profileModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
         <form id="profileForm" class="modal-card profile-card">
           <header class="profile-settings-header">
             <div class="profile-heading">
@@ -711,7 +711,7 @@
               </span>
               <div>
                 <small>ACCOUNT PREFERENCES</small>
-                <strong>Profile settings</strong>
+                <strong id="profileModalTitle">Profile settings</strong>
                 <p class="modal-description">Manage your profile, privacy, and how Metagram works for you.</p>
               </div>
             </div>
@@ -1020,11 +1020,11 @@
         </div>
       </section>
 
-      <section id="shareModal" class="modal-layer hidden">
+      <section id="shareModal" class="modal-layer hidden" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle">
         <div class="modal-card share-card">
           <header>
-            <strong>Send Shared Content</strong>
-            <button id="closeShareBtn" class="icon-button" type="button" title="Close">✕</button>
+            <strong id="shareModalTitle">Send Shared Content</strong>
+            <button id="closeShareBtn" class="icon-button" type="button" title="Close" aria-label="Close share">✕</button>
           </header>
           <div id="sharePreview" class="share-preview"></div>
           <input id="shareSearchInput" placeholder="Search User ID or Mobile">

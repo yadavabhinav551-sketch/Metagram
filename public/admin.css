@@ -15,7 +15,14 @@
   --admin-cyan: #3ccbd8;
   --admin-green: #45d6a5;
   --admin-danger: #ff6d82;
+  --admin-shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.2);
   --admin-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
 }
 
 :root[data-admin-theme="light"] {
@@ -35,6 +42,7 @@
   --admin-cyan: #168c9b;
   --admin-green: #168767;
   --admin-danger: #d84b62;
+  --admin-shadow-sm: 0 4px 12px rgba(47, 60, 101, 0.05);
   --admin-shadow: 0 18px 42px rgba(47, 60, 101, 0.09);
 }
 
