@@ -4892,6 +4892,33 @@ app.get("/api/messages/starred", authUser, requirePrivacyUnlocked, (req, res) =>
   res.json({ messages });
 });
 
+app.post("/api/messages/:id/save", authUser, requirePrivacyUnlocked, (req, res) => {
+  const message = db.messages.find((item) => item.id === req.params.id);
+  const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(req.user.id));
+  if (!message || !conversation) return res.status(404).json({ error: "Message not found." });
+  if (!Array.isArray(message.savedBy)) message.savedBy = [];
+  if (!message.savedBy.some((entry) => entry.userId === req.user.id)) {
+    message.savedBy.push({ userId: req.user.id, savedAt: new Date().toISOString() });
+    saveDb();
+    io.to([conversation.id, ...conversation.participants]).emit("message:saved", { messageId: message.id, savedBy: message.savedBy });
+  }
+  res.json({ ok: true, savedBy: message.savedBy });
+});
+
+app.post("/api/messages/:id/unsave", authUser, requirePrivacyUnlocked, (req, res) => {
+  const message = db.messages.find((item) => item.id === req.params.id);
+  const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(req.user.id));
+  if (!message || !conversation) return res.status(404).json({ error: "Message not found." });
+  if (!Array.isArray(message.savedBy)) message.savedBy = [];
+  const beforeLen = message.savedBy.length;
+  message.savedBy = message.savedBy.filter((entry) => entry.userId !== req.user.id);
+  if (message.savedBy.length !== beforeLen) {
+    saveDb();
+    io.to([conversation.id, ...conversation.participants]).emit("message:saved", { messageId: message.id, savedBy: message.savedBy });
+  }
+  res.json({ ok: true, savedBy: message.savedBy });
+});
+
 app.post("/api/messages/:id/delete-for-me", authUser, requirePrivacyUnlocked, (req, res) => {
   const message = db.messages.find((item) => item.id === req.params.id);
   const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(req.user.id));
