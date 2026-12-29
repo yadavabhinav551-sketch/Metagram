@@ -744,6 +744,22 @@ function loadCachedMessages(conversationId) {
   return readJson(cacheKey(`cachedMessages:${conversationId}`), []);
 }
 
+function saveMessageDraft(conversationId, text) {
+  if (!conversationId || !state.user?.id) return;
+  const key = cacheKey(`draft:${conversationId}:${state.user.id}`);
+  if (text && text.trim()) {
+    localStorage.setItem(key, text);
+  } else {
+    localStorage.removeItem(key);
+  }
+}
+
+function getMessageDraft(conversationId) {
+  if (!conversationId || !state.user?.id) return "";
+  const key = cacheKey(`draft:${conversationId}:${state.user.id}`);
+  return localStorage.getItem(key) || "";
+}
+
 function cacheOfflineUnlockCode(code) {
   if (state.user?.id && /^\d{6}$/.test(code)) {
     localStorage.setItem(cacheKey(`offlinePrivacyCode:${state.user.id}`), code);
@@ -6830,6 +6846,7 @@ async function openConversationById(conversationId, messageId = null, knownConve
     state.lockedChatCode = "";
   }
   if (state.activeConversation?.id && state.activeConversation.id !== conversationId) {
+    saveMessageDraft(state.activeConversation.id, $("messageInput")?.value || "");
     const prevConversationId = state.activeConversation.id;
     recordViewedAfterViewingMessages(prevConversationId);
     const snapshot = {
@@ -6868,6 +6885,7 @@ async function openConversationById(conversationId, messageId = null, knownConve
   state.messages = conversation.locked ? [] : mergeOutboxIntoMessages(conversationId, initialCached);
   if (!conversation.locked) rehydrateOfflineMediaPreviews(conversationId).catch(() => {});
   renderMessages({ preserveScroll: false });
+  if ($("messageInput")) $("messageInput").value = getMessageDraft(conversationId);
   await loadMessages(conversationId);
   if (messageId) {
     const element = $("messages").querySelector(`[data-message="${CSS.escape(messageId)}"]`);
@@ -10859,6 +10877,9 @@ $("declineCallBtn").addEventListener("click", () => {
 });
 $("endCallBtn").addEventListener("click", () => endCall(true));
 $("messageInput").addEventListener("input", () => {
+  if (state.activeConversation?.id) {
+    saveMessageDraft(state.activeConversation.id, $("messageInput").value);
+  }
   if (state.activeConversation && state.socket?.connected) state.socket.emit("typing", { conversationId: state.activeConversation.id, typing: true });
 });
 
@@ -11670,6 +11691,7 @@ $("messageForm").addEventListener("submit", (event) => {
   }
   sendTextMessage(state.activeConversation.id, text, state.replyToMessageId);
   $("messageInput").value = "";
+  saveMessageDraft(state.activeConversation.id, "");
   clearReplyComposer();
 });
 
