@@ -12,6 +12,7 @@ const state = {
   lastNativeGoogleCredentialAt: 0,
   signupMode: "google_and_otp",
   emailOtpEnabled: true,
+  secretCodeLoginEnabled: false,
   animations: { enabled: true, ambient: true, surfaces: true, accents: true, interactions: true },
   authLoginMethod: "password",
   authMode: "login",
@@ -844,6 +845,15 @@ function applySignupMode(mode) {
   }
 }
 
+function applySecretCodeLoginEnabled(enabled) {
+  state.secretCodeLoginEnabled = Boolean(enabled);
+  $("calculatorCodeLoginTab")?.classList.toggle("hidden", !state.secretCodeLoginEnabled);
+  $("loginMethodTabs")?.classList.toggle("hidden", !state.emailOtpEnabled && !state.secretCodeLoginEnabled);
+  if (!state.secretCodeLoginEnabled && state.authLoginMethod === "code") {
+    setAuthLoginMethod("password");
+  }
+}
+
 function applyEmailOtpEnabled(enabled) {
   state.emailOtpEnabled = enabled !== false;
   if (!$("accountChangeMethod").closest("label").classList.contains("hidden")) {
@@ -855,7 +865,7 @@ function applyEmailOtpEnabled(enabled) {
     : "Email-code recovery is disabled. Verify the Google account linked to your verified email.";
   $("recoverPasswordSubmit").classList.toggle("hidden", !state.emailOtpEnabled);
   $("recoverPasswordSubmit").disabled = !state.emailOtpEnabled || !state.passwordResetOtpSent;
-  $("loginMethodTabs").classList.toggle("hidden", !state.emailOtpEnabled);
+  $("loginMethodTabs").classList.toggle("hidden", !state.emailOtpEnabled && !state.secretCodeLoginEnabled);
   $("otpLoginTab").classList.toggle("hidden", !state.emailOtpEnabled);
   $("manualSignupPasswordGroup").classList.toggle("hidden", state.emailOtpEnabled);
   $("manualSignupCheckUserId").classList.toggle("hidden", state.emailOtpEnabled);
@@ -884,11 +894,28 @@ function applyEmailOtpEnabled(enabled) {
 
 function setAuthLoginMethod(method) {
   if (method === "otp" && !state.emailOtpEnabled) method = "password";
-  state.authLoginMethod = method === "otp" ? "otp" : "password";
-  $("passwordLoginTab").classList.toggle("active", state.authLoginMethod === "password");
-  $("otpLoginTab").classList.toggle("active", state.authLoginMethod === "otp");
-  $("loginForm").classList.toggle("hidden", state.authLoginMethod !== "password");
-  $("loginOtpForm").classList.toggle("hidden", state.authLoginMethod !== "otp");
+  if (method === "code" && !state.secretCodeLoginEnabled) method = "password";
+  state.authLoginMethod = method;
+  $("passwordLoginTab")?.classList.toggle("active", state.authLoginMethod === "password");
+  $("otpLoginTab")?.classList.toggle("active", state.authLoginMethod === "otp");
+  $("calculatorCodeLoginTab")?.classList.toggle("active", state.authLoginMethod === "code");
+  $("loginForm")?.classList.toggle("hidden", state.authLoginMethod === "otp");
+  $("loginOtpForm")?.classList.toggle("hidden", state.authLoginMethod !== "otp");
+
+  const passwordInput = $("loginForm")?.querySelector('input[name="password"]');
+  if (passwordInput) {
+    if (state.authLoginMethod === "code") {
+      passwordInput.placeholder = "6-digit Calculator Lock Code";
+      passwordInput.inputMode = "numeric";
+      passwordInput.pattern = "[0-9]{6}";
+      passwordInput.maxLength = 6;
+    } else {
+      passwordInput.placeholder = "Password";
+      passwordInput.removeAttribute("inputMode");
+      passwordInput.removeAttribute("pattern");
+      passwordInput.removeAttribute("maxLength");
+    }
+  }
   $("authError").textContent = "";
   renderGoogleSignInButton("login");
 }
@@ -1685,9 +1712,10 @@ function connectSocket() {
   state.socket.on("app:animations", ({ animations } = {}) => {
     applyAnimationSettings(animations);
   });
-  state.socket.on("app:auth-settings", ({ emailOtpEnabled, signupMode } = {}) => {
+  state.socket.on("app:auth-settings", ({ emailOtpEnabled, signupMode, secretCodeLoginEnabled } = {}) => {
     if (emailOtpEnabled !== undefined) applyEmailOtpEnabled(emailOtpEnabled);
     if (signupMode !== undefined) applySignupMode(signupMode);
+    if (secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(secretCodeLoginEnabled);
   });
   state.socket.on("app:ai-settings", ({ enabled } = {}) => {
     applyVelonaAiGlobalSetting(Boolean(enabled));
@@ -2128,6 +2156,7 @@ async function checkRequiredUpdate(updateNotify = null) {
     }
     if (config.signupMode !== undefined) applySignupMode(config.signupMode);
     if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
+    if (config.secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(config.secretCodeLoginEnabled);
     if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
     if (config.animations !== undefined) applyAnimationSettings(config.animations);
     if (Array.isArray(config.iceServers) && config.iceServers.length) {
@@ -2200,6 +2229,7 @@ async function refreshPublicAnimationSettings() {
   if (config.animations) applyAnimationSettings(config.animations);
   if (config.signupMode !== undefined) applySignupMode(config.signupMode);
   if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
+  if (config.secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(config.secretCodeLoginEnabled);
   if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
 }
 
@@ -9127,6 +9157,7 @@ $("loginTab").addEventListener("click", () => setAuthMode("login"));
 $("signupTab").addEventListener("click", () => setAuthMode("signup"));
 $("passwordLoginTab").addEventListener("click", () => setAuthLoginMethod("password"));
 $("otpLoginTab").addEventListener("click", () => setAuthLoginMethod("otp"));
+$("calculatorCodeLoginTab")?.addEventListener("click", () => setAuthLoginMethod("code"));
 $("loginOtpForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   const submitButton = $("loginOtpSubmit");
