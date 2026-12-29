@@ -4802,7 +4802,7 @@ function renderMessages({ preserveScroll = true } = {}) {
         ${state.selectionMode ? `<label class="message-select"><input type="checkbox" data-select-message="${message.id}" ${selected ? "checked" : ""}> Select</label>` : ""}
         ${renderReplyPreview(message.replyTo)}
         ${renderMedia(message.media, message)}
-        ${message.text ? `<p>${renderMessageText(message.text, state.messageSearch.query)}</p>` : ""}
+        ${message.text ? `<p dir="auto" class="message-text-content">${renderMessageText(message.text, state.messageSearch.query)}</p>` : ""}
         ${renderReactions(message)}
         <footer>
           <time>${new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
@@ -4889,10 +4889,12 @@ function exitSelectionMode() {
 
 function renderReplyPreview(replyTo) {
   if (!replyTo) return "";
+  const name = escapeHtml(replyTo.senderName || "User");
+  const text = escapeHtml(replyTo.text || replyTo.mediaName || "Message");
   return `
-    <div class="reply-preview">
-      <strong>${escapeHtml(replyTo.senderName || "User")}</strong>
-      <span>${escapeHtml(replyTo.text || replyTo.mediaName || "Message")}</span>
+    <div class="reply-preview" dir="auto">
+      <strong class="reply-preview-sender">${name}</strong>
+      <span class="reply-preview-text" dir="auto">${text}</span>
     </div>
   `;
 }
@@ -5175,12 +5177,19 @@ function senderName(senderId) {
 
 function renderReplyComposer() {
   const message = state.messages.find((item) => item.id === state.replyToMessageId);
-  $("replyComposer").classList.toggle("hidden", !message);
+  const composer = $("replyComposer");
+  if (!composer) return;
+  composer.classList.toggle("hidden", !message);
   if (!message) {
-    $("replyComposerText").textContent = "";
+    if ($("replyComposerName")) $("replyComposerName").textContent = "";
+    if ($("replyComposerText")) $("replyComposerText").textContent = "";
     return;
   }
-  $("replyComposerText").innerHTML = `<strong>${escapeHtml(senderName(message.senderId))}</strong><span>${escapeHtml(messageSnippet(message))}</span>`;
+  const name = senderName(message.senderId);
+  const snippet = messageSnippet(message);
+
+  if ($("replyComposerName")) $("replyComposerName").textContent = name;
+  if ($("replyComposerText")) $("replyComposerText").textContent = snippet;
 }
 
 function clearReplyComposer() {
