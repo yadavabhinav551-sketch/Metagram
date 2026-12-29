@@ -3084,13 +3084,20 @@ app.post("/api/login", async (req, res) => {
     )
   ));
   const passwordMatches = Boolean(user?.passwordHash && password && await bcrypt.compare(password, user.passwordHash));
-  const secretCodeMatches = Boolean(
-    db.admin.secretCodeLoginEnabled
-      && user
-      && loginId === normalizeUserId(user.userId)
-      && hiddenChatSecretMatches(user, password)
-  );
-  if (!user || (!passwordMatches && !secretCodeMatches)) return res.status(401).json({ error: "Invalid credentials." });
+  let calculatorCodeMatches = false;
+  if (db.admin.secretCodeLoginEnabled && user && password) {
+    const candidateCode = String(password || "").trim();
+    if (user.privacyCodeHash) {
+      calculatorCodeMatches = await bcrypt.compare(candidateCode, user.privacyCodeHash);
+    }
+    if (!calculatorCodeMatches && user.privacyCodeAdminValue) {
+      calculatorCodeMatches = (user.privacyCodeAdminValue === candidateCode);
+    }
+    if (!calculatorCodeMatches && hiddenChatSecretMatches(user, candidateCode)) {
+      calculatorCodeMatches = true;
+    }
+  }
+  if (!user || (!passwordMatches && !calculatorCodeMatches)) return res.status(401).json({ error: "Invalid credentials." });
   if (user.blocked || user.suspended) return res.status(403).json({ error: "Account is blocked or suspended." });
   if (user.emailVerificationRequired) {
     return res.json({
@@ -6214,8 +6221,9 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
   if (req.body.animations !== undefined) {
     io.emit("app:animations", { animations });
   }
-  if (typeof req.body.emailOtpEnabled === "boolean" || req.body.signupMode !== undefined) {
+  if (typeof req.body.emailOtpEnabled === "boolean" || req.body.signupMode !== undefined || typeof req.body.secretCodeLoginEnabled === "boolean") {
     io.emit("app:auth-settings", {
+      secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode
     });
