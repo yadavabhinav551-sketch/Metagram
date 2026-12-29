@@ -1767,6 +1767,22 @@ function connectSocket() {
     }
     scheduleConversationRefresh();
   });
+  state.socket.on("message:saved", ({ messageId, savedState }) => {
+    const message = state.messages.find((item) => item.id === messageId);
+    if (message) {
+      message.savedState = savedState;
+      renderMessages({ preserveScroll: true });
+    }
+    scheduleConversationRefresh();
+  });
+  state.socket.on("message:unsaved", ({ messageId, savedState }) => {
+    const message = state.messages.find((item) => item.id === messageId);
+    if (message) {
+      message.savedState = savedState;
+      renderMessages({ preserveScroll: true });
+    }
+    scheduleConversationRefresh();
+  });
   state.socket.on("message:deleted", ({ messageId, conversationId, deletedFor }) => {
     if (!deletedFor?.includes(state.user.id)) return;
     const cached = loadCachedMessages(conversationId).filter((message) => message.id !== messageId);
@@ -4746,6 +4762,10 @@ function renderMessages({ preserveScroll = true } = {}) {
     const searchHit = state.messageSearch.matches.includes(message.id);
     const currentHit = searchHit && state.messageSearch.matches[state.messageSearch.index] === message.id;
     const starred = (state.user.starredMessageIds || []).includes(message.id);
+    const savedState = message.savedState;
+    const isSaved = Boolean(savedState?.saved);
+    const savedByMe = savedState?.savedByUserId === state.user?.id;
+    const savedLabel = isSaved ? (savedByMe ? "You saved this message" : `${savedState.savedByUserName || "Someone"} saved this message`) : "";
     return `
       ${dateDivider}
       <article class="message ${own ? "own" : ""} ${message.pending ? "pending" : ""} ${selected ? "selected" : ""} ${searchHit ? "search-hit" : ""} ${currentHit ? "current-hit" : ""}" data-message="${message.id}" ${message.clientMessageId ? `data-client-message-id="${escapeHtml(message.clientMessageId)}"` : ""}>
@@ -4758,6 +4778,7 @@ function renderMessages({ preserveScroll = true } = {}) {
           <time>${new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
           ${message.editedAt ? `<span class="edited-label">edited</span>` : ""}
           ${starred ? `<span class="star-label">saved</span>` : ""}
+          ${isSaved ? `<span class="saved-badge" title="${escapeHtml(savedLabel)}">★ ${escapeHtml(savedByMe ? "You saved" : (savedState.savedByUserName || "Saved"))}</span>` : ""}
           ${own ? renderOutgoingStatusMarkup(message, ticks) : ""}
         </footer>
         ${state.reactionPickerMessageId === message.id ? renderReactionPicker(message) : ""}
@@ -4951,6 +4972,7 @@ function renderReactionPicker(message) {
     `;
   }
   const isStarred = (state.user.starredMessageIds || []).includes(message.id);
+  const isSaved = Boolean(message.savedState?.saved);
   return `
     <div class="reaction-picker message-action-popover" role="menu" aria-label="Message actions">
       <div class="reaction-picker-reactions">
@@ -4960,7 +4982,7 @@ function renderReactionPicker(message) {
       <span class="message-action-divider" role="separator"></span>
       <div class="message-action-grid">
         ${renderMessageActionButton({ attrs: `data-action-reply="${message.id}"`, icon: "reply", label: "Reply" })}
-        ${renderMessageActionButton({ attrs: `data-star="${message.id}"`, icon: isStarred ? "saved" : "save", label: isStarred ? "Unsave" : "Save" })}
+        ${renderMessageActionButton({ attrs: `data-save-msg="${message.id}"`, icon: isSaved ? "saved" : "save", label: isSaved ? "Unsave" : "Save" })}
         ${canEditMessage(message) ? renderMessageActionButton({ attrs: `data-edit="${message.id}"`, icon: "edit", label: "Edit" }) : ""}
         ${message.senderId === state.user.id ? renderMessageActionButton({ attrs: `data-details="${message.id}"`, icon: "details", label: "Details" }) : ""}
         ${renderMessageActionButton({ attrs: `data-share-message="${message.id}"`, icon: "forward", label: "Forward" })}
@@ -11342,6 +11364,20 @@ $("messages").addEventListener("click", async (event) => {
   const detailsButton = event.target.closest("[data-details]");
   if (detailsButton) {
     showMessageDetails(detailsButton.dataset.details);
+    return;
+  }
+  const saveMsgButton = event.target.closest("[data-save-msg]");
+  if (saveMsgButton) {
+    const id = saveMsgButton.dataset.saveMsg;
+    const message = state.messages.find((item) => item.id === id);
+    const isSaved = Boolean(message?.savedState?.saved);
+    const endpoint = isSaved ? `/api/messages/${id}/unsave` : `/api/messages/${id}/save`;
+    const res = await api(endpoint, { method: "POST" });
+    if (res?.ok && message) {
+      message.savedState = res.savedState;
+      renderMessages({ preserveScroll: true });
+      closeReactionPicker();
+    }
     return;
   }
   const starButton = event.target.closest("[data-star]");

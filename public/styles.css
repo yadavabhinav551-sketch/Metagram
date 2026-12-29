@@ -5761,3 +5761,17 @@ html[data-theme="light"][data-animations="on"][data-animation-interactions="on"]
     transition: none !important;
   }
 }
+
+.saved-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--wa-emerald, #00a884);
+  font-weight: 500;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm, 8px);
+  background: var(--wa-card-hover, rgba(0, 168, 132, 0.12));
+}
+

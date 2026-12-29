@@ -1819,7 +1819,7 @@ function expireAfterViewingForUser(
   const expiredMessages = [];
 
   for (const message of db.messages) {
-    if (message.adminOnly) continue;
+    if (message.adminOnly || message.savedState?.saved) continue;
     if (conversationId && message.conversationId !== conversationId) continue;
     if ((message.deletedFor || []).includes(user.id)) continue;
 
@@ -1863,7 +1863,7 @@ function expireAfterViewingForUser(
 }
 
 function messageExpiredForUser(message, user) {
-  if (isProtectedCaptureAlert(message)) return false;
+  if (isProtectedCaptureAlert(message) || message.savedState?.saved) return false;
   const ttlHours = getEffectiveDisappearingHours(user, message.conversationId);
   if (!Number.isFinite(ttlHours) || ttlHours <= 0) return false;
   const createdAt = new Date(message.createdAt).getTime();
@@ -2753,6 +2753,22 @@ function pruneGoogleCctRelays(now = Date.now()) {
     }
   }
 }
+
+app.get("/.well-known/assetlinks.json", (req, res) => {
+  res.setHeader("Content-Type", "application/json");
+  res.json([
+    {
+      relation: ["delegate_permission/common.handle_all_urls"],
+      target: {
+        namespace: "android_app",
+        package_name: "com.calculator.app",
+        sha256_cert_fingerprints: [
+          "80:7B:4F:71:98:E0:88:AA:30:D3:AB:22:28:6B:CB:0B:81:0B:A8:44:27:03:5C:86:F5:DC:17:9B:E3:4C:36:2D"
+        ]
+      }
+    }
+  ]);
+});
 
 app.post("/api/auth/google/cct-relay", (req, res) => {
   const stateKey = String(req.body?.state || "").trim();
@@ -4892,31 +4908,76 @@ app.get("/api/messages/starred", authUser, requirePrivacyUnlocked, (req, res) =>
   res.json({ messages });
 });
 
+function ensureMessageSavedState(message) {
+  if (message.adminOnly) return { saved: false, savedByUserId: null, savedByUserName: null, savedAt: null };
+  if (message.savedState && typeof message.savedState.saved === "boolean") {
+    return message.savedState;
+  }
+  if (Array.isArray(message.savedBy) && message.savedBy.length > 0) {
+    const validEntries = message.savedBy.filter((e) => e && e.userId);
+    if (validEntries.length > 0) {
+      validEntries.sort((a, b) => new Date(b.savedAt || 0) - new Date(a.savedAt || 0));
+      const latest = validEntries[0];
+      const user = db.users.find((u) => u.id === latest.userId);
+      message.savedState = {
+        saved: true,
+        savedByUserId: latest.userId,
+        savedByUserName: user?.displayName || "User",
+        savedAt: latest.savedAt || new Date().toISOString()
+      };
+      delete message.savedBy;
+      return message.savedState;
+    }
+  }
+  message.savedState = { saved: false, savedByUserId: null, savedByUserName: null, savedAt: null };
+  delete message.savedBy;
+  return message.savedState;
+}
+
 app.post("/api/messages/:id/save", authUser, requirePrivacyUnlocked, (req, res) => {
   const message = db.messages.find((item) => item.id === req.params.id);
   const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(req.user.id));
-  if (!message || !conversation) return res.status(404).json({ error: "Message not found." });
-  if (!Array.isArray(message.savedBy)) message.savedBy = [];
-  if (!message.savedBy.some((entry) => entry.userId === req.user.id)) {
-    message.savedBy.push({ userId: req.user.id, savedAt: new Date().toISOString() });
+  if (!message || !conversation || message.adminOnly) return res.status(404).json({ error: "Message not found." });
+  const state = ensureMessageSavedState(message);
+  if (!state.saved) {
+    message.savedState = {
+      saved: true,
+      savedByUserId: req.user.id,
+      savedByUserName: req.user.displayName || "User",
+      savedAt: new Date().toISOString()
+    };
     saveDb();
-    io.to([conversation.id, ...conversation.participants]).emit("message:saved", { messageId: message.id, savedBy: message.savedBy });
+    io.to([conversation.id, ...conversation.participants]).emit("message:saved", { messageId: message.id, savedState: message.savedState });
   }
-  res.json({ ok: true, savedBy: message.savedBy });
+  res.json({ ok: true, savedState: message.savedState });
 });
 
 app.post("/api/messages/:id/unsave", authUser, requirePrivacyUnlocked, (req, res) => {
   const message = db.messages.find((item) => item.id === req.params.id);
   const conversation = db.conversations.find((item) => item.id === message?.conversationId && item.participants.includes(req.user.id));
-  if (!message || !conversation) return res.status(404).json({ error: "Message not found." });
-  if (!Array.isArray(message.savedBy)) message.savedBy = [];
-  const beforeLen = message.savedBy.length;
-  message.savedBy = message.savedBy.filter((entry) => entry.userId !== req.user.id);
-  if (message.savedBy.length !== beforeLen) {
+  if (!message || !conversation || message.adminOnly) return res.status(404).json({ error: "Message not found." });
+  const state = ensureMessageSavedState(message);
+  if (state.saved) {
+    if (state.savedByUserId !== req.user.id) {
+      return res.status(403).json({ error: "Only the user who saved this message can unsave it." });
+    }
+    message.savedState = { saved: false, savedByUserId: null, savedByUserName: null, savedAt: null };
     saveDb();
-    io.to([conversation.id, ...conversation.participants]).emit("message:saved", { messageId: message.id, savedBy: message.savedBy });
+    io.to([conversation.id, ...conversation.participants]).emit("message:unsaved", { messageId: message.id, savedState: message.savedState });
+
+    // Immediately resume existing Delete After Viewing expiration lifecycle
+    const expired = expireAfterViewingForUser(req.user, conversation.id);
+    if (expired.length) {
+      for (const expMsg of expired) {
+        io.to([conversation.id, ...conversation.participants]).emit("message:deleted", {
+          messageId: expMsg.id,
+          conversationId: conversation.id,
+          deletedFor: expMsg.disappearedAfterViewingFor || conversation.participants
+        });
+      }
+    }
   }
-  res.json({ ok: true, savedBy: message.savedBy });
+  res.json({ ok: true, savedState: message.savedState });
 });
 
 app.post("/api/messages/:id/delete-for-me", authUser, requirePrivacyUnlocked, (req, res) => {
