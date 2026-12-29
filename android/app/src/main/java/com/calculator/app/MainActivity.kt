@@ -76,6 +76,15 @@ import androidx.webkit.WebViewFeature
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import com.google.android.material.snackbar.Snackbar
 import org.json.JSONArray
 import org.json.JSONObject
@@ -2773,7 +2782,62 @@ class MainActivity : AppCompatActivity() {
         pendingGoogleAuthFlow = flow
         pendingGoogleAuthState = stateNonce
         setWebNativeOverlayOpen(true)
-        launchBrowserGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
+
+        lifecycleScope.launch {
+            try {
+                val credentialManager = CredentialManager.create(this@MainActivity)
+                val googleIdOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(clientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+
+                val request = GetCredentialRequest.Builder()
+                    .addCredentialOption(googleIdOption)
+                    .build()
+
+                val result = credentialManager.getCredential(this@MainActivity, request)
+                val credential = result.credential
+                if (credential is CustomCredential && credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                    val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
+                    val idToken = googleIdTokenCredential.idToken
+                    if (idToken.isNotBlank()) {
+                        Log.i(TAG, "Native Credential Manager Google auth succeeded")
+                        pendingGoogleAuthViaCustomTab = false
+                        pendingGoogleAuthState = null
+                        pendingGoogleAuthFlow = null
+                        setWebNativeOverlayOpen(false)
+                        dispatchGoogleAuthResultToWebView(
+                            JSONObject().apply {
+                                put("flow", flow)
+                                put("credential", idToken)
+                            }
+                        )
+                        return@launch
+                    }
+                }
+                Log.w(TAG, "Native Credential Manager did not return ID token; falling back to browser OAuth")
+                launchBrowserGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
+            } catch (e: GetCredentialCancellationException) {
+                Log.i(TAG, "Native Google Credential Manager cancelled by user")
+                pendingGoogleAuthViaCustomTab = false
+                pendingGoogleAuthState = null
+                pendingGoogleAuthFlow = null
+                setWebNativeOverlayOpen(false)
+                dispatchGoogleAuthResultToWebView(
+                    JSONObject().apply {
+                        put("flow", flow)
+                        put("cancelled", true)
+                    }
+                )
+            } catch (e: GetCredentialException) {
+                Log.w(TAG, "Native Google Credential Manager failed (${e.message}); falling back to browser OAuth")
+                launchBrowserGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
+            } catch (e: Exception) {
+                Log.w(TAG, "Native Google Auth exception (${e.message}); falling back to browser OAuth")
+                launchBrowserGoogleAuth(clientId, flow, stateNonce, emailHint, theme)
+            }
+        }
     }
 
     private fun resolveInstalledChromePackage(uri: Uri): String? {
