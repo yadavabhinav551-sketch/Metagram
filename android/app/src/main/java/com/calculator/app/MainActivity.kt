@@ -684,6 +684,11 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.getBooleanExtra("lock_calculator", false)) {
+            intent.removeExtra("lock_calculator")
+            lockToNativeCalculator()
+            return
+        }
         if (handleGoogleAuthCallbackIntent(intent)) return
         val deepLinkUrl = extractSafeUrlFromIntent(intent) ?: return
         currentUrl = deepLinkUrl
@@ -3709,6 +3714,11 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         MetagramAppState.isForeground = true
+        if (intent != null && intent.getBooleanExtra("lock_calculator", false)) {
+            intent.removeExtra("lock_calculator")
+            lockToNativeCalculator()
+            return
+        }
         MetagramAppState.isCalculatorLocked = isCalculatorLocked
         setWebNativeOverlayOpen(false)
         webView?.onResume()
