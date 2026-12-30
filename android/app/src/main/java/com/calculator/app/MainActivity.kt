@@ -3392,6 +3392,7 @@ class MainActivity : AppCompatActivity() {
                     val targetUrl = payload.optString("url", BrowserPlusActivity.DEFAULT_HOME_URL)
                         .ifBlank { BrowserPlusActivity.DEFAULT_HOME_URL }
                     val theme = payload.optString("theme", if (isDarkThemeActive()) "dark" else "light")
+                    Log.i("METAGRAM_BROWSER_PLUS", "6. open_browser_plus command parsed, targetUrl: $targetUrl, launching BrowserPlusActivity")
                     CookieManager.getInstance().flush()
                     setWebNativeOverlayOpen(true)
                     try {
@@ -3401,7 +3402,8 @@ class MainActivity : AppCompatActivity() {
                                 putExtra(BrowserPlusActivity.EXTRA_THEME, theme)
                             }
                         )
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Log.e("METAGRAM_BROWSER_PLUS", "Failed to launch BrowserPlusActivity", e)
                         setWebNativeOverlayOpen(false)
                     }
                 }
@@ -3506,6 +3508,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun postMessage(rawJson: String?) {
             val raw = rawJson?.trim().orEmpty()
+            Log.i("METAGRAM_BROWSER_PLUS", "4. AndroidNativeBridge.postMessage received: $raw")
             if (raw.isNotEmpty()) {
                 runOnUiThread { handleAndroidNativeBridgeMessage(raw) }
             }
