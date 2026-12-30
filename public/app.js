@@ -3745,6 +3745,41 @@ function renderSectionPanel() {
     return;
   }
 
+  if (state.mainTab === "browser-plus") {
+    let savedUrl = "https://www.google.com";
+    try {
+      savedUrl = localStorage.getItem("metagramLastBrowserPlusUrl") || "https://www.google.com";
+    } catch {}
+    const shortcuts = [
+      { name: "Snapchat", subtitle: "web.snapchat.com", icon: "👻", url: "https://web.snapchat.com/" },
+      { name: "Instagram", subtitle: "instagram.com", icon: "📸", url: "https://www.instagram.com" },
+      { name: "Google", subtitle: "google.com", icon: "G", url: "https://www.google.com" },
+      { name: "YouTube", subtitle: "youtube.com", icon: "▶", url: "https://m.youtube.com" }
+    ];
+    $("sectionPanelContent").innerHTML = `
+      <section class="browser-section">
+        <div class="browser-launcher-card">
+          <form id="browserPlusUrlForm" class="browser-search-form">
+            <input id="browserPlusUrlInput" type="search" inputmode="url" placeholder="Search Google or type URL..." autocomplete="off" autocapitalize="none">
+            <button class="primary" type="submit">Go</button>
+          </form>
+          <button class="primary" type="button" data-browser-plus-url="${escapeHtml(savedUrl)}">Open Browser Plus</button>
+          <div class="browser-shortcuts-grid">
+            ${shortcuts.map((item) => `
+              <button class="browser-shortcut-btn" type="button" data-browser-plus-url="${escapeHtml(item.url)}">
+                <span class="browser-shortcut-icon">${escapeHtml(item.icon)}</span>
+                <span>
+                  <strong>${escapeHtml(item.name)}</strong>
+                  <small>${escapeHtml(item.subtitle)}</small>
+                </span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+      </section>`;
+    return;
+  }
+
   if (state.mainTab === "updates") {
     const myStatuses = state.statuses.filter((status) => status.userId === state.user.id);
     const latestOwnStatus = myStatuses[0];
@@ -3855,7 +3890,8 @@ function renderSectionPanel() {
 }
 
 async function setMainTab(tab) {
-  if (!["chats", "updates", "communities", "calls", "browser"].includes(tab)) return;
+  console.log("[METAGRAM_BROWSER_PLUS] setMainTab called with tab:", tab);
+  if (!["chats", "updates", "communities", "calls", "browser", "browser-plus"].includes(tab)) return;
   let flushTask = null;
   if (tab !== "chats" && state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
     const closingConversationId = state.activeConversation.id;
@@ -11219,6 +11255,11 @@ $("sectionPanelContent").addEventListener("click", async (event) => {
     openInAppBrowser(browserTarget.dataset.browserUrl);
     return;
   }
+  const browserPlusTarget = event.target.closest("[data-browser-plus-url]");
+  if (browserPlusTarget) {
+    openBrowserPlus(browserPlusTarget.dataset.browserPlusUrl);
+    return;
+  }
   const callHistory = event.target.closest("[data-call-conversation]");
   if (callHistory) {
     await openConversationById(callHistory.dataset.callConversation);
@@ -11229,6 +11270,11 @@ $("sectionPanelContent").addEventListener("submit", (event) => {
     event.preventDefault();
     const input = $("browserUrlInput");
     openInAppBrowser(input?.value || "https://www.google.com");
+  }
+  if (event.target?.id === "browserPlusUrlForm") {
+    event.preventDefault();
+    const input = $("browserPlusUrlInput");
+    openBrowserPlus(input?.value || "https://www.google.com");
   }
 });
 
