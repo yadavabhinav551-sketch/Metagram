@@ -326,6 +326,11 @@ class BrowserPlusActivity : AppCompatActivity() {
                     return false
                 }
 
+                if (scheme == "market") {
+                    handleMarketUri(uri)
+                    return true
+                }
+
                 if (scheme == "intent") {
                     try {
                         val parsedIntent = Intent.parseUri(urlStr, Intent.URI_INTENT_SCHEME)
@@ -339,9 +344,17 @@ class BrowserPlusActivity : AppCompatActivity() {
                             loadUrlInActiveTabInternal(fallbackUrl)
                             return true
                         }
+                        val pkg = parsedIntent.`package`
+                        if (!pkg.isNullOrBlank()) {
+                            val playStoreUrl = "https://play.google.com/store/apps/details?id=${Uri.encode(pkg)}"
+                            Log.i("METAGRAM_BROWSER_PLUS", "Intent target app uninstalled, redirecting to Play Store: $playStoreUrl")
+                            loadUrlInActiveTabInternal(playStoreUrl)
+                            return true
+                        }
                     } catch (e: Exception) {
                         Log.e("METAGRAM_BROWSER_PLUS", "Failed to parse intent scheme: $urlStr", e)
                     }
+                    return true
                 }
 
                 try {
@@ -455,6 +468,40 @@ class BrowserPlusActivity : AppCompatActivity() {
                 Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    private fun handleMarketUri(uri: Uri) {
+        val rawUrl = uri.toString()
+        Log.i("METAGRAM_BROWSER_PLUS", "Handling market URI: $rawUrl")
+        try {
+            val playStoreIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage("com.android.vending")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (packageManager.resolveActivity(playStoreIntent, 0) != null) {
+                startActivity(playStoreIntent)
+                return
+            }
+        } catch (_: Exception) {}
+
+        try {
+            val marketIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (packageManager.resolveActivity(marketIntent, 0) != null) {
+                startActivity(marketIntent)
+                return
+            }
+        } catch (_: Exception) {}
+
+        val pkg = uri.getQueryParameter("id").orEmpty()
+        val webPlayStoreUrl = if (pkg.isNotBlank()) {
+            "https://play.google.com/store/apps/details?id=${Uri.encode(pkg)}"
+        } else {
+            rawUrl.replace("market://", "https://play.google.com/store/apps/")
+        }
+        Log.i("METAGRAM_BROWSER_PLUS", "Market fallback to HTTPS Play Store URL: $webPlayStoreUrl")
+        loadUrlInActiveTabInternal(webPlayStoreUrl)
     }
 
     private fun getActiveWebView(): WebView? {
