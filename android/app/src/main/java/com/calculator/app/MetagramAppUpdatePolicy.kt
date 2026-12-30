@@ -122,15 +122,23 @@ object MetagramAppUpdatePolicy {
 
     fun canUpgradeInstalledPackageWithCert(
         installedCertSha256s: List<String>,
-        archiveCertSha256: String?
+        archiveCertSha256s: List<String>,
+        manifestCertSha256: String?
     ): Boolean {
-        val normalizedArchive = normalizeSha256Hex(archiveCertSha256)
-        if (normalizedArchive != PRODUCTION_CERT_SHA256) return false
-        val normalizedInstalled = installedCertSha256s
-            .map(::normalizeSha256Hex)
-            .filter(::isValidSha256Hex)
-        if (normalizedInstalled.isEmpty()) return true
-        return normalizedArchive in normalizedInstalled
+        val normalizedManifest = normalizeSha256Hex(manifestCertSha256)
+        val normalizedArchives = archiveCertSha256s.map(::normalizeSha256Hex).filter(::isValidSha256Hex)
+        val normalizedInstalled = installedCertSha256s.map(::normalizeSha256Hex).filter(::isValidSha256Hex)
+
+        if (normalizedArchives.isEmpty()) return false
+
+        if (normalizedManifest.isNotEmpty() && normalizedManifest !in normalizedArchives) {
+            return false
+        }
+
+        val isProductionSigned = PRODUCTION_CERT_SHA256 in normalizedArchives
+        val isInstalledSignedMatch = normalizedInstalled.isNotEmpty() && normalizedInstalled.any { it in normalizedArchives }
+
+        return isProductionSigned || isInstalledSignedMatch
     }
 
     fun isValidVersionForInstall(

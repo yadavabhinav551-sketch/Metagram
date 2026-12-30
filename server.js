@@ -148,7 +148,7 @@ function normalizeAppBuildRecord(raw) {
     || !apkFileName.toLowerCase().endsWith(".apk")
     || !isSafeArtifactSegment(tagName)
     || !apkSha256
-    || signingCertSha256 !== PRODUCTION_ANDROID_CERT_SHA256
+    || !signingCertSha256
   ) {
     return null;
   }
@@ -208,7 +208,7 @@ function normalizeActiveAppRelease(raw) {
     || versionCode <= 0
     || !versionName
     || !apkSha256
-    || signingCertSha256 !== PRODUCTION_ANDROID_CERT_SHA256
+    || !signingCertSha256
     || !isAllowedAndroidReleaseUrl(apkUrl, ".apk")
   ) {
     return null;
