@@ -2329,12 +2329,6 @@ function applyCustomTheme(tokens = {}) {
     }
   }
 }
-  if (currentTheme.link) root.style.setProperty("--wa-link", currentTheme.link);
-  if (currentTheme.danger) root.style.setProperty("--wa-danger", currentTheme.danger);
-  if (currentTheme.warning) root.style.setProperty("--wa-warning", currentTheme.warning);
-  if (currentTheme.info) root.style.setProperty("--wa-info", currentTheme.info);
-  if (currentTheme.success) root.style.setProperty("--wa-success", currentTheme.success);
-}
 
 async function refreshPublicAnimationSettings() {
   const response = await fetch("/api/app-config", { cache: "no-store" });
