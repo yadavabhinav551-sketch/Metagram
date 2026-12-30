@@ -449,6 +449,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val browserPlusLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { _ ->
+        setWebNativeOverlayOpen(false)
+    }
+
     private val inAppBrowserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -3375,6 +3381,23 @@ class MainActivity : AppCompatActivity() {
                                 putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl)
                                 putExtra(InAppBrowserActivity.EXTRA_THEME, theme)
                                 putExtra(InAppBrowserActivity.EXTRA_USER_EMAIL, resolvedEmail)
+                            }
+                        )
+                    } catch (_: Exception) {
+                        setWebNativeOverlayOpen(false)
+                    }
+                }
+                "open_browser_plus" -> {
+                    val targetUrl = payload.optString("url", BrowserPlusActivity.DEFAULT_HOME_URL)
+                        .ifBlank { BrowserPlusActivity.DEFAULT_HOME_URL }
+                    val theme = payload.optString("theme", if (isDarkThemeActive()) "dark" else "light")
+                    CookieManager.getInstance().flush()
+                    setWebNativeOverlayOpen(true)
+                    try {
+                        browserPlusLauncher.launch(
+                            Intent(this, BrowserPlusActivity::class.java).apply {
+                                putExtra(BrowserPlusActivity.EXTRA_URL, targetUrl)
+                                putExtra(BrowserPlusActivity.EXTRA_THEME, theme)
                             }
                         )
                     } catch (_: Exception) {

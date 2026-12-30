@@ -3672,12 +3672,29 @@ function openInAppBrowser(rawInput = "https://www.google.com") {
   }
 }
 
+function openBrowserPlus(rawInput = "https://www.google.com") {
+  const targetUrl = resolveBrowserTargetUrl(rawInput);
+  try {
+    localStorage.setItem("metagramLastBrowserPlusUrl", targetUrl);
+  } catch {}
+  const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  const launchedNative = notifyAndroidNativeBridge({
+    type: "open_browser_plus",
+    url: targetUrl,
+    theme
+  });
+  if (!launchedNative) {
+    window.open(targetUrl, "_blank", "noopener,noreferrer");
+  }
+}
+
 function renderSectionPanel() {
   const title = {
     updates: ["Updates", "Share a status and catch up with your friends."],
     communities: ["Communities", "Your group conversations, all in one place."],
     calls: ["Calls", "Your recent voice and video call history."],
-    browser: ["Browser", "Browse the web directly inside the app."]
+    browser: ["Browser", "Browse the web directly inside the app."],
+    "browser-plus": ["Browser Plus", "Independent multi-tab browser with shortcuts for Snapchat, Instagram, and search."]
   }[state.mainTab];
   if (!title) return;
 
@@ -3888,6 +3905,10 @@ async function setMainTab(tab) {
     if (isAndroidNativeApp()) {
       openInAppBrowser(localStorage.getItem("metagramLastBrowserUrl") || "https://www.google.com");
     }
+    return;
+  } else if (tab === "browser-plus") {
+    renderSectionPanel();
+    openBrowserPlus(localStorage.getItem("metagramLastBrowserPlusUrl") || "https://www.google.com");
     return;
   } else {
     state.conversationView = "active";
