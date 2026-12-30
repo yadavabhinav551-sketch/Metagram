@@ -269,6 +269,18 @@ class BrowserPlusActivity : AppCompatActivity() {
         updateTabUI()
     }
 
+    private fun createNewTabFromWebView(newWebView: WebView) {
+        val tabId = "tab_${System.currentTimeMillis()}"
+        val tab = TabInfo(tabId, newWebView, "New Tab", "about:blank")
+        tabs.add(tab)
+        activeTabIndex = tabs.size - 1
+
+        webViewContainer.removeAllViews()
+        webViewContainer.addView(newWebView)
+        applyUserAgent(newWebView)
+        updateTabUI()
+    }
+
     private fun configureWebSettings(settings: WebSettings) {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -280,7 +292,7 @@ class BrowserPlusActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.allowFileAccess = true
         settings.allowContentAccess = true
-        settings.setSupportMultipleWindows(false)
+        settings.setSupportMultipleWindows(true)
         settings.javaScriptCanOpenWindowsAutomatically = true
 
         CookieManager.getInstance().setAcceptCookie(true)
@@ -297,18 +309,59 @@ class BrowserPlusActivity : AppCompatActivity() {
         wv.webViewClient = object : WebViewClientCompat() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url ?: return false
+                val urlStr = uri.toString()
                 val scheme = uri.scheme?.lowercase().orEmpty()
+
+                Log.i("METAGRAM_BROWSER_PLUS", "shouldOverrideUrlLoading: $urlStr (scheme: $scheme)")
+
                 if (scheme == "https" || scheme == "http") {
-                    if (isPasskeyDomain(uri.toString())) {
-                        launchCustomTab(uri.toString())
+                    if (isPasskeyDomain(urlStr)) {
+                        launchCustomTab(urlStr)
                         return true
                     }
                     return false
                 }
+
+                if (scheme == "about" || scheme == "data" || scheme == "blob" || scheme == "javascript") {
+                    return false
+                }
+
+                if (scheme == "intent") {
+                    try {
+                        val parsedIntent = Intent.parseUri(urlStr, Intent.URI_INTENT_SCHEME)
+                        if (packageManager.resolveActivity(parsedIntent, 0) != null) {
+                            startActivity(parsedIntent)
+                            return true
+                        }
+                        val fallbackUrl = parsedIntent.getStringExtra("browser_fallback_url")
+                        if (!fallbackUrl.isNullOrBlank()) {
+                            Log.i("METAGRAM_BROWSER_PLUS", "Using intent browser_fallback_url: $fallbackUrl")
+                            loadUrlInActiveTabInternal(fallbackUrl)
+                            return true
+                        }
+                    } catch (e: Exception) {
+                        Log.e("METAGRAM_BROWSER_PLUS", "Failed to parse intent scheme: $urlStr", e)
+                    }
+                }
+
                 try {
-                    startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    val intent = Intent(Intent.ACTION_VIEW, uri)
+                    if (packageManager.resolveActivity(intent, 0) != null) {
+                        startActivity(intent)
+                    } else {
+                        Log.w("METAGRAM_BROWSER_PLUS", "No app found to handle scheme $scheme: $urlStr")
+                        if (urlStr.contains("snapchat")) {
+                            loadUrlInActiveTabInternal(SNAPCHAT_URL)
+                        } else {
+                            Toast.makeText(this@BrowserPlusActivity, "Cannot open link", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 } catch (_: Exception) {
-                    Toast.makeText(this@BrowserPlusActivity, "Cannot open link", Toast.LENGTH_SHORT).show()
+                    if (urlStr.contains("snapchat")) {
+                        loadUrlInActiveTabInternal(SNAPCHAT_URL)
+                    } else {
+                        Toast.makeText(this@BrowserPlusActivity, "Cannot open link", Toast.LENGTH_SHORT).show()
+                    }
                 }
                 return true
             }
@@ -348,6 +401,23 @@ class BrowserPlusActivity : AppCompatActivity() {
 
             override fun onPermissionRequest(request: PermissionRequest?) {
                 request?.grant(request.resources)
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                val newWebView = WebView(this@BrowserPlusActivity).apply {
+                    configureWebSettings(settings)
+                    configureWebClients(this)
+                }
+                val transport = resultMsg?.obj as? WebView.WebViewTransport
+                transport?.webView = newWebView
+                resultMsg?.sendToTarget()
+                createNewTabFromWebView(newWebView)
+                return true
             }
 
             override fun onShowFileChooser(
