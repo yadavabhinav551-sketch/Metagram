@@ -12,6 +12,7 @@ const state = {
   lastNativeGoogleCredentialAt: 0,
   signupMode: "google_and_otp",
   emailOtpEnabled: true,
+  browserPlusEnabled: true,
   secretCodeLoginEnabled: false,
   animations: { enabled: true, ambient: true, surfaces: true, accents: true, interactions: true },
   authLoginMethod: "password",
@@ -1728,8 +1729,9 @@ function connectSocket() {
   state.socket.on("app:animations", ({ animations } = {}) => {
     applyAnimationSettings(animations);
   });
-  state.socket.on("app:auth-settings", ({ emailOtpEnabled, signupMode, secretCodeLoginEnabled } = {}) => {
+  state.socket.on("app:auth-settings", ({ emailOtpEnabled, signupMode, secretCodeLoginEnabled, browserPlusEnabled } = {}) => {
     if (emailOtpEnabled !== undefined) applyEmailOtpEnabled(emailOtpEnabled);
+    if (browserPlusEnabled !== undefined) applyBrowserPlusEnabled(browserPlusEnabled);
     if (signupMode !== undefined) applySignupMode(signupMode);
     if (secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(secretCodeLoginEnabled);
   });
@@ -2172,6 +2174,7 @@ async function checkRequiredUpdate(updateNotify = null) {
     }
     if (config.signupMode !== undefined) applySignupMode(config.signupMode);
     if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
+    if (config.browserPlusEnabled !== undefined) applyBrowserPlusEnabled(config.browserPlusEnabled);
     if (config.secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(config.secretCodeLoginEnabled);
     if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
     if (config.animations !== undefined) applyAnimationSettings(config.animations);
@@ -2238,6 +2241,17 @@ function applyVelonaAiGlobalSetting(enabled) {
   window.__metagramOnAiSettings?.(isEnabled);
 }
 
+function applyBrowserPlusEnabled(enabled) {
+  state.browserPlusEnabled = enabled !== false;
+  const navItem = document.querySelector('[data-main-tab="browser-plus"]');
+  if (navItem) {
+    navItem.classList.toggle("hidden", !state.browserPlusEnabled);
+  }
+  if (!state.browserPlusEnabled && state.mainTab === "browser-plus") {
+    setMainTab("chats");
+  }
+}
+
 async function refreshPublicAnimationSettings() {
   const response = await fetch("/api/app-config", { cache: "no-store" });
   if (!response.ok) throw new Error(`Animation settings request failed (${response.status}).`);
@@ -2245,6 +2259,7 @@ async function refreshPublicAnimationSettings() {
   if (config.animations) applyAnimationSettings(config.animations);
   if (config.signupMode !== undefined) applySignupMode(config.signupMode);
   if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
+  if (config.browserPlusEnabled !== undefined) applyBrowserPlusEnabled(config.browserPlusEnabled);
   if (config.secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(config.secretCodeLoginEnabled);
   if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
 }
@@ -3673,6 +3688,10 @@ function openInAppBrowser(rawInput = "https://www.google.com") {
 }
 
 function openBrowserPlus(rawInput = "https://www.google.com") {
+  if (state.browserPlusEnabled === false) {
+    alert("Browser Plus is currently disabled by administrator.");
+    return;
+  }
   const targetUrl = resolveBrowserTargetUrl(rawInput);
   console.log("[METAGRAM_BROWSER_PLUS] 2. openBrowserPlus entered, rawInput:", rawInput, "targetUrl:", targetUrl);
   try {
@@ -3683,7 +3702,8 @@ function openBrowserPlus(rawInput = "https://www.google.com") {
   const launchedNative = notifyAndroidNativeBridge({
     type: "open_browser_plus",
     url: targetUrl,
-    theme
+    theme,
+    browserPlusEnabled: state.browserPlusEnabled !== false
   });
   console.log("[METAGRAM_BROWSER_PLUS] 3b. notifyAndroidNativeBridge result:", launchedNative);
   if (!launchedNative && !isAndroidNativeApp()) {

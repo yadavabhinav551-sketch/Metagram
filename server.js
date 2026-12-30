@@ -580,6 +580,7 @@ const defaultDb = {
     updatedAt: new Date().toISOString(),
     secretCodeLoginEnabled: false,
     emailOtpEnabled: true,
+    browserPlusEnabled: true,
     signupMode: SIGNUP_MODE_GOOGLE_AND_OTP,
     velonaAiEnabled: true,
     velonaAiUpdatedAt: null,
@@ -607,6 +608,7 @@ function normalizeDb(raw = {}) {
     ...(raw.admin || {}),
     email: raw.admin?.email || defaultDb.admin.email,
     emailOtpEnabled: raw.admin?.emailOtpEnabled !== false,
+    browserPlusEnabled: raw.admin?.browserPlusEnabled !== false,
     signupMode: [SIGNUP_MODE_GOOGLE_ONLY, SIGNUP_MODE_GOOGLE_AND_OTP].includes(raw.admin?.signupMode)
       ? raw.admin.signupMode
       : defaultDb.admin.signupMode,
@@ -2436,6 +2438,7 @@ app.get("/api/app-config", (_req, res) => {
   res.json({
     googleClientId: GOOGLE_CLIENT_ID,
     emailOtpEnabled: db.admin.emailOtpEnabled !== false,
+    browserPlusEnabled: db.admin.browserPlusEnabled !== false,
     signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
     velonaAiEnabled: isVelonaAiGloballyEnabled(),
     animations: normalizeAnimationSettings(db.admin.animations),
@@ -5732,6 +5735,7 @@ app.get("/api/admin/overview", authAdmin, (_req, res) => {
     settings: {
       secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
+      browserPlusEnabled: db.admin.browserPlusEnabled !== false,
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
       callRingTimeoutSeconds: Number(db.admin.callRingTimeoutSeconds || 30),
       velonaAiEnabled: isVelonaAiGloballyEnabled(),
@@ -6162,6 +6166,9 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
   if (typeof req.body.emailOtpEnabled === "boolean") {
     db.admin.emailOtpEnabled = req.body.emailOtpEnabled;
   }
+  if (typeof req.body.browserPlusEnabled === "boolean") {
+    db.admin.browserPlusEnabled = req.body.browserPlusEnabled;
+  }
   const velonaAiChanged = typeof req.body.velonaAiEnabled === "boolean";
   if (req.body.velonaAiEnabled !== undefined && typeof req.body.velonaAiEnabled !== "boolean") {
     return res.status(400).json({ error: "Velona AI setting must be true or false." });
@@ -6221,10 +6228,11 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
   if (req.body.animations !== undefined) {
     io.emit("app:animations", { animations });
   }
-  if (typeof req.body.emailOtpEnabled === "boolean" || req.body.signupMode !== undefined || typeof req.body.secretCodeLoginEnabled === "boolean") {
+  if (typeof req.body.browserPlusEnabled === "boolean" || typeof req.body.emailOtpEnabled === "boolean" || req.body.signupMode !== undefined || typeof req.body.secretCodeLoginEnabled === "boolean") {
     io.emit("app:auth-settings", {
       secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
+      browserPlusEnabled: db.admin.browserPlusEnabled !== false,
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode
     });
   }
@@ -6239,6 +6247,7 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
     settings: {
       secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
+      browserPlusEnabled: db.admin.browserPlusEnabled !== false,
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
       velonaAiEnabled: isVelonaAiGloballyEnabled(),
       velonaAiUpdatedAt: db.admin.velonaAiUpdatedAt || null,
