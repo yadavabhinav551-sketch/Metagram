@@ -109,6 +109,8 @@ class InAppBrowserActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var browserMenuPopup: PopupWindow? = null
+    private lateinit var outerFrameLayout: FrameLayout
+    private lateinit var floatingHButton: MetagramFloatingHButton
 
     private var darkMode = false
     private var desktopMode = false
@@ -161,6 +163,8 @@ class InAppBrowserActivity : AppCompatActivity() {
         configureWebView()
         applyThemeColors()
         setupBackNavigation()
+        floatingHButton = MetagramFloatingHButton(this, outerFrameLayout, "pref_h_btn_in_app")
+        floatingHButton.attach()
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
@@ -196,6 +200,13 @@ class InAppBrowserActivity : AppCompatActivity() {
     }
 
     private fun buildUi() {
+        outerFrameLayout = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
@@ -494,9 +505,10 @@ class InAppBrowserActivity : AppCompatActivity() {
         rootContainer.addView(quickBarContainer)
         rootContainer.addView(webViewContainer)
 
-        setContentView(rootContainer)
+        outerFrameLayout.addView(rootContainer)
+        setContentView(outerFrameLayout)
 
-        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(outerFrameLayout) { view, insets ->
             val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val bottom = maxOf(systemBars.bottom, ime.bottom)

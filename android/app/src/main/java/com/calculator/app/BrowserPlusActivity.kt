@@ -80,6 +80,7 @@ class BrowserPlusActivity : AppCompatActivity() {
     private lateinit var closeButton: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var quickLinksRow: LinearLayout
+    private lateinit var floatingHButton: MetagramFloatingHButton
 
     private var desktopMode = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -218,6 +219,9 @@ class BrowserPlusActivity : AppCompatActivity() {
 
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.isAppearanceLightStatusBars = !dark
+
+        floatingHButton = MetagramFloatingHButton(this, rootContainer, "pref_h_btn_browser_plus")
+        floatingHButton.attach()
     }
 
     private fun createActionButton(textStr: String, colorVal: Int, onClick: () -> Unit): TextView {
