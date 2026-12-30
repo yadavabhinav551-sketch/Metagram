@@ -2276,23 +2276,59 @@ const DEFAULT_THEME_TOKENS = Object.freeze({
   info: "#53bdeb"
 });
 
+const THEME_CSS_VAR_MAP = Object.freeze({
+  primary: "--wa-emerald",
+  primaryHover: "--wa-emerald-hover",
+  bg: "--wa-bg",
+  surface: "--wa-surface",
+  card: "--wa-card",
+  cardHover: "--wa-card-hover",
+  textPrimary: "--wa-text-primary",
+  textMuted: "--wa-text-muted",
+  textFaint: "--wa-text-faint",
+  bubbleOut: "--wa-bubble-out",
+  bubbleIn: "--wa-bubble-in",
+  line: "--wa-line",
+  link: "--wa-link",
+  danger: "--wa-danger",
+  warning: "--wa-warning",
+  info: "--wa-info",
+  success: "--wa-success"
+});
+
+function isValidHexColor(color) {
+  return typeof color === "string" && /^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$/.test(color.trim());
+}
+
+function isDefaultThemeTokens(tokens = {}) {
+  if (!tokens || Object.keys(tokens).length === 0) return true;
+  for (const [key, defaultVal] of Object.entries(DEFAULT_THEME_TOKENS)) {
+    if (tokens[key] && tokens[key].toLowerCase() !== defaultVal.toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function applyCustomTheme(tokens = {}) {
   const root = document.documentElement;
   if (!root) return;
-  const currentTheme = { ...DEFAULT_THEME_TOKENS, ...tokens };
 
-  if (currentTheme.primary) root.style.setProperty("--wa-emerald", currentTheme.primary);
-  if (currentTheme.primaryHover) root.style.setProperty("--wa-emerald-hover", currentTheme.primaryHover);
-  if (currentTheme.bg) root.style.setProperty("--wa-bg", currentTheme.bg);
-  if (currentTheme.surface) root.style.setProperty("--wa-surface", currentTheme.surface);
-  if (currentTheme.card) root.style.setProperty("--wa-card", currentTheme.card);
-  if (currentTheme.cardHover) root.style.setProperty("--wa-card-hover", currentTheme.cardHover);
-  if (currentTheme.textPrimary) root.style.setProperty("--wa-text-primary", currentTheme.textPrimary);
-  if (currentTheme.textMuted) root.style.setProperty("--wa-text-muted", currentTheme.textMuted);
-  if (currentTheme.textFaint) root.style.setProperty("--wa-text-faint", currentTheme.textFaint);
-  if (currentTheme.bubbleOut) root.style.setProperty("--wa-bubble-out", currentTheme.bubbleOut);
-  if (currentTheme.bubbleIn) root.style.setProperty("--wa-bubble-in", currentTheme.bubbleIn);
-  if (currentTheme.line) root.style.setProperty("--wa-line", currentTheme.line);
+  if (isDefaultThemeTokens(tokens)) {
+    for (const cssVar of Object.values(THEME_CSS_VAR_MAP)) {
+      root.style.removeProperty(cssVar);
+    }
+    return;
+  }
+
+  for (const [key, cssVar] of Object.entries(THEME_CSS_VAR_MAP)) {
+    if (tokens[key] && isValidHexColor(tokens[key])) {
+      root.style.setProperty(cssVar, tokens[key]);
+    } else {
+      root.style.removeProperty(cssVar);
+    }
+  }
+}
   if (currentTheme.link) root.style.setProperty("--wa-link", currentTheme.link);
   if (currentTheme.danger) root.style.setProperty("--wa-danger", currentTheme.danger);
   if (currentTheme.warning) root.style.setProperty("--wa-warning", currentTheme.warning);
