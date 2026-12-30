@@ -3674,16 +3674,19 @@ function openInAppBrowser(rawInput = "https://www.google.com") {
 
 function openBrowserPlus(rawInput = "https://www.google.com") {
   const targetUrl = resolveBrowserTargetUrl(rawInput);
+  console.log("[METAGRAM_BROWSER_PLUS] 2. openBrowserPlus entered, rawInput:", rawInput, "targetUrl:", targetUrl);
   try {
     localStorage.setItem("metagramLastBrowserPlusUrl", targetUrl);
   } catch {}
   const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  console.log("[METAGRAM_BROWSER_PLUS] 3. window.AndroidNative available:", Boolean(window.AndroidNative));
   const launchedNative = notifyAndroidNativeBridge({
     type: "open_browser_plus",
     url: targetUrl,
     theme
   });
-  if (!launchedNative) {
+  console.log("[METAGRAM_BROWSER_PLUS] 3b. notifyAndroidNativeBridge result:", launchedNative);
+  if (!launchedNative && !isAndroidNativeApp()) {
     window.open(targetUrl, "_blank", "noopener,noreferrer");
   }
 }

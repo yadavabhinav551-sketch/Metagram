@@ -106,6 +106,7 @@ class BrowserPlusActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val initialUrl = intent.getStringExtra(EXTRA_URL)?.ifBlank { DEFAULT_HOME_URL } ?: DEFAULT_HOME_URL
+        Log.i("METAGRAM_BROWSER_PLUS", "7. BrowserPlusActivity onCreate entered with initialUrl: $initialUrl")
         setupUI()
         setupBackNavigation()
         createNewTab(initialUrl)
@@ -277,7 +278,7 @@ class BrowserPlusActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.allowFileAccess = true
         settings.allowContentAccess = true
-        settings.setSupportMultipleWindows(true)
+        settings.setSupportMultipleWindows(false)
         settings.javaScriptCanOpenWindowsAutomatically = true
 
         CookieManager.getInstance().setAcceptCookie(true)
@@ -306,6 +307,7 @@ class BrowserPlusActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                Log.i("METAGRAM_BROWSER_PLUS", "9. onPageStarted: $url")
                 progressBar.visibility = View.VISIBLE
                 progressBar.progress = 20
                 if (!url.isNullOrBlank()) {
@@ -316,6 +318,7 @@ class BrowserPlusActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                Log.i("METAGRAM_BROWSER_PLUS", "9b. onPageFinished: $url")
                 progressBar.visibility = View.GONE
                 if (!url.isNullOrBlank()) {
                     urlInput.setText(url)
