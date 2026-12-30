@@ -2531,7 +2531,8 @@ input:focus, select:focus {
   left: 0;
   z-index: 12;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   min-height: 68px;
   padding: 6px 2px max(6px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--wa-line);
@@ -4230,15 +4231,24 @@ body.image-viewer-open {
   position: relative;
 }
 
-.wa-composer input[type="text"], .wa-composer #messageInput {
+.wa-composer textarea#messageInput,
+.wa-composer input[type="text"],
+.wa-composer #messageInput {
   flex: 1 1 0%;
   min-width: 0;
   width: 0;
   padding: 10px 16px;
-  border-radius: var(--radius-full);
+  border-radius: var(--radius-lg, 18px);
   background: var(--wa-card);
   border: 1px solid transparent;
   font-size: 15px;
+  line-height: 1.4;
+  resize: none;
+  min-height: 42px;
+  max-height: 140px;
+  overflow-y: auto;
+  unicode-bidi: plaintext;
+  text-align: left;
 }
 
 .wa-composer-btn {
@@ -5154,7 +5164,8 @@ body.image-viewer-open {
     left: 0;
     z-index: 50;
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     min-height: 70px;
     padding-right: max(4px, env(safe-area-inset-right));
     padding-bottom: max(8px, env(safe-area-inset-bottom));

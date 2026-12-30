@@ -10956,11 +10956,27 @@ $("declineCallBtn").addEventListener("click", () => {
   endCall(false, "declined");
 });
 $("endCallBtn").addEventListener("click", () => endCall(true));
+function adjustMessageInputHeight() {
+  const input = $("messageInput");
+  if (!input || input.tagName !== "TEXTAREA") return;
+  input.style.height = "auto";
+  const newHeight = Math.min(Math.max(input.scrollHeight, 42), 140);
+  input.style.height = `${newHeight}px`;
+}
+
 $("messageInput").addEventListener("input", () => {
+  adjustMessageInputHeight();
   if (state.activeConversation?.id) {
     saveMessageDraft(state.activeConversation.id, $("messageInput").value);
   }
   if (state.activeConversation && state.socket?.connected) state.socket.emit("typing", { conversationId: state.activeConversation.id, typing: true });
+});
+
+$("messageInput").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    $("messageForm")?.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+  }
 });
 
 $("loginForm").addEventListener("submit", async (event) => {
