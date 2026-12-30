@@ -26,7 +26,10 @@ import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Base64
+import android.util.Log
 import android.util.TypedValue
+import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsIntent
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -648,16 +651,22 @@ class InAppBrowserActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClientCompat() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url ?: return false
+                val urlStr = uri.toString()
                 val scheme = uri.scheme?.lowercase().orEmpty()
-                if (scheme == "https") {
-                    applyUserAgentForUrl(uri.toString())
+
+                if (scheme == "https" || scheme == "http") {
+                    if (isPasskeyDomain(urlStr)) {
+                        launchCustomTab(urlStr)
+                        return true
+                    }
+                    if (scheme == "http") {
+                        val upgraded = uri.buildUpon().scheme("https").build().toString()
+                        applyUserAgentForUrl(upgraded)
+                        view.loadUrl(upgraded)
+                        return true
+                    }
+                    applyUserAgentForUrl(urlStr)
                     return false
-                }
-                if (scheme == "http") {
-                    val upgraded = uri.buildUpon().scheme("https").build().toString()
-                    applyUserAgentForUrl(upgraded)
-                    view.loadUrl(upgraded)
-                    return true
                 }
                 if (scheme == "intent") {
                     val fallbackUrl = runCatching {
@@ -863,6 +872,28 @@ class InAppBrowserActivity : AppCompatActivity() {
         }
     }
 
+    private fun isPasskeyDomain(url: String): Boolean {
+        val host = Uri.parse(url).host?.lowercase().orEmpty()
+        return host == "instagram.com" || host.endsWith(".instagram.com")
+    }
+
+    private fun launchCustomTab(url: String) {
+        try {
+            val toolbarColor = if (darkMode) Color.parseColor("#111B21") else Color.parseColor("#FFFFFF")
+            val params = CustomTabColorSchemeParams.Builder()
+                .setToolbarColor(toolbarColor)
+                .build()
+            val customTabsIntent = CustomTabsIntent.Builder()
+                .setDefaultColorSchemeParams(params)
+                .setShowTitle(true)
+                .setUrlBarHidingEnabled(false)
+                .build()
+            customTabsIntent.launchUrl(this, Uri.parse(url))
+        } catch (e: Exception) {
+            Log.e("METAGRAM_IN_APP_BROWSER", "Failed to launch Custom Tab for $url", e)
+        }
+    }
+
     private fun submitAddressBar() {
         val target = resolveAddressInput(urlInput.text?.toString().orEmpty())
         urlInput.clearFocus()
@@ -886,6 +917,10 @@ class InAppBrowserActivity : AppCompatActivity() {
             verifiedEmail,
             hasGoogleSessionCookie()
         )
+        if (isPasskeyDomain(normalized)) {
+            launchCustomTab(normalized)
+            return
+        }
         currentPageUrl = normalized
         applyUserAgentForUrl(normalized)
         syncOmniboxDisplayText()
