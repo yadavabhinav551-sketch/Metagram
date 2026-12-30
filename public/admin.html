@@ -280,6 +280,64 @@
                   <p id="browserPlusStatusText" class="settings-note" role="status">Browser Plus: ENABLED</p>
                 </section>
 
+                <section class="panel settings-card theme-customizer-card">
+                  <div class="section-heading"><div><h3>Appearance & Theme → Custom Colors</h3><p>Customize Metagram UI colors across all categories or reset to default.</p></div></div>
+
+                  <div class="theme-token-grid">
+                    <div class="theme-token-group">
+                      <h4>Primary Theme</h4>
+                      <div class="token-field"><label for="token-primary">Primary color</label><div class="color-picker-wrap"><input type="color" id="token-primary" data-theme-token="primary" aria-label="Primary color picker"><input type="text" data-theme-hex="primary" placeholder="#00a884" maxlength="7" aria-label="Primary color HEX code"></div></div>
+                      <div class="token-field"><label for="token-primaryHover">Primary hover</label><div class="color-picker-wrap"><input type="color" id="token-primaryHover" data-theme-token="primaryHover" aria-label="Primary hover color picker"><input type="text" data-theme-hex="primaryHover" placeholder="#008f6e" maxlength="7" aria-label="Primary hover color HEX code"></div></div>
+                    </div>
+
+                    <div class="theme-token-group">
+                      <h4>Backgrounds</h4>
+                      <div class="token-field"><label for="token-bg">Main background</label><div class="color-picker-wrap"><input type="color" id="token-bg" data-theme-token="bg" aria-label="Main background color picker"><input type="text" data-theme-hex="bg" placeholder="#0b141a" maxlength="7" aria-label="Main background color HEX code"></div></div>
+                      <div class="token-field"><label for="token-surface">Surface / Topbar</label><div class="color-picker-wrap"><input type="color" id="token-surface" data-theme-token="surface" aria-label="Surface color picker"><input type="text" data-theme-hex="surface" placeholder="#111b21" maxlength="7" aria-label="Surface color HEX code"></div></div>
+                      <div class="token-field"><label for="token-card">Card background</label><div class="color-picker-wrap"><input type="color" id="token-card" data-theme-token="card" aria-label="Card background color picker"><input type="text" data-theme-hex="card" placeholder="#202c33" maxlength="7" aria-label="Card background color HEX code"></div></div>
+                      <div class="token-field"><label for="token-cardHover">Card hover</label><div class="color-picker-wrap"><input type="color" id="token-cardHover" data-theme-token="cardHover" aria-label="Card hover color picker"><input type="text" data-theme-hex="cardHover" placeholder="#2a3942" maxlength="7" aria-label="Card hover color HEX code"></div></div>
+                    </div>
+
+                    <div class="theme-token-group">
+                      <h4>Text & Links</h4>
+                      <div class="token-field"><label for="token-textPrimary">Primary text</label><div class="color-picker-wrap"><input type="color" id="token-textPrimary" data-theme-token="textPrimary" aria-label="Primary text color picker"><input type="text" data-theme-hex="textPrimary" placeholder="#e9edef" maxlength="7" aria-label="Primary text color HEX code"></div></div>
+                      <div class="token-field"><label for="token-textMuted">Secondary / Muted</label><div class="color-picker-wrap"><input type="color" id="token-textMuted" data-theme-token="textMuted" aria-label="Muted text color picker"><input type="text" data-theme-hex="textMuted" placeholder="#8696a0" maxlength="7" aria-label="Muted text color HEX code"></div></div>
+                      <div class="token-field"><label for="token-textFaint">Faint / Timestamps</label><div class="color-picker-wrap"><input type="color" id="token-textFaint" data-theme-token="textFaint" aria-label="Faint text color picker"><input type="text" data-theme-hex="textFaint" placeholder="#667781" maxlength="7" aria-label="Faint text color HEX code"></div></div>
+                      <div class="token-field"><label for="token-link">Link color</label><div class="color-picker-wrap"><input type="color" id="token-link" data-theme-token="link" aria-label="Link color picker"><input type="text" data-theme-hex="link" placeholder="#53bdeb" maxlength="7" aria-label="Link color HEX code"></div></div>
+                    </div>
+
+                    <div class="theme-token-group">
+                      <h4>Chat & UI Elements</h4>
+                      <div class="token-field"><label for="token-bubbleOut">Outgoing bubble</label><div class="color-picker-wrap"><input type="color" id="token-bubbleOut" data-theme-token="bubbleOut" aria-label="Outgoing bubble color picker"><input type="text" data-theme-hex="bubbleOut" placeholder="#005c4b" maxlength="7" aria-label="Outgoing bubble color HEX code"></div></div>
+                      <div class="token-field"><label for="token-bubbleIn">Incoming bubble</label><div class="color-picker-wrap"><input type="color" id="token-bubbleIn" data-theme-token="bubbleIn" aria-label="Incoming bubble color picker"><input type="text" data-theme-hex="bubbleIn" placeholder="#202c33" maxlength="7" aria-label="Incoming bubble color HEX code"></div></div>
+                      <div class="token-field"><label for="token-line">Borders & dividers</label><div class="color-picker-wrap"><input type="color" id="token-line" data-theme-token="line" aria-label="Borders color picker"><input type="text" data-theme-hex="line" placeholder="#222d34" maxlength="7" aria-label="Borders color HEX code"></div></div>
+                    </div>
+
+                    <div class="theme-token-group">
+                      <h4>Status Colors</h4>
+                      <div class="token-field"><label for="token-success">Success</label><div class="color-picker-wrap"><input type="color" id="token-success" data-theme-token="success" aria-label="Success status color picker"><input type="text" data-theme-hex="success" placeholder="#00a884" maxlength="7" aria-label="Success status color HEX code"></div></div>
+                      <div class="token-field"><label for="token-warning">Warning</label><div class="color-picker-wrap"><input type="color" id="token-warning" data-theme-token="warning" aria-label="Warning status color picker"><input type="text" data-theme-hex="warning" placeholder="#ffd279" maxlength="7" aria-label="Warning status color HEX code"></div></div>
+                      <div class="token-field"><label for="token-danger">Error / Danger</label><div class="color-picker-wrap"><input type="color" id="token-danger" data-theme-token="danger" aria-label="Danger status color picker"><input type="text" data-theme-hex="danger" placeholder="#ea4335" maxlength="7" aria-label="Danger status color HEX code"></div></div>
+                      <div class="token-field"><label for="token-info">Information</label><div class="color-picker-wrap"><input type="color" id="token-info" data-theme-token="info" aria-label="Info status color picker"><input type="text" data-theme-hex="info" placeholder="#53bdeb" maxlength="7" aria-label="Info status color HEX code"></div></div>
+                    </div>
+                  </div>
+
+                  <div class="theme-preview-card" id="themePreviewCard">
+                    <span class="preview-title">Live Theme Preview</span>
+                    <div class="preview-sample-box">
+                      <div class="preview-sample-bubble outgoing">Hello, this is outgoing sample message!</div>
+                      <div class="preview-sample-bubble incoming">Hi! This is incoming sample message.</div>
+                      <button class="preview-sample-btn" type="button">Primary Button</button>
+                    </div>
+                  </div>
+
+                  <div class="theme-actions">
+                    <button id="saveThemeBtn" class="primary" type="button">Save Theme Changes</button>
+                    <button id="resetThemeBtn" class="danger" type="button">Reset to Default</button>
+                  </div>
+                  <p id="themeStatusText" class="settings-note" role="status"></p>
+                </section>
+
                 <section class="panel settings-card">
                   <div class="section-heading"><div><h3>Email delivery</h3><p>Send a test message using the SMTP settings on your server.</p></div></div>
                   <button id="testSmtpDeliveryBtn" type="button">Test SMTP delivery</button>

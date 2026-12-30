@@ -562,6 +562,41 @@ let googleSigningKeys = null;
 let googleSigningKeysExpiresAt = 0;
 let hasPersistedAdminState = false;
 
+const DEFAULT_THEME_TOKENS = Object.freeze({
+  primary: "#00a884",
+  primaryHover: "#008f6e",
+  bg: "#0b141a",
+  surface: "#111b21",
+  card: "#202c33",
+  cardHover: "#2a3942",
+  textPrimary: "#e9edef",
+  textMuted: "#8696a0",
+  textFaint: "#667781",
+  bubbleOut: "#005c4b",
+  bubbleIn: "#202c33",
+  line: "#222d34",
+  link: "#53bdeb",
+  success: "#00a884",
+  warning: "#ffd279",
+  danger: "#ea4335",
+  info: "#53bdeb"
+});
+
+function isValidHexColor(color) {
+  return typeof color === "string" && /^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$/.test(color.trim());
+}
+
+function normalizeThemeTokens(rawTheme = {}) {
+  const result = { ...DEFAULT_THEME_TOKENS };
+  if (!rawTheme || typeof rawTheme !== "object") return result;
+  for (const [key, defaultVal] of Object.entries(DEFAULT_THEME_TOKENS)) {
+    if (rawTheme[key] && isValidHexColor(rawTheme[key])) {
+      result[key] = rawTheme[key].trim().toLowerCase();
+    }
+  }
+  return result;
+}
+
 const defaultDb = {
   users: [],
   messages: [],
@@ -581,6 +616,7 @@ const defaultDb = {
     secretCodeLoginEnabled: false,
     emailOtpEnabled: true,
     browserPlusEnabled: true,
+    theme: { ...DEFAULT_THEME_TOKENS },
     signupMode: SIGNUP_MODE_GOOGLE_AND_OTP,
     velonaAiEnabled: true,
     velonaAiUpdatedAt: null,
@@ -609,6 +645,7 @@ function normalizeDb(raw = {}) {
     email: raw.admin?.email || defaultDb.admin.email,
     emailOtpEnabled: raw.admin?.emailOtpEnabled !== false,
     browserPlusEnabled: raw.admin?.browserPlusEnabled !== false,
+    theme: normalizeThemeTokens(raw.admin?.theme),
     signupMode: [SIGNUP_MODE_GOOGLE_ONLY, SIGNUP_MODE_GOOGLE_AND_OTP].includes(raw.admin?.signupMode)
       ? raw.admin.signupMode
       : defaultDb.admin.signupMode,
@@ -2439,6 +2476,7 @@ app.get("/api/app-config", (_req, res) => {
     googleClientId: GOOGLE_CLIENT_ID,
     emailOtpEnabled: db.admin.emailOtpEnabled !== false,
     browserPlusEnabled: db.admin.browserPlusEnabled !== false,
+    theme: normalizeThemeTokens(db.admin.theme),
     signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
     velonaAiEnabled: isVelonaAiGloballyEnabled(),
     animations: normalizeAnimationSettings(db.admin.animations),
@@ -5736,6 +5774,7 @@ app.get("/api/admin/overview", authAdmin, (_req, res) => {
       secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
       browserPlusEnabled: db.admin.browserPlusEnabled !== false,
+      theme: normalizeThemeTokens(db.admin.theme),
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
       callRingTimeoutSeconds: Number(db.admin.callRingTimeoutSeconds || 30),
       velonaAiEnabled: isVelonaAiGloballyEnabled(),
@@ -6169,6 +6208,12 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
   if (typeof req.body.browserPlusEnabled === "boolean") {
     db.admin.browserPlusEnabled = req.body.browserPlusEnabled;
   }
+  if (req.body.theme !== undefined && typeof req.body.theme === "object") {
+    db.admin.theme = normalizeThemeTokens({
+      ...db.admin.theme,
+      ...req.body.theme
+    });
+  }
   const velonaAiChanged = typeof req.body.velonaAiEnabled === "boolean";
   if (req.body.velonaAiEnabled !== undefined && typeof req.body.velonaAiEnabled !== "boolean") {
     return res.status(400).json({ error: "Velona AI setting must be true or false." });
@@ -6208,6 +6253,10 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
   saveDb();
   const updateNotify = db.admin.updateNotify || defaultDb.admin.updateNotify;
   const animations = normalizeAnimationSettings(db.admin.animations);
+  const theme = normalizeThemeTokens(db.admin.theme);
+  if (req.body.theme !== undefined) {
+    io.emit("app:theme", { theme });
+  }
   if (req.body.callRingTimeoutSeconds !== undefined) {
     const timeout = Number(req.body.callRingTimeoutSeconds);
     if (!Number.isInteger(timeout) || timeout < 10 || timeout > 120) {
@@ -6248,6 +6297,7 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
       secretCodeLoginEnabled: Boolean(db.admin.secretCodeLoginEnabled),
       emailOtpEnabled: db.admin.emailOtpEnabled !== false,
       browserPlusEnabled: db.admin.browserPlusEnabled !== false,
+      theme,
       signupMode: db.admin.signupMode || defaultDb.admin.signupMode,
       velonaAiEnabled: isVelonaAiGloballyEnabled(),
       velonaAiUpdatedAt: db.admin.velonaAiUpdatedAt || null,
@@ -6261,6 +6311,15 @@ app.patch("/api/admin/settings", authAdmin, (req, res) => {
       }
     }
   });
+});
+
+app.post("/api/admin/theme/reset", authAdmin, (_req, res) => {
+  db.admin.theme = { ...DEFAULT_THEME_TOKENS };
+  db.admin.updatedAt = new Date().toISOString();
+  saveDb();
+  const theme = normalizeThemeTokens(db.admin.theme);
+  io.emit("app:theme", { theme });
+  res.json({ ok: true, theme });
 });
 
 function buildAdminAppUpdatesResponse() {

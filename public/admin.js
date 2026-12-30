@@ -435,6 +435,7 @@ function renderSettings() {
   $("updateNotifyMessage").value = updateNotify.message || "Please update the app to continue.";
   const updatedAt = updateNotify.updatedAt ? new Date(updateNotify.updatedAt).toLocaleString() : "not sent yet";
   $("updateNotifyStatus").textContent = `Version ${updateNotify.version || 1} · ${updatedAt}`;
+  renderThemeCustomizer();
 }
 
 function renderAdminCredentials() {
@@ -1648,6 +1649,112 @@ $("browserPlusToggle")?.addEventListener("change", async (event) => {
   } catch (error) {
     event.target.checked = !enabled;
     $("settingsMessage").textContent = error.message;
+  }
+});
+
+const DEFAULT_THEME_TOKENS = Object.freeze({
+  primary: "#00a884",
+  primaryHover: "#008f6e",
+  bg: "#0b141a",
+  surface: "#111b21",
+  card: "#202c33",
+  cardHover: "#2a3942",
+  textPrimary: "#e9edef",
+  textMuted: "#8696a0",
+  textFaint: "#667781",
+  bubbleOut: "#005c4b",
+  bubbleIn: "#202c33",
+  line: "#222d34",
+  link: "#53bdeb",
+  success: "#00a884",
+  warning: "#ffd279",
+  danger: "#ea4335",
+  info: "#53bdeb"
+});
+
+function renderThemeCustomizer() {
+  const currentTheme = { ...DEFAULT_THEME_TOKENS, ...(adminState.settings?.theme || {}) };
+  document.querySelectorAll("[data-theme-token]").forEach((picker) => {
+    const token = picker.dataset.themeToken;
+    const hexInput = document.querySelector(`[data-theme-hex="${token}"]`);
+    const val = currentTheme[token] || DEFAULT_THEME_TOKENS[token] || "#00a884";
+    picker.value = val;
+    if (hexInput) hexInput.value = val;
+  });
+  updateThemePreview(currentTheme);
+}
+
+function updateThemePreview(tokens = {}) {
+  const card = $("themePreviewCard");
+  if (!card) return;
+  const currentTheme = { ...DEFAULT_THEME_TOKENS, ...(adminState.settings?.theme || {}), ...tokens };
+  if (currentTheme.bg) card.style.setProperty("--wa-bg", currentTheme.bg);
+  if (currentTheme.surface) card.style.setProperty("--wa-surface", currentTheme.surface);
+  if (currentTheme.card) card.style.setProperty("--wa-card", currentTheme.card);
+  if (currentTheme.primary) card.style.setProperty("--wa-emerald", currentTheme.primary);
+  if (currentTheme.bubbleOut) card.style.setProperty("--wa-bubble-out", currentTheme.bubbleOut);
+  if (currentTheme.bubbleIn) card.style.setProperty("--wa-bubble-in", currentTheme.bubbleIn);
+  if (currentTheme.textPrimary) card.style.setProperty("--wa-text-primary", currentTheme.textPrimary);
+}
+
+document.addEventListener("input", (event) => {
+  const picker = event.target.closest("[data-theme-token]");
+  if (picker) {
+    const token = picker.dataset.themeToken;
+    const hexInput = document.querySelector(`[data-theme-hex="${token}"]`);
+    if (hexInput) hexInput.value = picker.value;
+    updateThemePreview({ [token]: picker.value });
+    return;
+  }
+  const hexInput = event.target.closest("[data-theme-hex]");
+  if (hexInput) {
+    const token = hexInput.dataset.themeHex;
+    const pickerInput = document.querySelector(`[data-theme-token="${token}"]`);
+    const val = hexInput.value.trim();
+    if (/^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$/.test(val)) {
+      if (pickerInput) pickerInput.value = val;
+      updateThemePreview({ [token]: val });
+    }
+  }
+});
+
+$("saveThemeBtn")?.addEventListener("click", async () => {
+  const themePayload = {};
+  document.querySelectorAll("[data-theme-token]").forEach((input) => {
+    const token = input.dataset.themeToken;
+    const hexInput = document.querySelector(`[data-theme-hex="${token}"]`);
+    const val = (hexInput?.value || input.value).trim();
+    if (/^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$/.test(val)) {
+      themePayload[token] = val;
+    }
+  });
+
+  if ($("themeStatusText")) $("themeStatusText").textContent = "Saving theme changes...";
+  try {
+    const { settings } = await adminApi("/api/admin/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ theme: themePayload })
+    });
+    adminState.settings = settings;
+    renderSettings();
+    if ($("themeStatusText")) $("themeStatusText").textContent = "Custom theme saved and synchronized globally!";
+  } catch (error) {
+    if ($("themeStatusText")) $("themeStatusText").textContent = error.message;
+  }
+});
+
+$("resetThemeBtn")?.addEventListener("click", async () => {
+  if (!confirm("Are you sure you want to reset all UI colors to original Metagram defaults?")) return;
+  if ($("themeStatusText")) $("themeStatusText").textContent = "Resetting theme to original defaults...";
+  try {
+    const { theme } = await adminApi("/api/admin/theme/reset", {
+      method: "POST"
+    });
+    if (adminState.settings) adminState.settings.theme = theme;
+    renderSettings();
+    if ($("themeStatusText")) $("themeStatusText").textContent = "Theme reset to original Metagram defaults!";
+  } catch (error) {
+    if ($("themeStatusText")) $("themeStatusText").textContent = error.message;
   }
 });
 

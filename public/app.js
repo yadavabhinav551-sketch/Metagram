@@ -1729,6 +1729,9 @@ function connectSocket() {
   state.socket.on("app:animations", ({ animations } = {}) => {
     applyAnimationSettings(animations);
   });
+  state.socket.on("app:theme", ({ theme } = {}) => {
+    if (theme) applyCustomTheme(theme);
+  });
   state.socket.on("app:auth-settings", ({ emailOtpEnabled, signupMode, secretCodeLoginEnabled, browserPlusEnabled } = {}) => {
     if (emailOtpEnabled !== undefined) applyEmailOtpEnabled(emailOtpEnabled);
     if (browserPlusEnabled !== undefined) applyBrowserPlusEnabled(browserPlusEnabled);
@@ -2178,6 +2181,7 @@ async function checkRequiredUpdate(updateNotify = null) {
     if (config.secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(config.secretCodeLoginEnabled);
     if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
     if (config.animations !== undefined) applyAnimationSettings(config.animations);
+    if (config.theme) applyCustomTheme(config.theme);
     if (Array.isArray(config.iceServers) && config.iceServers.length) {
       state.iceServers = config.iceServers;
     }
@@ -2252,11 +2256,56 @@ function applyBrowserPlusEnabled(enabled) {
   }
 }
 
+const DEFAULT_THEME_TOKENS = Object.freeze({
+  primary: "#00a884",
+  primaryHover: "#008f6e",
+  bg: "#0b141a",
+  surface: "#111b21",
+  card: "#202c33",
+  cardHover: "#2a3942",
+  textPrimary: "#e9edef",
+  textMuted: "#8696a0",
+  textFaint: "#667781",
+  bubbleOut: "#005c4b",
+  bubbleIn: "#202c33",
+  line: "#222d34",
+  link: "#53bdeb",
+  success: "#00a884",
+  warning: "#ffd279",
+  danger: "#ea4335",
+  info: "#53bdeb"
+});
+
+function applyCustomTheme(tokens = {}) {
+  const root = document.documentElement;
+  if (!root) return;
+  const currentTheme = { ...DEFAULT_THEME_TOKENS, ...tokens };
+
+  if (currentTheme.primary) root.style.setProperty("--wa-emerald", currentTheme.primary);
+  if (currentTheme.primaryHover) root.style.setProperty("--wa-emerald-hover", currentTheme.primaryHover);
+  if (currentTheme.bg) root.style.setProperty("--wa-bg", currentTheme.bg);
+  if (currentTheme.surface) root.style.setProperty("--wa-surface", currentTheme.surface);
+  if (currentTheme.card) root.style.setProperty("--wa-card", currentTheme.card);
+  if (currentTheme.cardHover) root.style.setProperty("--wa-card-hover", currentTheme.cardHover);
+  if (currentTheme.textPrimary) root.style.setProperty("--wa-text-primary", currentTheme.textPrimary);
+  if (currentTheme.textMuted) root.style.setProperty("--wa-text-muted", currentTheme.textMuted);
+  if (currentTheme.textFaint) root.style.setProperty("--wa-text-faint", currentTheme.textFaint);
+  if (currentTheme.bubbleOut) root.style.setProperty("--wa-bubble-out", currentTheme.bubbleOut);
+  if (currentTheme.bubbleIn) root.style.setProperty("--wa-bubble-in", currentTheme.bubbleIn);
+  if (currentTheme.line) root.style.setProperty("--wa-line", currentTheme.line);
+  if (currentTheme.link) root.style.setProperty("--wa-link", currentTheme.link);
+  if (currentTheme.danger) root.style.setProperty("--wa-danger", currentTheme.danger);
+  if (currentTheme.warning) root.style.setProperty("--wa-warning", currentTheme.warning);
+  if (currentTheme.info) root.style.setProperty("--wa-info", currentTheme.info);
+  if (currentTheme.success) root.style.setProperty("--wa-success", currentTheme.success);
+}
+
 async function refreshPublicAnimationSettings() {
   const response = await fetch("/api/app-config", { cache: "no-store" });
   if (!response.ok) throw new Error(`Animation settings request failed (${response.status}).`);
   const config = await response.json();
   if (config.animations) applyAnimationSettings(config.animations);
+  if (config.theme) applyCustomTheme(config.theme);
   if (config.signupMode !== undefined) applySignupMode(config.signupMode);
   if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
   if (config.browserPlusEnabled !== undefined) applyBrowserPlusEnabled(config.browserPlusEnabled);
