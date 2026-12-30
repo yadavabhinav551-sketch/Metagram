@@ -397,6 +397,13 @@ function renderSettings() {
     ? "Allow Google sign-up or manual email verification."
     : "Create with a password; users must verify their email with Google before using the account.";
   $("secretCodeLoginToggle").checked = Boolean(adminState.settings.secretCodeLoginEnabled);
+  const browserPlusEnabled = adminState.settings.browserPlusEnabled !== false;
+  if ($("browserPlusToggle")) $("browserPlusToggle").checked = browserPlusEnabled;
+  if ($("browserPlusStatusText")) {
+    $("browserPlusStatusText").textContent = browserPlusEnabled
+      ? "Browser Plus: ENABLED (visible to all users)"
+      : "Browser Plus: DISABLED (hidden and blocked globally)";
+  }
   const animations = { ...adminState.animationDefaults, ...(adminState.settings.animations || {}) };
   document.querySelectorAll("[data-animation-setting]").forEach((input) => {
     const setting = input.dataset.animationSetting;
@@ -1619,6 +1626,25 @@ $("secretCodeLoginToggle").addEventListener("change", async (event) => {
     adminState.settings = settings;
     renderSettings();
     $("settingsMessage").textContent = enabled ? "Secret code login enabled." : "Secret code login disabled.";
+  } catch (error) {
+    event.target.checked = !enabled;
+    $("settingsMessage").textContent = error.message;
+  }
+});
+
+$("browserPlusToggle")?.addEventListener("change", async (event) => {
+  const enabled = event.target.checked;
+  $("settingsMessage").textContent = "Saving Browser Plus setting...";
+  try {
+    const { settings } = await adminApi("/api/admin/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ browserPlusEnabled: enabled })
+    });
+    adminState.settings = settings;
+    renderSettings();
+    $("settingsMessage").textContent = enabled
+      ? "Browser Plus enabled globally for all users."
+      : "Browser Plus disabled globally for all users.";
   } catch (error) {
     event.target.checked = !enabled;
     $("settingsMessage").textContent = error.message;

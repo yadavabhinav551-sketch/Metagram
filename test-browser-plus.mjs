@@ -41,3 +41,40 @@ test("Bottom navigation 6-tab state machine simulation", () => {
   setMainTab("chats");
   assert.strictEqual(activeTab, "chats", "Chats tab must be switchable");
 });
+
+test("Admin global Browser Plus visibility toggle state machine simulation", () => {
+  let browserPlusEnabled = true;
+  let activeTab = "chats";
+
+  const setMainTab = (tab) => {
+    if (tab === "browser-plus" && !browserPlusEnabled) {
+      activeTab = "chats";
+      return;
+    }
+    activeTab = tab;
+  };
+
+  const toggleAdminBrowserPlus = (enabled) => {
+    browserPlusEnabled = Boolean(enabled);
+    if (!browserPlusEnabled && activeTab === "browser-plus") {
+      activeTab = "chats";
+    }
+  };
+
+  // Enabled by default
+  setMainTab("browser-plus");
+  assert.strictEqual(activeTab, "browser-plus");
+
+  // Admin disables Browser Plus globally
+  toggleAdminBrowserPlus(false);
+  assert.strictEqual(activeTab, "chats", "Active tab must fall back to chats when admin disables Browser Plus");
+
+  // User attempts to switch to disabled Browser Plus tab
+  setMainTab("browser-plus");
+  assert.strictEqual(activeTab, "chats", "Disabled Browser Plus tab switch must be rejected");
+
+  // Admin re-enables Browser Plus globally
+  toggleAdminBrowserPlus(true);
+  setMainTab("browser-plus");
+  assert.strictEqual(activeTab, "browser-plus", "Browser Plus must be accessible again when admin re-enables it");
+});
