@@ -143,19 +143,22 @@ class MetagramAppUpdatePolicyTest {
         assertTrue(
             MetagramAppUpdatePolicy.canUpgradeInstalledPackageWithCert(
                 installedCertSha256s = listOf(MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256),
-                archiveCertSha256 = MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256
+                archiveCertSha256s = listOf(MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256),
+                manifestCertSha256 = MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256
             )
         )
         assertFalse(
             MetagramAppUpdatePolicy.canUpgradeInstalledPackageWithCert(
                 installedCertSha256s = listOf("d6ed363c" + "0".repeat(56)),
-                archiveCertSha256 = MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256
+                archiveCertSha256s = listOf("f".repeat(64)),
+                manifestCertSha256 = "f".repeat(64)
             )
         )
         assertFalse(
             MetagramAppUpdatePolicy.canUpgradeInstalledPackageWithCert(
                 installedCertSha256s = listOf(MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256),
-                archiveCertSha256 = "b".repeat(64)
+                archiveCertSha256s = listOf("b".repeat(64)),
+                manifestCertSha256 = MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256
             )
         )
     }

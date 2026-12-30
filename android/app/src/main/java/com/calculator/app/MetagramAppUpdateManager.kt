@@ -761,19 +761,17 @@ class MetagramAppUpdateManager(
         }
 
         val archiveCerts = extractCertSha256List(archiveInfo)
-        if (MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256 !in archiveCerts) {
-            throw SecurityException("Downloaded APK is not signed with the production release key.")
-        }
-
         val installedInfo = try {
             pm.getPackageInfo(activity.packageName, flags)
         } catch (_: Exception) {
             null
         }
         val installedCerts = installedInfo?.let(::extractCertSha256List).orEmpty()
+
         if (!MetagramAppUpdatePolicy.canUpgradeInstalledPackageWithCert(
-                installedCerts,
-                MetagramAppUpdatePolicy.PRODUCTION_CERT_SHA256
+                installedCertSha256s = installedCerts,
+                archiveCertSha256s = archiveCerts,
+                manifestCertSha256 = manifest.signingCertSha256
             )
         ) {
             throw CertMismatchException()
