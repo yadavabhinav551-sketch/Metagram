@@ -1002,6 +1002,7 @@ class MainActivity : AppCompatActivity() {
         cookieManager.setAcceptThirdPartyCookies(createdWebView, true)
 
         configureWebSettings(createdWebView.settings)
+        createdWebView.addJavascriptInterface(AndroidNativeBridge(), "AndroidNative")
         createdWebView.addJavascriptInterface(AndroidSessionBridge(), "AndroidSession")
         createdWebView.addJavascriptInterface(AndroidCallPiPBridge(), "AndroidCallPiP")
         createdWebView.addJavascriptInterface(AndroidAppUpdateBridge(), "AndroidAppUpdate")
@@ -3497,6 +3498,16 @@ class MainActivity : AppCompatActivity() {
                 )
             } else {
                 restorePersistedSessionIntoWebView(view, triggerWebRestore = true)
+            }
+        }
+    }
+
+    inner class AndroidNativeBridge {
+        @JavascriptInterface
+        fun postMessage(rawJson: String?) {
+            val raw = rawJson?.trim().orEmpty()
+            if (raw.isNotEmpty()) {
+                runOnUiThread { handleAndroidNativeBridgeMessage(raw) }
             }
         }
     }
