@@ -15,12 +15,14 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.FileOutputStream
 
 class MetagramDownloadHelper(
     private val context: Context,
@@ -74,6 +76,12 @@ class MetagramDownloadHelper(
         contentDisposition: String?,
         mimeType: String?
     ) {
+        if (url.startsWith("data:image/", ignoreCase = true)) {
+            if (handleDataUrlDownload(url, contentDisposition, mimeType)) {
+                return
+            }
+        }
+
         val uri = Uri.parse(url)
         if (!MetagramUrlPolicy.isAllowedProductionUri(uri)) {
             onDownloadFeedback("Blocked download from untrusted source.", null)
@@ -203,6 +211,80 @@ class MetagramDownloadHelper(
             context.startActivity(intent)
         } catch (_: ActivityNotFoundException) {
             onDownloadFeedback(context.getString(R.string.download_no_app, fileLabel), null)
+        }
+    }
+
+    private fun handleDataUrlDownload(
+        url: String,
+        contentDisposition: String?,
+        mimeType: String?
+    ): Boolean {
+        if (!url.startsWith("data:image/", ignoreCase = true)) return false
+        val commaIndex = url.indexOf(',')
+        if (commaIndex <= 5) return false
+
+        try {
+            val header = url.substring(5, commaIndex)
+            val payload = url.substring(commaIndex + 1)
+            val headerParts = header.split(';')
+            val headerMime = headerParts.firstOrNull()?.takeIf { it.contains('/') } ?: "image/png"
+            val isBase64 = headerParts.any { it.equals("base64", ignoreCase = true) }
+
+            val imageBytes = if (isBase64) {
+                Base64.decode(payload, Base64.DEFAULT)
+            } else {
+                Uri.decode(payload).toByteArray(Charsets.UTF_8)
+            }
+            if (imageBytes.isEmpty()) return false
+
+            val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType ?: headerMime)
+            val ext = when (headerMime.lowercase()) {
+                "image/png" -> ".png"
+                "image/jpeg", "image/jpg" -> ".jpg"
+                "image/webp" -> ".webp"
+                "image/gif" -> ".gif"
+                else -> ".png"
+            }
+            val safeName = if (guessedName.isNullOrBlank() || guessedName == "downloadfile.bin" || guessedName.endsWith(".bin")) {
+                "Metagram-QR${ext}"
+            } else {
+                sanitizeFileName(guessedName)
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val contentValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, headerMime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Metagram")
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                if (uri != null) {
+                    resolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(imageBytes)
+                        stream.flush()
+                    }
+                    onDownloadFeedback(context.getString(R.string.download_complete, safeName), null)
+                    return true
+                }
+            }
+
+            val downloadsDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "Metagram"
+            )
+            if (!downloadsDir.exists()) downloadsDir.mkdirs()
+            val targetFile = File(downloadsDir, safeName)
+            FileOutputStream(targetFile).use { stream ->
+                stream.write(imageBytes)
+                stream.flush()
+            }
+            onDownloadFeedback(context.getString(R.string.download_complete, safeName), null)
+            return true
+        } catch (e: Exception) {
+            Log.e("MetagramDownloadHelper", "Failed to save data URL image download", e)
+            onDownloadFeedback("Failed to save image download.", null)
+            return true
         }
     }
 

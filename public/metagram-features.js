@@ -915,7 +915,7 @@
       window.MetagramQR.toCanvas(canvas, qrUrl, { pixelSize: 10, margin: 4 });
       const a = document.createElement("a");
       a.href = canvas.toDataURL("image/png");
-      a.download = `metagram-${handle}-qr.png`;
+      a.download = `Metagram-QR-${handle}.png`;
       a.click();
     };
 
