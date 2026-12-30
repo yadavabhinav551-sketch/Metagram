@@ -33,6 +33,8 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebSettingsCompat
@@ -296,7 +298,13 @@ class BrowserPlusActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url ?: return false
                 val scheme = uri.scheme?.lowercase().orEmpty()
-                if (scheme == "https" || scheme == "http") return false
+                if (scheme == "https" || scheme == "http") {
+                    if (isPasskeyDomain(uri.toString())) {
+                        launchCustomTab(uri.toString())
+                        return true
+                    }
+                    return false
+                }
                 try {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
                 } catch (_: Exception) {
@@ -388,7 +396,40 @@ class BrowserPlusActivity : AppCompatActivity() {
         return null
     }
 
+    private fun isPasskeyDomain(url: String): Boolean {
+        val host = Uri.parse(url).host?.lowercase().orEmpty()
+        return host.endsWith("instagram.com") || host == "instagram.com"
+    }
+
+    private fun launchCustomTab(url: String) {
+        try {
+            val dark = (intent.getStringExtra(EXTRA_THEME) == "dark")
+            val toolbarColor = if (dark) Color.parseColor("#202C33") else Color.parseColor("#FFFFFF")
+            val params = CustomTabColorSchemeParams.Builder()
+                .setToolbarColor(toolbarColor)
+                .build()
+            val customTabsIntent = CustomTabsIntent.Builder()
+                .setDefaultColorSchemeParams(params)
+                .setShowTitle(true)
+                .setUrlBarHidingEnabled(false)
+                .build()
+            customTabsIntent.launchUrl(this, Uri.parse(url))
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to launch Custom Tab for WebAuthn", e)
+            loadUrlInActiveTabInternal(url)
+        }
+    }
+
     private fun loadUrlInActiveTab(url: String) {
+        val resolved = resolveUrlInput(url)
+        if (isPasskeyDomain(resolved)) {
+            launchCustomTab(resolved)
+            return
+        }
+        loadUrlInActiveTabInternal(resolved)
+    }
+
+    private fun loadUrlInActiveTabInternal(url: String) {
         val wv = getActiveWebView()
         if (wv != null) {
             applyUserAgent(wv)
