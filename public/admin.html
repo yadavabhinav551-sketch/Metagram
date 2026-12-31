@@ -548,6 +548,24 @@
           </footer>
         </form>
       </section>
+
+      <section id="adminUserSessionsModal" class="modal-layer admin-user-sessions-modal hidden" role="dialog" aria-modal="true" aria-labelledby="adminUserSessionsTitle">
+        <div class="modal-card admin-user-sessions-card">
+          <header>
+            <div>
+              <strong id="adminUserSessionsTitle">User Login Activity & Session History</strong>
+              <small id="adminUserSessionsDescription">Displaying last 10 login sessions recorded on server</small>
+            </div>
+            <button id="adminUserSessionsCloseBtn" class="icon-button" type="button" aria-label="Close">×</button>
+          </header>
+          <div id="adminUserSessionsBody" class="admin-user-sessions-body">
+            <div class="sessions-loading">Loading session history...</div>
+          </div>
+          <footer class="admin-user-sessions-actions">
+            <button id="adminUserSessionsDoneBtn" type="button">Close</button>
+          </footer>
+        </div>
+      </section>
     </main>
   </body>
 </html>

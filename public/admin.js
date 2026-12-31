@@ -530,14 +530,14 @@ function renderUsers() {
       ${renderHiddenChatAudit(user)}
       ${renderPrivacyCodeAudit(user)}
       <div class="admin-actions">
+        <button data-user-action="view-sessions" data-id="${user.id}" type="button">Login History</button>
         <button data-user-action="account-field" data-field="userId" data-id="${user.id}" type="button">Change ID</button>
         <button data-user-action="account-field" data-field="email" data-id="${user.id}" type="button">Change email</button>
         <button data-user-action="account-field" data-field="mobile" data-id="${user.id}" type="button">Change mobile</button>
         <button data-user-action="account-field" data-field="password" data-id="${user.id}" type="button">Change password</button>
         <button data-user-action="privacy-code" data-id="${user.id}" type="button">Calculator Code</button>
         <button data-user-action="blocked" data-id="${user.id}" type="button">${user.blocked ? "Unblock" : "Block"}</button>
-        <button class="danger" data-user-action="deleted" data-id="${user.id}" type="button">${user.deleted ? "Restore" : "Delete"}</button>
-        ${user.deleted ? `<button class="danger" data-user-action="remove" data-id="${user.id}" type="button">Remove</button>` : ""}
+        <button class="danger" data-user-action="delete-user" data-id="${user.id}" type="button">Delete</button>
       </div>
     </div>
   `).join("");
@@ -1252,14 +1252,99 @@ $("adminUsers").addEventListener("click", async (event) => {
     else adminState.revealedPrivacyCodes.add(user.id);
     renderUsers();
   }
+  if (action === "view-sessions") {
+    await openUserSessionsModal(user);
+    return;
+  }
   if (action === "blocked") await updateUser(user.id, { blocked: !user.blocked });
-  if (action === "deleted") await updateUser(user.id, { deleted: !user.deleted });
-  if (action === "remove") {
-    if (!await confirm(`Permanently remove ${user.displayName} from the users section? This cannot be undone.`)) return;
-    await adminApi(`/api/admin/users/${user.id}/permanent`, { method: "DELETE" });
-    await loadOverview();
+  if (action === "delete-user" || action === "deleted" || action === "remove") {
+    await deleteUserAccount(user);
   }
 });
+
+async function openUserSessionsModal(user) {
+  const modal = $("adminUserSessionsModal");
+  const body = $("adminUserSessionsBody");
+  const title = $("adminUserSessionsTitle");
+  const desc = $("adminUserSessionsDescription");
+
+  if (!modal || !body) return;
+
+  title.textContent = `Login Activity — ${user.displayName}`;
+  desc.textContent = `@${user.userId} · Last 10 recorded login sessions`;
+  body.innerHTML = `<div class="sessions-loading">Loading session history...</div>`;
+  modal.classList.remove("hidden");
+
+  try {
+    const data = await adminApi(`/api/admin/users/${user.id}/sessions`);
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+
+    if (!sessions.length) {
+      body.innerHTML = `<div class="sessions-empty">No login sessions recorded for this user yet.</div>`;
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="sessions-table-wrapper">
+        <table class="sessions-table">
+          <thead>
+            <tr>
+              <th>Device & Browser</th>
+              <th>IP Address</th>
+              <th>Login Time</th>
+              <th>Logout Time</th>
+              <th>Duration</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${sessions.map((s) => {
+              const statusClass = s.status === "active" ? "status-active" : s.status === "revoked" ? "status-revoked" : "status-logged-out";
+              const statusLabel = s.status === "active" ? "Active" : s.status === "revoked" ? "Revoked" : "Logged Out";
+              const loginFormatted = s.loginAt ? new Date(s.loginAt).toLocaleString() : "Unknown";
+              const logoutFormatted = s.logoutAt ? new Date(s.logoutAt).toLocaleString() : (s.status === "active" ? "—" : "Expired / Closed");
+              return `
+                <tr>
+                  <td><strong>${escapeHtml(s.deviceName)}</strong><br><small>${escapeHtml(s.osName)} · ${escapeHtml(s.authMethod)}</small></td>
+                  <td><code>${escapeHtml(s.ip || "Local Device")}</code></td>
+                  <td>${escapeHtml(loginFormatted)}</td>
+                  <td>${escapeHtml(logoutFormatted)}</td>
+                  <td>${escapeHtml(s.durationText)}</td>
+                  <td><span class="session-status-badge ${statusClass}">${escapeHtml(statusLabel)}</span></td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  } catch (error) {
+    body.innerHTML = `<div class="sessions-error error-text">Failed to load login history: ${escapeHtml(error.message)}</div>`;
+  }
+}
+
+$("adminUserSessionsCloseBtn")?.addEventListener("click", () => $("adminUserSessionsModal")?.classList.add("hidden"));
+$("adminUserSessionsDoneBtn")?.addEventListener("click", () => $("adminUserSessionsModal")?.classList.add("hidden"));
+
+async function deleteUserAccount(user) {
+  if (!user || !user.id) return;
+  const confirmed = confirm(
+    `Are you sure you want to permanently delete user @${user.userId} (${user.displayName})?\n\n` +
+    `• Active login sessions will be revoked immediately.\n` +
+    `• Account credentials and profile will be removed.\n` +
+    `• Group memberships will be cleaned up safely.\n\n` +
+    `This action cannot be undone.`
+  );
+  if (!confirmed) return;
+
+  try {
+    const res = await adminApi(`/api/admin/users/${user.id}`, { method: "DELETE" });
+    alert(res.message || `User @${user.userId} permanently deleted.`);
+    await loadOverview();
+  } catch (error) {
+    alert(error.message || "Could not delete user account.");
+  }
+}
 
 $("adminUserAccountForm").addEventListener("submit", async (event) => {
   event.preventDefault();
