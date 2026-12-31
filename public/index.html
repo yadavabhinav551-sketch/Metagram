@@ -924,6 +924,14 @@
               <span><strong>Password</strong><small>Update or recover your sign-in password.</small></span>
               <button id="editChangePasswordBtn" class="secondary" type="button">Change password</button>
             </div>
+            <div class="profile-account-edit-row">
+              <span><strong>Temporarily Deactivate Account</strong><small>Hide your account and data. Reactivate anytime by logging in.</small></span>
+              <button id="deactivateAccountBtn" class="secondary danger-text" type="button">Deactivate Account</button>
+            </div>
+            <div class="profile-account-edit-row">
+              <span><strong>Delete Account</strong><small>Permanently delete your account after a 30-day grace period.</small></span>
+              <button id="deleteAccountBtn" class="danger" type="button">Delete Account</button>
+            </div>
           </section>
           <p id="profileEditMessage" class="error-text" role="status" aria-live="polite"></p>
           <footer class="profile-action-footer">
@@ -1199,6 +1207,99 @@
         </div>
         <button id="imageViewerPrevBtn" class="image-viewer-nav image-viewer-prev hidden" type="button" aria-label="Previous image" title="Previous">‹</button>
         <button id="imageViewerNextBtn" class="image-viewer-nav image-viewer-next hidden" type="button" aria-label="Next image" title="Next">›</button>
+      </section>
+
+      <!-- Account Deactivation Modal -->
+      <section id="accountDeactivationModal" class="modal-layer hidden" role="dialog" aria-modal="true">
+        <div class="modal-card profile-action-card">
+          <header>
+            <div>
+              <strong>Temporarily Deactivate Your Account? / क्या आप अपना अकाउंट कुछ समय के लिए बंद करना चाहते हैं?</strong>
+              <small>Your account will be temporarily hidden from Metagram. Other users will not be able to find your profile or interact with your account while it is deactivated.</small>
+            </div>
+            <button id="closeDeactivateModalBtn" class="icon-button" type="button" aria-label="Close">×</button>
+          </header>
+          <div class="modal-body-text">
+            <p><strong>Hindi:</strong> आपका अकाउंट Metagram से अस्थायी रूप से छिपा दिया जाएगा। दूसरे यूजर्स आपकी प्रोफाइल नहीं ढूंढ पाएंगे और आपके अकाउंट से सामान्य रूप से इंटरैक्ट नहीं कर पाएंगे। आपका अकाउंट और डेटा स्थायी रूप से डिलीट नहीं होगा। आप कभी भी दोबारा लॉगिन करके Enable Account चुनकर अपना अकाउंट चालू कर सकते हैं।</p>
+          </div>
+          <label id="deactivatePasswordGroup">
+            <span>Confirm current password</span>
+            <input id="deactivatePasswordInput" type="password" autocomplete="current-password">
+          </label>
+          <p id="deactivateMessage" class="error-text" role="status" aria-live="polite"></p>
+          <footer class="profile-action-footer">
+            <button id="cancelDeactivateBtn" class="secondary" type="button">Cancel / रद्द करें</button>
+            <button id="confirmDeactivateBtn" class="danger" type="button">Deactivate Account / अकाउंट बंद करें</button>
+          </footer>
+        </div>
+      </section>
+
+      <!-- Account Deletion Request Modal -->
+      <section id="accountDeletionModal" class="modal-layer hidden" role="dialog" aria-modal="true">
+        <div class="modal-card profile-action-card">
+          <header>
+            <div>
+              <strong>Permanently Delete Your Account? / क्या आप अपना अकाउंट हमेशा के लिए डिलीट करना चाहते हैं?</strong>
+              <small>Your Metagram account will be permanently deleted after 30 days. Once your account is permanently deleted, your account information and personal data cannot be recovered.</small>
+            </div>
+            <button id="closeDeleteModalBtn" class="icon-button" type="button" aria-label="Close">×</button>
+          </header>
+          <div class="modal-body-text">
+            <p><strong>Hindi:</strong> आपका Metagram अकाउंट 30 दिनों के बाद हमेशा के लिए डिलीट कर दिया जाएगा। एक बार अकाउंट स्थायी रूप से डिलीट हो जाने के बाद आपकी अकाउंट जानकारी और व्यक्तिगत डेटा वापस प्राप्त नहीं किया जा सकेगा। आप 30 दिनों के अंदर कभी भी डिलीट करने का अनुरोध रद्द कर सकते हैं।</p>
+          </div>
+          <label id="deletePasswordGroup">
+            <span>Confirm current password</span>
+            <input id="deletePasswordInput" type="password" autocomplete="current-password">
+          </label>
+          <p id="deleteMessage" class="error-text" role="status" aria-live="polite"></p>
+          <footer class="profile-action-footer">
+            <button id="cancelDeleteBtn" class="secondary" type="button">Cancel / रद्द करें</button>
+            <button id="confirmDeleteBtn" class="danger" type="button">Confirm Permanent Deletion / डिलीट की पुष्टि करें</button>
+          </footer>
+        </div>
+      </section>
+
+      <!-- Deletion Pending Login Popup Modal -->
+      <section id="accountDeletionPendingModal" class="modal-layer hidden" role="dialog" aria-modal="true">
+        <div class="modal-card profile-action-card countdown-popup-card">
+          <header>
+            <div>
+              <strong>Your Account Is Scheduled for Deletion / आपका अकाउंट डिलीट होने के लिए शेड्यूल है</strong>
+              <small>You previously requested to delete your Metagram account. Your account will be permanently deleted after the remaining time shown below.</small>
+            </div>
+          </header>
+          <div class="modal-body-text">
+            <p><strong>Hindi:</strong> आपने पहले अपना Metagram अकाउंट डिलीट करने का अनुरोध किया था। नीचे दिए गए समय के बाद आपका अकाउंट हमेशा के लिए डिलीट कर दिया जाएगा।</p>
+            <div class="countdown-display-box" id="deletionCountdownBox">
+              <span id="countdownText">30 Days : 00 Hours : 00 Minutes : 00 Seconds</span>
+            </div>
+          </div>
+          <p id="pendingDeletionMessage" class="settings-message" role="status" aria-live="polite"></p>
+          <footer class="profile-action-footer">
+            <button id="ignoreDeletionBtn" class="secondary" type="button">Ignore / अभी अनदेखा करें</button>
+            <button id="cancelDeletionRequestBtn" class="primary" type="button">Cancel Deletion / डिलीट का अनुरोध रद्द करें</button>
+          </footer>
+        </div>
+      </section>
+
+      <!-- Account Reactivation Modal -->
+      <section id="accountReactivationModal" class="modal-layer hidden" role="dialog" aria-modal="true">
+        <div class="modal-card profile-action-card">
+          <header>
+            <div>
+              <strong>Your account is temporarily deactivated / आपका अकाउंट अस्थायी रूप से बंद है</strong>
+              <small>Would you like to enable your Metagram account again? / क्या आप अपना Metagram अकाउंट दोबारा चालू करना चाहते हैं?</small>
+            </div>
+          </header>
+          <div class="modal-body-text">
+            <p><strong>English:</strong> Re-enabling your account will restore your profile visibility, search visibility, and normal messaging features immediately.</p>
+            <p><strong>Hindi:</strong> अकाउंट चालू करने पर आपकी प्रोफाइल और मैसेजिंग सुविधाएं फिर से सामान्य रूप से काम करने लगेंगी।</p>
+          </div>
+          <p id="reactivateMessage" class="settings-message" role="status" aria-live="polite"></p>
+          <footer class="profile-action-footer">
+            <button id="confirmReactivateBtn" class="primary" type="button">Enable Account / अकाउंट चालू करें</button>
+          </footer>
+        </div>
       </section>
     </main>
   </body>

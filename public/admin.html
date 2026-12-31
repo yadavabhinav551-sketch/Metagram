@@ -104,6 +104,9 @@
             <button class="admin-nav-item" type="button" data-admin-section="app-updates">
               <span class="nav-index">07</span><span>App Updates</span><span id="appUpdatesNavCount" class="nav-count">0</span>
             </button>
+            <button class="admin-nav-item" type="button" data-admin-section="account-mgmt">
+              <span class="nav-index">08</span><span>Account Mgmt</span>
+            </button>
           </nav>
           <div class="sidebar-footer">
             <span class="sidebar-status-dot"></span>
@@ -505,9 +508,46 @@
                 </section>
               </div>
             </section>
+
+            <!-- Account Management View -->
+            <section class="admin-view" data-admin-view="account-mgmt" hidden>
+              <div class="view-header">
+                <div>
+                  <span class="eyebrow">ADMINISTRATION</span>
+                  <h2>Account Management</h2>
+                  <p>Monitor pending 30-day account deletions and temporarily deactivated user accounts.</p>
+                </div>
+                <button id="refreshAccountMgmtBtn" type="button">Refresh</button>
+              </div>
+
+              <div class="account-mgmt-grid" style="display: flex; flex-direction: column; gap: 24px;">
+                <!-- Pending Deletions Panel -->
+                <section class="panel content-panel">
+                  <div class="section-heading">
+                    <div>
+                      <h3>Pending Permanent Deletion Requests</h3>
+                      <p>Users who requested permanent account deletion (30-day grace period active).</p>
+                    </div>
+                  </div>
+                  <div id="adminPendingDeletionsList" class="account-mgmt-list"></div>
+                </section>
+
+                <!-- Deactivated Accounts Panel -->
+                <section class="panel content-panel">
+                  <div class="section-heading">
+                    <div>
+                      <h3>Temporarily Deactivated Accounts</h3>
+                      <p>Users who temporarily hid their accounts. Can be reactivated by user or admin.</p>
+                    </div>
+                  </div>
+                  <div id="adminDeactivatedUsersList" class="account-mgmt-list"></div>
+                </section>
+              </div>
+            </section>
           </main>
         </div>
-      </section>
+      </div>
+    </section>
 
       <section id="adminMediaModal" class="modal-layer hidden">
         <div class="modal-card media-modal-card">

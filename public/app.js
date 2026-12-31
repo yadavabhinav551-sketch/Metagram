@@ -2075,6 +2075,7 @@ async function bootstrap() {
       return;
     }
     showChat();
+    checkAccountStatusAndPendingDeletion();
     syncNotificationPreferencesToNative();
     notifyAndroidPushBridge({
       type: "auth",
@@ -2343,19 +2344,142 @@ async function refreshPublicAnimationSettings() {
   if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
 }
 
-function refreshPublicAnimationSettingsWithLog() {
-  refreshPublicAnimationSettings().catch((error) => {
-    console.warn("Could not refresh website animation preferences:", error);
-  });
+let deletionCountdownInterval = null;
+
+function updateDeletionCountdown(scheduledDeletionAt) {
+  const box = $("countdownText");
+  if (!box || !scheduledDeletionAt) return;
+  const now = Date.now();
+  const target = new Date(scheduledDeletionAt).getTime();
+  const diff = Math.max(0, target - now);
+
+  if (diff <= 0) {
+    box.textContent = "00 Days : 00 Hours : 00 Minutes : 00 Seconds (Processing Deletion)";
+    return;
+  }
+
+  const seconds = Math.floor((diff / 1000) % 60);
+  const minutes = Math.floor((diff / (1000 * 60)) % 60);
+  const hours = Math.floor((diff / (1000 * 60 * 60)) % 24);
+  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+
+  const pad = (num) => String(num).padStart(2, "0");
+  box.textContent = `${pad(days)} Days : ${pad(hours)} Hours : ${pad(minutes)} Minutes : ${pad(seconds)} Seconds`;
 }
 
-window.addEventListener("focus", refreshPublicAnimationSettingsWithLog);
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refreshPublicAnimationSettingsWithLog();
-});
-window.setInterval(() => {
-  if (!document.hidden) refreshPublicAnimationSettingsWithLog();
-}, 60000);
+function startDeletionCountdownTimer(scheduledDeletionAt) {
+  if (deletionCountdownInterval) clearInterval(deletionCountdownInterval);
+  updateDeletionCountdown(scheduledDeletionAt);
+  deletionCountdownInterval = setInterval(() => {
+    updateDeletionCountdown(scheduledDeletionAt);
+  }, 1000);
+}
+
+function checkAccountStatusAndPendingDeletion() {
+  if (!state.user) return;
+
+  // 1. Check if account is temporarily deactivated
+  if (state.user.accountStatus === "deactivated") {
+    $("accountReactivationModal")?.classList.remove("hidden");
+    state.socket?.disconnect();
+    return;
+  }
+
+  // 2. Check if account deletion is pending (30-day grace period)
+  if (state.user.deletionRequest && state.user.deletionRequest.status === "pending") {
+    startDeletionCountdownTimer(state.user.deletionRequest.scheduledDeletionAt);
+    $("accountDeletionPendingModal")?.classList.remove("hidden");
+  }
+}
+
+function initAccountManagementHandlers() {
+  // Deactivation Modal Triggers
+  $("deactivateAccountBtn")?.addEventListener("click", () => {
+    $("deactivatePasswordInput").value = "";
+    $("deactivateMessage").textContent = "";
+    $("accountDeactivationModal")?.classList.remove("hidden");
+  });
+
+  $("closeDeactivateModalBtn")?.addEventListener("click", () => $("accountDeactivationModal")?.classList.add("hidden"));
+  $("cancelDeactivateBtn")?.addEventListener("click", () => $("accountDeactivationModal")?.classList.add("hidden"));
+
+  $("confirmDeactivateBtn")?.addEventListener("click", async () => {
+    const password = $("deactivatePasswordInput").value.trim();
+    $("deactivateMessage").textContent = "Processing account deactivation...";
+    try {
+      const res = await api("/api/account/deactivate", {
+        method: "POST",
+        body: JSON.stringify({ password })
+      });
+      alert(res.message || "Your account has been temporarily deactivated.");
+      localStorage.removeItem("chat_token");
+      location.reload();
+    } catch (err) {
+      $("deactivateMessage").textContent = err.message || "Deactivation failed.";
+    }
+  });
+
+  // Deletion Request Modal Triggers
+  $("deleteAccountBtn")?.addEventListener("click", () => {
+    $("deletePasswordInput").value = "";
+    $("deleteMessage").textContent = "";
+    $("accountDeletionModal")?.classList.remove("hidden");
+  });
+
+  $("closeDeleteModalBtn")?.addEventListener("click", () => $("accountDeletionModal")?.classList.add("hidden"));
+  $("cancelDeleteBtn")?.addEventListener("click", () => $("accountDeletionModal")?.classList.add("hidden"));
+
+  $("confirmDeleteBtn")?.addEventListener("click", async () => {
+    const password = $("deletePasswordInput").value.trim();
+    $("deleteMessage").textContent = "Submitting deletion request...";
+    try {
+      const res = await api("/api/account/delete-request", {
+        method: "POST",
+        body: JSON.stringify({ password })
+      });
+      state.user.deletionRequest = res.deletionRequest;
+      $("accountDeletionModal")?.classList.add("hidden");
+      $("profileModal")?.classList.add("hidden");
+      startDeletionCountdownTimer(res.deletionRequest.scheduledDeletionAt);
+      $("accountDeletionPendingModal")?.classList.remove("hidden");
+    } catch (err) {
+      $("deleteMessage").textContent = err.message || "Deletion request failed.";
+    }
+  });
+
+  // Countdown Login Popup Handlers
+  $("ignoreDeletionBtn")?.addEventListener("click", () => {
+    $("accountDeletionPendingModal")?.classList.add("hidden");
+  });
+
+  $("cancelDeletionRequestBtn")?.addEventListener("click", async () => {
+    if (!confirm("Are you sure you want to cancel your 30-day account deletion request? / क्या आप अकाउंट डिलीट करने का अनुरोध रद्द करना चाहते हैं?")) return;
+    $("pendingDeletionMessage").textContent = "Cancelling deletion request...";
+    try {
+      await api("/api/account/cancel-deletion", { method: "POST" });
+      if (deletionCountdownInterval) clearInterval(deletionCountdownInterval);
+      if (state.user.deletionRequest) state.user.deletionRequest.status = "cancelled";
+      $("accountDeletionPendingModal")?.classList.add("hidden");
+      alert("Account deletion request cancelled successfully. / आपका अकाउंट डिलीट करने का अनुरोध रद्द कर दिया गया है।");
+    } catch (err) {
+      $("pendingDeletionMessage").textContent = err.message || "Could not cancel deletion request.";
+    }
+  });
+
+  // Reactivation Modal Handler
+  $("confirmReactivateBtn")?.addEventListener("click", async () => {
+    $("reactivateMessage").textContent = "Reactivating your account...";
+    try {
+      const res = await api("/api/account/reactivate", { method: "POST" });
+      state.user = res.user;
+      $("accountReactivationModal")?.classList.add("hidden");
+      alert(res.message || "Your account has been reactivated!");
+      location.reload();
+    } catch (err) {
+      $("reactivateMessage").textContent = err.message || "Could not reactivate account.";
+    }
+  });
+}
 
 function buildUpdateUrl(version = state.updateNotify?.version || 1) {
   return `${location.origin}/?updated=${encodeURIComponent(version)}&t=${Date.now()}`;
@@ -12377,4 +12501,5 @@ initImageViewer();
 renderEmojiPicker();
 if ($("cameraSelect")) $("cameraSelect").value = state.cameraFacingMode;
 enhanceNativeSelects();
+initAccountManagementHandlers();
 state.bootstrapPromise = bootstrap();
