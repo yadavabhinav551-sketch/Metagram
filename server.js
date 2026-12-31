@@ -6890,18 +6890,6 @@ app.delete("/api/admin/users/:id/permanent", authAdmin, (req, res) => {
   return performUserDeletion(req.params.id, req, res);
 });
 
-  const validConversationIds = new Set(db.conversations.map((conversation) => conversation.id));
-  db.messages = db.messages.filter((message) => message.senderId !== userId && validConversationIds.has(message.conversationId));
-
-  db.statuses = db.statuses.filter((status) => status.userId !== userId);
-  db.admin.hiddenAdminConversationIds = (db.admin.hiddenAdminConversationIds || []).filter((id) => validConversationIds.has(id));
-
-  saveDb();
-  io.emit("presence", presencePayload());
-  io.to("admins").emit("admin:user-removed", { userId });
-  res.json({ ok: true });
-});
-
 app.post("/api/admin/groups", authAdmin, (req, res) => {
   const { name, memberIds = [] } = req.body;
   if (!name) return res.status(400).json({ error: "Group name is required." });
