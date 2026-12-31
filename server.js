@@ -398,6 +398,88 @@ function recordUserLogoutSession(user, sessionId = null, reason = "logged_out") 
   saveDb();
 }
 
+function isUserDeactivated(user) {
+  return Boolean(user && user.accountStatus === "deactivated");
+}
+
+function isUserPendingDeletion(user) {
+  return Boolean(user && user.deletionRequest && user.deletionRequest.status === "pending");
+}
+
+async function verifyUserIdentity(user, passwordCandidate = "") {
+  if (!user) return { ok: false, error: "User not found." };
+  const pass = String(passwordCandidate || "").trim();
+
+  if (user.passwordHash) {
+    if (!pass) return { ok: false, error: "Current account password is required." };
+    const matches = await bcrypt.compare(pass, user.passwordHash);
+    if (!matches) return { ok: false, error: "Incorrect password." };
+    return { ok: true };
+  }
+
+  if (user.googleSubject || user.emailVerifiedAt) {
+    if (pass) {
+      if (user.privacyCodeHash && await bcrypt.compare(pass, user.privacyCodeHash)) {
+        return { ok: true };
+      }
+    }
+    return { ok: true, isGoogleAccount: true };
+  }
+
+  return { ok: false, error: "Verification failed." };
+}
+
+async function processScheduledAccountDeletions() {
+  const now = new Date();
+  let changed = false;
+
+  for (let i = db.users.length - 1; i >= 0; i--) {
+    const user = db.users[i];
+    if (user && user.deletionRequest && user.deletionRequest.status === "pending") {
+      const scheduledTime = new Date(user.deletionRequest.scheduledDeletionAt);
+      if (now >= scheduledTime) {
+        console.log(`[DELETION WORKER] Executing 30-day permanent deletion for user @${user.userId} (${user.id})...`);
+        user.deletionRequest.status = "completed";
+        user.deletionRequest.completedAt = now.toISOString();
+
+        await closeUserSessions(user, "Your Metagram account has been permanently deleted after the 30-day grace period.");
+
+        const userId = user.id;
+        db.users.splice(i, 1);
+
+        for (const remainingUser of db.users) {
+          remainingUser.hiddenUserIds = (remainingUser.hiddenUserIds || []).filter((id) => id !== userId);
+          remainingUser.blockedUserIds = (remainingUser.blockedUserIds || []).filter((id) => id !== userId);
+          remainingUser.deletedUserIds = (remainingUser.deletedUserIds || []).filter((id) => id !== userId);
+        }
+
+        for (const group of db.groups) {
+          group.memberIds = (group.memberIds || []).filter((id) => id !== userId);
+          group.adminIds = (group.adminIds || []).filter((id) => id !== userId);
+          if (group.ownerId === userId) group.ownerId = group.memberIds[0] || null;
+        }
+
+        db.conversations = db.conversations
+          .map((c) => ({ ...c, participants: (c.participants || []).filter((id) => id !== userId) }))
+          .filter((c) => (c.participants || []).length > 1);
+
+        const validIds = new Set(db.conversations.map((c) => c.id));
+        db.messages = db.messages.filter((m) => m.senderId !== userId && validIds.has(m.conversationId));
+        db.statuses = db.statuses.filter((s) => s.userId !== userId);
+
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    saveDb();
+    io.emit("presence", presencePayload());
+  }
+}
+
+setInterval(processScheduledAccountDeletions, 5 * 60 * 1000);
+
 function verifyCiBuildWebhookAuth(req) {
   if (!CI_BUILD_WEBHOOK_SECRET) {
     return { ok: false, status: 503, error: "CI build webhook secret is not configured on the server." };
@@ -3290,6 +3372,76 @@ app.get("/api/me", authUser, (req, res) => {
   res.json({ user: ownUser(req.user), token: signUser(req.user) });
 });
 
+app.post("/api/account/delete-request", authUser, async (req, res) => {
+  const verification = await verifyUserIdentity(req.user, req.body.password);
+  if (!verification.ok) {
+    return res.status(401).json({ error: verification.error });
+  }
+
+  if (req.user.deletionRequest && req.user.deletionRequest.status === "pending") {
+    return res.json({ ok: true, deletionRequest: req.user.deletionRequest, message: "A deletion request is already pending." });
+  }
+
+  const now = new Date();
+  const scheduledDeletionAt = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString();
+
+  req.user.deletionRequest = {
+    id: crypto.randomUUID(),
+    status: "pending",
+    requestedAt: now.toISOString(),
+    scheduledDeletionAt,
+    cancelledAt: null,
+    cancellationSource: null,
+    cancelledByAdminId: null,
+    completedAt: null
+  };
+
+  saveDb();
+  res.json({ ok: true, deletionRequest: req.user.deletionRequest });
+});
+
+app.post("/api/account/cancel-deletion", authUser, async (req, res) => {
+  if (!req.user.deletionRequest || req.user.deletionRequest.status !== "pending") {
+    return res.status(400).json({ error: "No pending account deletion request found." });
+  }
+
+  req.user.deletionRequest.status = "cancelled";
+  req.user.deletionRequest.cancelledAt = new Date().toISOString();
+  req.user.deletionRequest.cancellationSource = "user";
+
+  saveDb();
+  res.json({ ok: true, message: "Account deletion request cancelled successfully." });
+});
+
+app.post("/api/account/deactivate", authUser, async (req, res) => {
+  const verification = await verifyUserIdentity(req.user, req.body.password);
+  if (!verification.ok) {
+    return res.status(401).json({ error: verification.error });
+  }
+
+  req.user.accountStatus = "deactivated";
+  req.user.deactivatedAt = new Date().toISOString();
+
+  await closeUserSessions(req.user, "Your account has been temporarily deactivated.");
+  saveDb();
+
+  res.json({ ok: true, message: "Your account has been temporarily deactivated." });
+});
+
+app.post("/api/account/reactivate", authUser, async (req, res) => {
+  req.user.accountStatus = "active";
+  req.user.reactivatedAt = new Date().toISOString();
+  saveDb();
+
+  io.emit("presence", presencePayload());
+  res.json({
+    ok: true,
+    message: "Your account has been reactivated successfully.",
+    token: signUser(req.user),
+    user: ownUser(req.user)
+  });
+});
+
 app.get("/api/push/vapid-public-key", authUser, (_req, res) => {
   res.json({ publicKey: VAPID_PUBLIC_KEY });
 });
@@ -4327,7 +4479,7 @@ app.get("/api/users/search", authUser, requirePrivacyUnlocked, (req, res) => {
   const hiddenIds = new Set(req.user.hiddenUserIds || []);
   if (q.length < 2) return res.json({ users: [] });
   const users = db.users
-    .filter((user) => user.id !== req.user.id && !user.deleted && !user.blocked && !user.suspended)
+    .filter((user) => user.id !== req.user.id && !user.deleted && !user.blocked && !user.suspended && user.accountStatus !== "deactivated")
     .filter((user) => !blockedIds.has(user.id) && !deletedIds.has(user.id) && !hiddenIds.has(user.id) && !(user.blockedUserIds || []).includes(req.user.id))
     .filter((user) => String(user.displayName || "").toLowerCase().includes(q)
       || user.userId.toLowerCase().includes(q)
@@ -4357,7 +4509,7 @@ app.post("/api/users/match-contacts", authUser, requirePrivacyUnlocked, (req, re
   const deletedIds = new Set(req.user.deletedUserIds || []);
   const hiddenIds = new Set(req.user.hiddenUserIds || []);
   const users = db.users
-    .filter((user) => user.id !== req.user.id && !user.deleted && !user.blocked && !user.suspended)
+    .filter((user) => user.id !== req.user.id && !user.deleted && !user.blocked && !user.suspended && user.accountStatus !== "deactivated")
     .filter((user) => !blockedIds.has(user.id) && !deletedIds.has(user.id) && !hiddenIds.has(user.id) && !(user.blockedUserIds || []).includes(req.user.id))
     .map((user) => {
       const email = String(user.email || "").trim().toLowerCase();
@@ -4389,7 +4541,7 @@ app.get("/api/search", authUser, requirePrivacyUnlocked, (req, res) => {
   }
   if (q.length < 2) return res.json({ users: [], conversations: [], messages: [], hiddenUnlocked: false, hiddenConversations: [] });
   const users = db.users
-    .filter((user) => user.id !== req.user.id && !user.deleted && !user.blocked && !user.suspended)
+    .filter((user) => user.id !== req.user.id && !user.deleted && !user.blocked && !user.suspended && user.accountStatus !== "deactivated")
     .filter((user) => !blockedIds.has(user.id) && !deletedIds.has(user.id) && !(user.blockedUserIds || []).includes(req.user.id))
     .filter((user) => {
       if (hiddenIds.has(user.id)) {
@@ -6794,6 +6946,60 @@ app.patch("/api/admin/users/:id/account-details", authAdmin, async (req, res) =>
   }
   io.emit("presence", presencePayload());
   res.json({ user: adminUser(user) });
+});
+
+app.get("/api/admin/account-management", authAdmin, (_req, res) => {
+  const pendingDeletions = db.users
+    .filter((user) => user.deletionRequest && user.deletionRequest.status === "pending")
+    .map((user) => ({
+      userId: user.id,
+      displayName: user.displayName,
+      handle: user.userId,
+      email: user.email || "No email",
+      requestedAt: user.deletionRequest.requestedAt,
+      scheduledDeletionAt: user.deletionRequest.scheduledDeletionAt,
+      status: user.deletionRequest.status
+    }));
+
+  const deactivatedUsers = db.users
+    .filter((user) => user.accountStatus === "deactivated")
+    .map((user) => ({
+      userId: user.id,
+      displayName: user.displayName,
+      handle: user.userId,
+      email: user.email || "No email",
+      deactivatedAt: user.deactivatedAt,
+      accountStatus: user.accountStatus
+    }));
+
+  res.json({ pendingDeletions, deactivatedUsers });
+});
+
+app.post("/api/admin/users/:id/cancel-deletion", authAdmin, (req, res) => {
+  const user = db.users.find((u) => u.id === req.params.id);
+  if (!user) return res.status(404).json({ error: "User not found." });
+  if (!user.deletionRequest || user.deletionRequest.status !== "pending") {
+    return res.status(400).json({ error: "No pending deletion request found for this user." });
+  }
+
+  user.deletionRequest.status = "cancelled";
+  user.deletionRequest.cancelledAt = new Date().toISOString();
+  user.deletionRequest.cancellationSource = "admin";
+
+  saveDb();
+  res.json({ ok: true, message: `Deletion request for @${user.userId} cancelled by admin.` });
+});
+
+app.post("/api/admin/users/:id/reactivate", authAdmin, (req, res) => {
+  const user = db.users.find((u) => u.id === req.params.id);
+  if (!user) return res.status(404).json({ error: "User not found." });
+
+  user.accountStatus = "active";
+  user.reactivatedAt = new Date().toISOString();
+
+  saveDb();
+  io.emit("presence", presencePayload());
+  res.json({ ok: true, message: `Account @${user.userId} reactivated by admin.` });
 });
 
 app.get("/api/admin/users/:id/sessions", authAdmin, (req, res) => {

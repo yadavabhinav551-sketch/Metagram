@@ -42,7 +42,8 @@ const ADMIN_SECTIONS = {
   activity: { title: "Activity & media", description: "Recent status updates and shared media usage." },
   groups: { title: "Groups", description: "Organize members and manage group spaces." },
   settings: { title: "Settings", description: "Configure access, appearance and platform data." },
-  "app-updates": { title: "App Updates", description: "Manage automated GitHub Actions Android builds and release rollouts." }
+  "app-updates": { title: "App Updates", description: "Manage automated GitHub Actions Android builds and release rollouts." },
+  "account-mgmt": { title: "Account Management", description: "Monitor 30-day pending deletions and deactivated accounts." }
 };
 
 function showAdminSection(sectionName, persist = true) {
@@ -62,6 +63,9 @@ function showAdminSection(sectionName, persist = true) {
   if (persist) localStorage.setItem("adminSection", section);
   if (section === "app-updates" && adminState.token) {
     loadAppUpdates().catch(() => {});
+  }
+  if (section === "account-mgmt" && adminState.token) {
+    loadAccountManagement().catch(() => {});
   }
 }
 
@@ -2232,6 +2236,112 @@ $("refreshAppBuildsBtn")?.addEventListener("click", async () => {
     $("appUpdatesMessage").textContent = error.message;
   } finally {
     btn.disabled = false;
+  }
+});
+
+async function loadAccountManagement() {
+  if (!adminState.token) return null;
+  const data = await adminApi("/api/admin/account-management");
+  adminState.accountMgmtData = data;
+  renderAccountManagement();
+  return data;
+}
+
+function renderAccountManagement() {
+  const data = adminState.accountMgmtData || {};
+  const pendingDeletions = Array.isArray(data.pendingDeletions) ? data.pendingDeletions : [];
+  const deactivatedUsers = Array.isArray(data.deactivatedUsers) ? data.deactivatedUsers : [];
+
+  const pendingListEl = $("adminPendingDeletionsList");
+  if (pendingListEl) {
+    if (!pendingDeletions.length) {
+      pendingListEl.innerHTML = `<div class="app-build-card"><small class="settings-note">No pending 30-day account deletion requests.</small></div>`;
+    } else {
+      pendingListEl.innerHTML = pendingDeletions.map((item) => {
+        const reqDate = item.requestedAt ? new Date(item.requestedAt).toLocaleString() : "Unknown";
+        const schedDate = item.scheduledDeletionAt ? new Date(item.scheduledDeletionAt).toLocaleString() : "Unknown";
+        const now = Date.now();
+        const target = new Date(item.scheduledDeletionAt).getTime();
+        const diff = Math.max(0, target - now);
+        const daysLeft = Math.floor(diff / (1000 * 60 * 60 * 24));
+        const hoursLeft = Math.floor((diff / (1000 * 60 * 60)) % 24);
+
+        return `
+          <div class="app-build-card">
+            <div class="app-build-head">
+              <strong>${escapeHtml(item.displayName)} (@${escapeHtml(item.handle)})</strong>
+              <span class="app-build-badge active">Pending Deletion (${daysLeft}d ${hoursLeft}h left)</span>
+            </div>
+            <div class="app-build-meta">
+              <span>Email: ${escapeHtml(item.email)} · Requested: ${escapeHtml(reqDate)}</span>
+              <span>Scheduled Permanent Deletion: <strong>${escapeHtml(schedDate)}</strong></span>
+            </div>
+            <div class="app-build-actions">
+              <button type="button" class="secondary" data-admin-cancel-deletion="${escapeHtml(item.userId)}">Cancel Deletion Request</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  const deactivatedListEl = $("adminDeactivatedUsersList");
+  if (deactivatedListEl) {
+    if (!deactivatedUsers.length) {
+      deactivatedListEl.innerHTML = `<div class="app-build-card"><small class="settings-note">No temporarily deactivated user accounts.</small></div>`;
+    } else {
+      deactivatedListEl.innerHTML = deactivatedUsers.map((item) => {
+        const deactDate = item.deactivatedAt ? new Date(item.deactivatedAt).toLocaleString() : "Unknown";
+        return `
+          <div class="app-build-card">
+            <div class="app-build-head">
+              <strong>${escapeHtml(item.displayName)} (@${escapeHtml(item.handle)})</strong>
+              <span class="app-build-badge danger">Temporarily Deactivated</span>
+            </div>
+            <div class="app-build-meta">
+              <span>Email: ${escapeHtml(item.email)} · Deactivated At: ${escapeHtml(deactDate)}</span>
+            </div>
+            <div class="app-build-actions">
+              <button type="button" class="primary" data-admin-reactivate="${escapeHtml(item.userId)}">Reactivate Account</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+}
+
+$("refreshAccountMgmtBtn")?.addEventListener("click", async () => {
+  await loadAccountManagement();
+});
+
+document.addEventListener("click", async (event) => {
+  const cancelBtn = event.target.closest("[data-admin-cancel-deletion]");
+  if (cancelBtn) {
+    const userId = cancelBtn.dataset.adminCancelDeletion;
+    if (!confirm("Are you sure you want to cancel the pending 30-day deletion request for this user?")) return;
+    try {
+      const res = await adminApi(`/api/admin/users/${userId}/cancel-deletion`, { method: "POST" });
+      alert(res.message || "Deletion request cancelled.");
+      await loadAccountManagement();
+    } catch (err) {
+      alert(err.message || "Failed to cancel deletion request.");
+    }
+    return;
+  }
+
+  const reactivateBtn = event.target.closest("[data-admin-reactivate]");
+  if (reactivateBtn) {
+    const userId = reactivateBtn.dataset.adminReactivate;
+    if (!confirm("Are you sure you want to reactivate this user account?")) return;
+    try {
+      const res = await adminApi(`/api/admin/users/${userId}/reactivate`, { method: "POST" });
+      alert(res.message || "User account reactivated.");
+      await loadAccountManagement();
+    } catch (err) {
+      alert(err.message || "Failed to reactivate user account.");
+    }
+    return;
   }
 });
 
