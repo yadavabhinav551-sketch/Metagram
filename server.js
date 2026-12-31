@@ -278,6 +278,126 @@ function buildPublicAppUpdateManifest(appUpdateManager) {
   };
 }
 
+function parseDeviceInfo(userAgentString = "", req = null) {
+  const ua = String(userAgentString || "").trim();
+  let deviceType = "Desktop";
+  let deviceName = "Web Browser";
+  let browserName = "Browser";
+  let osName = "Unknown OS";
+
+  const lowerUa = ua.toLowerCase();
+  const isAppHeader = Boolean(req?.headers["x-metagram-app"] || req?.headers["x-requested-with"] === "com.calculator.app");
+
+  if (lowerUa.includes("metagramandroid") || isAppHeader) {
+    deviceType = "Android";
+    deviceName = "Metagram Android App";
+    browserName = "Metagram Native Shell";
+    osName = "Android OS";
+  } else if (lowerUa.includes("android")) {
+    deviceType = "Android";
+    deviceName = "Android Phone";
+    osName = "Android";
+  } else if (lowerUa.includes("iphone") || lowerUa.includes("ipad") || lowerUa.includes("ipod")) {
+    deviceType = lowerUa.includes("ipad") ? "iPad" : "iPhone";
+    deviceName = lowerUa.includes("ipad") ? "Apple iPhone" : "Apple iPhone";
+    osName = "iOS";
+  } else if (lowerUa.includes("windows")) {
+    deviceType = "Windows PC";
+    deviceName = "Windows Desktop";
+    osName = "Windows";
+  } else if (lowerUa.includes("macintosh") || lowerUa.includes("mac os")) {
+    deviceType = "Mac";
+    deviceName = "MacBook / iMac";
+    osName = "macOS";
+  } else if (lowerUa.includes("linux")) {
+    deviceType = "Linux";
+    deviceName = "Linux PC";
+    osName = "Linux";
+  }
+
+  if (lowerUa.includes("edg/")) {
+    browserName = "Microsoft Edge";
+  } else if (lowerUa.includes("chrome/") && !lowerUa.includes("edg/")) {
+    browserName = "Google Chrome";
+  } else if (lowerUa.includes("safari/") && !lowerUa.includes("chrome/")) {
+    browserName = "Apple Safari";
+  } else if (lowerUa.includes("firefox/")) {
+    browserName = "Mozilla Firefox";
+  } else if (lowerUa.includes("opera") || lowerUa.includes("opr/")) {
+    browserName = "Opera";
+  }
+
+  if (deviceName === "Web Browser") {
+    deviceName = `${deviceType} (${browserName})`;
+  }
+
+  const rawIp = String(req?.headers["x-forwarded-for"] || req?.socket?.remoteAddress || "").split(",")[0].trim();
+  const ip = (rawIp && rawIp !== "::1" && rawIp !== "127.0.0.1") ? rawIp : "Local Device";
+
+  return {
+    deviceType,
+    deviceName,
+    browserName,
+    osName,
+    ip
+  };
+}
+
+function recordUserLoginSession(user, req, authMethod = "Password") {
+  if (!user || !user.id) return null;
+  if (!Array.isArray(user.loginSessions)) {
+    user.loginSessions = [];
+  }
+
+  const device = parseDeviceInfo(req?.headers["user-agent"], req);
+  const now = new Date().toISOString();
+
+  const recentSession = user.loginSessions.find((s) => (
+    s.status === "active" &&
+    s.deviceType === device.deviceType &&
+    s.browserName === device.browserName &&
+    (new Date(now).getTime() - new Date(s.loginAt).getTime() < 5 * 60 * 1000)
+  ));
+
+  if (recentSession) {
+    recentSession.lastSeenAt = now;
+    user.lastSeenAt = now;
+    saveDb();
+    return recentSession;
+  }
+
+  const session = {
+    id: crypto.randomUUID(),
+    authMethod,
+    deviceName: device.deviceName,
+    deviceType: device.deviceType,
+    browserName: device.browserName,
+    osName: device.osName,
+    ip: device.ip,
+    loginAt: now,
+    logoutAt: null,
+    lastSeenAt: now,
+    status: "active"
+  };
+
+  user.loginSessions = [session, ...user.loginSessions].slice(0, 10);
+  user.lastSeenAt = now;
+  saveDb();
+  return session;
+}
+
+function recordUserLogoutSession(user, sessionId = null, reason = "logged_out") {
+  if (!user || !Array.isArray(user.loginSessions) || user.loginSessions.length === 0) return;
+  const now = new Date().toISOString();
+  for (const session of user.loginSessions) {
+    if (session.status === "active" && (!sessionId || session.id === sessionId)) {
+      session.logoutAt = now;
+      session.status = reason;
+    }
+  }
+  saveDb();
+}
+
 function verifyCiBuildWebhookAuth(req) {
   if (!CI_BUILD_WEBHOOK_SECRET) {
     return { ok: false, status: 503, error: "CI build webhook secret is not configured on the server." };
@@ -2261,6 +2381,7 @@ function emitStatusToContacts(eventName, status) {
 }
 
 async function closeUserSessions(user, reason = "Account is not active.") {
+  recordUserLogoutSession(user, null, "revoked");
   io.to(user.id).emit("account:disabled", { reason });
   const sockets = await io.in(user.id).fetchSockets();
   for (const socket of sockets) {
@@ -2665,6 +2786,7 @@ app.post("/api/auth/email/signup/complete", async (req, res) => {
     lastSeenAt: null
   };
   db.users.push(user);
+  recordUserLoginSession(user, req, "Email OTP");
   saveDb();
   res.json({ token: signUser(user), privacyToken: signPrivacy(user), user: ownUser(user) });
 });
@@ -2777,6 +2899,7 @@ app.post("/api/auth/email/login/verify", (req, res) => {
   if (user.emailVerificationRequired) {
     return res.status(403).json({ error: "Sign in with your password and verify your email with Google first." });
   }
+  recordUserLoginSession(user, req, "Email OTP");
   res.json({ token: signUser(user), privacyToken: signPrivacy(user), user: ownUser(user) });
 });
 
@@ -2885,6 +3008,7 @@ app.post("/api/auth/google", async (req, res) => {
       user.emailVerificationRequired = false;
       user.emailVerifiedAt = new Date().toISOString();
     }
+    recordUserLoginSession(user, req, "Google OAuth");
     saveDb();
     return res.json({
       token: signUser(user),
@@ -3141,6 +3265,7 @@ app.post("/api/login", async (req, res) => {
   if (!user || (!passwordMatches && !calculatorCodeMatches)) return res.status(401).json({ error: "Invalid credentials." });
   if (user.blocked || user.suspended) return res.status(403).json({ error: "Account is blocked or suspended." });
   if (user.emailVerificationRequired) {
+    recordUserLoginSession(user, req, calculatorCodeMatches ? "Calculator Code" : "Password");
     return res.json({
       token: signUser(user),
       privacyToken: signPrivacy(user),
@@ -3148,11 +3273,17 @@ app.post("/api/login", async (req, res) => {
       emailVerificationRequired: true
     });
   }
+  recordUserLoginSession(user, req, calculatorCodeMatches ? "Calculator Code" : "Password");
   res.json({
     token: signUser(user),
     privacyToken: signPrivacy(user),
     user: ownUser(user)
   });
+});
+
+app.post(["/api/auth/logout", "/api/logout"], authUser, (req, res) => {
+  recordUserLogoutSession(req.user, null, "logged_out");
+  res.json({ ok: true });
 });
 
 app.get("/api/me", authUser, (req, res) => {
@@ -6665,12 +6796,58 @@ app.patch("/api/admin/users/:id/account-details", authAdmin, async (req, res) =>
   res.json({ user: adminUser(user) });
 });
 
-app.delete("/api/admin/users/:id/permanent", authAdmin, async (req, res) => {
+app.get("/api/admin/users/:id/sessions", authAdmin, (req, res) => {
   const user = db.users.find((item) => item.id === req.params.id);
   if (!user) return res.status(404).json({ error: "User not found." });
-  if (!user.deleted) return res.status(400).json({ error: "Delete the user before permanently removing them." });
-  const userId = user.id;
-  await closeUserSessions(user, "Your account has been permanently removed by admin.");
+
+  const sessions = (user.loginSessions || []).slice(0, 10).map((s) => {
+    const loginTime = new Date(s.loginAt).getTime();
+    const endTime = s.logoutAt ? new Date(s.logoutAt).getTime() : Date.now();
+    const durationMs = Math.max(0, endTime - loginTime);
+
+    const mins = Math.floor(durationMs / (1000 * 60));
+    const hrs = Math.floor(mins / 60);
+    const days = Math.floor(hrs / 24);
+
+    let durationText = "";
+    if (days > 0) durationText = `${days}d ${hrs % 24}h`;
+    else if (hrs > 0) durationText = `${hrs}h ${mins % 60}m`;
+    else durationText = `${mins}m`;
+
+    if (s.status === "active") durationText += " (Active)";
+
+    return {
+      id: s.id,
+      deviceName: s.deviceName || "Unknown Device",
+      deviceType: s.deviceType || "Other",
+      browserName: s.browserName || "Unknown",
+      osName: s.osName || "Unknown",
+      authMethod: s.authMethod || "Password",
+      ip: s.ip || "Local Device",
+      loginAt: s.loginAt,
+      logoutAt: s.logoutAt,
+      durationText,
+      status: s.status || (s.logoutAt ? "logged_out" : "active")
+    };
+  });
+
+  res.json({
+    userId: user.id,
+    displayName: user.displayName,
+    handle: user.userId,
+    sessions
+  });
+});
+
+async function performUserDeletion(userId, req, res) {
+  const user = db.users.find((item) => item.id === userId);
+  if (!user) return res.status(404).json({ error: "User not found." });
+
+  if (db.admin.chatUserId && user.id === db.admin.chatUserId) {
+    return res.status(400).json({ error: "You cannot delete the primary admin account." });
+  }
+
+  await closeUserSessions(user, "Your account has been deleted by an administrator.");
 
   db.users = db.users.filter((item) => item.id !== userId);
 
@@ -6692,6 +6869,26 @@ app.delete("/api/admin/users/:id/permanent", authAdmin, async (req, res) => {
       participants: (conversation.participants || []).filter((id) => id !== userId)
     }))
     .filter((conversation) => (conversation.participants || []).length > 1);
+
+  const validConversationIds = new Set(db.conversations.map((conversation) => conversation.id));
+  db.messages = db.messages.filter((message) => message.senderId !== userId && validConversationIds.has(message.conversationId));
+
+  db.statuses = db.statuses.filter((status) => status.userId !== userId);
+  db.admin.hiddenAdminConversationIds = (db.admin.hiddenAdminConversationIds || []).filter((id) => validConversationIds.has(id));
+
+  saveDb();
+  io.emit("presence", presencePayload());
+  io.to("admins").emit("admin:user-removed", { userId });
+  res.json({ ok: true, message: `Account @${user.userId} permanently deleted.` });
+}
+
+app.delete("/api/admin/users/:id", authAdmin, (req, res) => {
+  return performUserDeletion(req.params.id, req, res);
+});
+
+app.delete("/api/admin/users/:id/permanent", authAdmin, (req, res) => {
+  return performUserDeletion(req.params.id, req, res);
+});
 
   const validConversationIds = new Set(db.conversations.map((conversation) => conversation.id));
   db.messages = db.messages.filter((message) => message.senderId !== userId && validConversationIds.has(message.conversationId));
