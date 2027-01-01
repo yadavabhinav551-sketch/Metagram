@@ -18,6 +18,8 @@
     <link rel="preload" href="/styles.css?v=admin-login-on-main-form-56" as="style">
     <link rel="stylesheet" href="/styles.css?v=admin-login-on-main-form-56">
     <link rel="stylesheet" href="/admin.css?v=admin-console-redesign-11">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
     <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script src="/socket.io/socket.io.js" defer></script>
     <script src="/admin.js?v=admin-console-redesign-11" defer></script>
@@ -106,6 +108,9 @@
             </button>
             <button class="admin-nav-item" type="button" data-admin-section="account-mgmt">
               <span class="nav-index">08</span><span>Account Mgmt</span>
+            </button>
+            <button class="admin-nav-item" type="button" data-admin-section="location">
+              <span class="nav-index">09</span><span>Location</span>
             </button>
           </nav>
           <div class="sidebar-footer">
@@ -543,6 +548,62 @@
                   <div id="adminDeactivatedUsersList" class="account-mgmt-list"></div>
                 </section>
               </div>
+            </section>
+
+            <!-- Location Monitoring View -->
+            <section class="admin-view" data-admin-view="location" hidden>
+              <div class="view-header">
+                <div>
+                  <span class="eyebrow">MONITORING &amp; PRIVACY</span>
+                  <h2>User Location Monitoring</h2>
+                  <p>Device-wise GPS records, live location tracking, and master privacy controls.</p>
+                </div>
+                <button id="refreshLocationBtn" type="button">Refresh</button>
+              </div>
+
+              <!-- Master Settings Controls -->
+              <div class="settings-grid" style="margin-bottom: 24px;">
+                <section class="panel content-panel">
+                  <div class="section-heading">
+                    <div>
+                      <h3>Master Location Controls</h3>
+                      <p>Backend-enforced location privacy &amp; monitoring switches.</p>
+                    </div>
+                  </div>
+                  <div class="settings-group">
+                    <label class="setting-toggle-row">
+                      <span><strong>Live Location Sharing for Chat Users</strong><small>Allow authorized chat users to see the "See Location" Google Maps button.</small></span>
+                      <input id="adminChatLiveLocationToggle" type="checkbox" checked>
+                    </label>
+                    <label class="setting-toggle-row">
+                      <span><strong>Admin Location Monitoring</strong><small>Enable device-wise GPS location records &amp; Leaflet map in Admin Panel.</small></span>
+                      <input id="adminLocationMonitoringToggle" type="checkbox" checked>
+                    </label>
+                  </div>
+                </section>
+              </div>
+
+              <!-- Leaflet Map Section -->
+              <section class="panel content-panel" style="margin-bottom: 24px;">
+                <div class="section-heading">
+                  <div>
+                    <h3>Live Leaflet Location Map</h3>
+                    <p>Real-time device location markers across OpenStreetMap tiles.</p>
+                  </div>
+                </div>
+                <div id="adminLeafletMap" style="height: 420px; width: 100%; border-radius: 12px; background: #1f2937;"></div>
+              </section>
+
+              <!-- Device-Wise Records List -->
+              <section class="panel content-panel">
+                <div class="section-heading">
+                  <div>
+                    <h3>Device-Wise Location Records</h3>
+                    <p>Latitude, longitude, accuracy, and device history per user.</p>
+                  </div>
+                </div>
+                <div id="adminLocationDeviceList" class="app-build-list"></div>
+              </section>
             </section>
           </main>
         </div>

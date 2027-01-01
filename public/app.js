@@ -2481,6 +2481,88 @@ function initAccountManagementHandlers() {
   });
 }
 
+let locationWatchId = null;
+let currentChatLocationData = null;
+
+async function sendLocationUpdate(position) {
+  if (!state.user || !position?.coords) return;
+  const { latitude, longitude, accuracy } = position.coords;
+  try {
+    await api("/api/location/update", {
+      method: "POST",
+      body: JSON.stringify({
+        latitude,
+        longitude,
+        accuracy,
+        permissionStatus: "granted"
+      })
+    });
+  } catch (error) {
+    console.warn("Location update submission failed:", error.message || error);
+  }
+}
+
+function initLocationSystem() {
+  if (!("geolocation" in navigator)) return;
+
+  navigator.geolocation.getCurrentPosition(
+    (position) => {
+      sendLocationUpdate(position);
+      if (locationWatchId === null) {
+        locationWatchId = navigator.geolocation.watchPosition(
+          sendLocationUpdate,
+          (err) => console.warn("Watch position error:", err.message),
+          { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 }
+        );
+      }
+    },
+    (error) => {
+      if (error.code === error.PERMISSION_DENIED) {
+        api("/api/location/update", {
+          method: "POST",
+          body: JSON.stringify({ permissionStatus: "denied" })
+        }).catch(() => {});
+      }
+    },
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+  );
+
+  $("seeLocationBtn")?.addEventListener("click", () => {
+    if (!currentChatLocationData?.googleMapsUrl) return;
+    const url = currentChatLocationData.googleMapsUrl;
+    if (window.MetagramAndroidApp?.openExternalUrl) {
+      window.MetagramAndroidApp.openExternalUrl(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  });
+}
+
+async function updateSeeLocationButton() {
+  const btn = $("seeLocationBtn");
+  const label = $("seeLocationLabel");
+  if (!btn) return;
+
+  currentChatLocationData = null;
+  btn.classList.add("hidden");
+
+  if (!state.activeConversation || state.activeConversation.groupId) return;
+
+  const otherId = otherParticipant(state.activeConversation, state.user?.id);
+  if (!otherId) return;
+
+  try {
+    const res = await api(`/api/users/${encodeURIComponent(otherId)}/location`);
+    if (res?.ok && res.googleMapsUrl) {
+      currentChatLocationData = res;
+      if (label) label.textContent = `See Location (${res.statusLabel || "Map"})`;
+      btn.classList.remove("hidden");
+    }
+  } catch {
+    btn.classList.add("hidden");
+  }
+}
+
 function buildUpdateUrl(version = state.updateNotify?.version || 1) {
   return `${location.origin}/?updated=${encodeURIComponent(version)}&t=${Date.now()}`;
 }
@@ -4699,6 +4781,7 @@ function renderHeader() {
     $("callBtn").classList.toggle("active-call", state.call.active && state.call.conversationId === conversation.id);
     $("videoCallBtn").classList.toggle("active-call", state.call.active && state.call.conversationId === conversation.id);
   }
+  updateSeeLocationButton();
   syncChatOptionsMenu();
 }
 

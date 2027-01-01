@@ -38,6 +38,7 @@ import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
@@ -1109,7 +1110,7 @@ class MainActivity : AppCompatActivity() {
         settings.allowFileAccessFromFileURLs = false
         @Suppress("DEPRECATION")
         settings.allowUniversalAccessFromFileURLs = false
-        settings.setGeolocationEnabled(false)
+        settings.setGeolocationEnabled(true)
         settings.mediaPlaybackRequiresUserGesture = false
         settings.cacheMode = if (networkMonitor.isOnline()) {
             WebSettings.LOAD_DEFAULT
@@ -1527,6 +1528,19 @@ class MainActivity : AppCompatActivity() {
                     pendingWebPermissionRequest = null
                     setWebNativeOverlayOpen(false)
                 }
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: GeolocationPermissions.Callback?
+            ) {
+                if (callback == null) return
+                val uri = if (origin != null) Uri.parse(origin) else null
+                if (!MetagramUrlPolicy.isAllowedOrigin(uri)) {
+                    callback.invoke(origin, false, false)
+                    return
+                }
+                callback.invoke(origin, true, true)
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
