@@ -6957,7 +6957,15 @@ function isValidCoordinates(lat, lng) {
 function isLocationFresh(updatedAt, isOnline) {
   if (!updatedAt || !isOnline) return false;
   const ageMs = Date.now() - new Date(updatedAt).getTime();
-  return ageMs <= 15 * 60 * 1000;
+  return ageMs <= 5 * 60 * 1000;
+}
+
+function getLocationStatusLabel(updatedAt, isOnline) {
+  if (!updatedAt) return "Location Unavailable";
+  const ageMs = Date.now() - new Date(updatedAt).getTime();
+  if (isOnline && ageMs <= 5 * 60 * 1000) return "Live Location";
+  if (ageMs <= 24 * 60 * 60 * 1000) return "Last Known Location";
+  return "Stale Location";
 }
 
 app.post("/api/location/update", authUser, (req, res) => {
