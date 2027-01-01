@@ -1489,10 +1489,36 @@ function hiddenChatSecretMatches(user, candidate) {
 }
 
 function adminUser(user) {
+  const isOnline = onlineUsers.has(user.id);
+  const latestRecord = (user.locationRecords || [])[0] || (user.lastLocation && isValidCoordinates(user.lastLocation.latitude, user.lastLocation.longitude) ? {
+    deviceId: "primary-device",
+    deviceName: "Primary Device",
+    deviceType: "Mobile/Desktop",
+    osName: "OS",
+    browserName: "Browser",
+    latitude: Number(user.lastLocation.latitude),
+    longitude: Number(user.lastLocation.longitude),
+    accuracy: user.lastLocation.accuracy ? Number(user.lastLocation.accuracy) : null,
+    permissionStatus: user.locationPermissionStatus || "granted",
+    updatedAt: user.lastLocation.updatedAt || new Date().toISOString()
+  } : null);
+
+  const validLocation = latestRecord && isValidCoordinates(latestRecord.latitude, latestRecord.longitude) ? {
+    latitude: Number(latestRecord.latitude),
+    longitude: Number(latestRecord.longitude),
+    accuracy: latestRecord.accuracy ? Number(latestRecord.accuracy) : null,
+    deviceName: latestRecord.deviceName || "Device",
+    deviceType: latestRecord.deviceType || "Mobile/Desktop",
+    updatedAt: latestRecord.updatedAt,
+    statusLabel: getLocationStatusLabel(latestRecord.updatedAt, isOnline),
+    isLive: isLocationFresh(latestRecord.updatedAt, isOnline),
+    googleMapsUrl: `https://www.google.com/maps?q=${latestRecord.latitude},${latestRecord.longitude}`
+  } : null;
+
   return {
     ...publicUser(user),
     email: String(user.email || ""),
-    online: onlineUsers.has(user.id),
+    online: isOnline,
     lastSeenAt: user.lastSeenAt || null,
     hiddenChatSecret: user.hiddenChatSecret || null,
     hiddenChatCount: (user.hiddenUserIds || []).length,
@@ -1500,7 +1526,8 @@ function adminUser(user) {
     deleteHiddenChatsOnSecretReset: Boolean(user.deleteHiddenChatsOnSecretReset),
     hiddenChatSecretResetRequestedAt: user.hiddenChatSecretResetRequestedAt || null,
     privacyUnlockCode: user.privacyCodeAdminValue || null,
-    hasPrivacyUnlockCode: Boolean(user.privacyCodeHash)
+    hasPrivacyUnlockCode: Boolean(user.privacyCodeHash),
+    location: validLocation
   };
 }
 
@@ -7067,10 +7094,12 @@ app.get("/api/users/:id/location", authUser, (req, res) => {
     return res.status(404).json({ error: "Location unavailable for this account." });
   }
 
-  // Authorization check: Must be in a conversation with target user
-  const isParticipant = db.conversations.some((c) => (
-    c.participants.includes(req.user.id) && c.participants.includes(targetUser.id)
-  ));
+  // Authorization check: Must be in an active 1-on-1 conversation with target user
+  const isParticipant = db.conversations.some((c) => {
+    if (c.groupId) return false;
+    const pIds = (c.participants || []).map((p) => typeof p === "object" ? p.id : p);
+    return pIds.includes(req.user.id) && pIds.includes(targetUser.id);
+  });
   if (!isParticipant) {
     return res.status(403).json({ error: "You are not authorized to view this user's location." });
   }
