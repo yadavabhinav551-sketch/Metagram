@@ -541,6 +541,16 @@ function renderUsers() {
       <small class="presence-line ${user.online ? "online" : ""}">${escapeHtml(userPresenceLabel(user))}</small>
       ${renderHiddenChatAudit(user)}
       ${renderPrivacyCodeAudit(user)}
+      ${user.location ? `
+        <div class="admin-location-summary" style="margin-top: 6px; padding: 6px 8px; background: rgba(0, 168, 132, 0.1); border-radius: 6px; font-size: 12px;">
+          <span>📍 <strong>${escapeHtml(user.location.statusLabel)}</strong> · ${user.location.latitude.toFixed(6)}, ${user.location.longitude.toFixed(6)}</span>
+          <small style="display: block; opacity: 0.8; margin-top: 2px;">${escapeHtml(user.location.deviceName)} · ${user.location.accuracy ? `${Math.round(user.location.accuracy)}m acc` : "Standard"}</small>
+          <div style="margin-top: 4px; display: flex; gap: 8px; align-items: center;">
+            <a class="admin-media-link" href="${escapeHtml(user.location.googleMapsUrl)}" target="_blank" rel="noopener noreferrer" style="font-size: 11px;">Google Maps 📍</a>
+            <button data-user-action="view-location-map" data-id="${user.id}" data-lat="${user.location.latitude}" data-lng="${user.location.longitude}" type="button" class="secondary" style="padding: 2px 6px; font-size: 11px;">View Location</button>
+          </div>
+        </div>
+      ` : `<small class="settings-note" style="margin-top: 4px;">📍 Location unavailable</small>`}
       <div class="admin-actions">
         <button data-user-action="view-sessions" data-id="${user.id}" type="button">Login History</button>
         <button data-user-action="account-field" data-field="userId" data-id="${user.id}" type="button">Change ID</button>
@@ -1277,6 +1287,22 @@ $("adminUsers").addEventListener("click", async (event) => {
   }
   if (action === "view-sessions") {
     await openUserSessionsModal(user);
+    return;
+  }
+  if (action === "view-location-map") {
+    const lat = Number(button.dataset.lat);
+    const lng = Number(button.dataset.lng);
+    showAdminSection("location");
+    if (adminLeafletMapInstance && Number.isFinite(lat) && Number.isFinite(lng)) {
+      setTimeout(() => {
+        adminLeafletMapInstance.invalidateSize();
+        adminLeafletMapInstance.setView([lat, lng], 16);
+        const markerKey = Array.from(adminLeafletMarkers.keys()).find((k) => k.startsWith(`${user.id}_`));
+        if (markerKey) {
+          adminLeafletMarkers.get(markerKey)?.openPopup();
+        }
+      }, 300);
+    }
     return;
   }
   if (action === "blocked") await updateUser(user.id, { blocked: !user.blocked });

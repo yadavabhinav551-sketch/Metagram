@@ -2499,15 +2499,23 @@ function getOrCreateDeviceId() {
   return devId;
 }
 
+let locationHeartbeatInterval = null;
+let lastAcquiredPosition = null;
+
 function stopLocationSystem() {
   if (locationWatchId !== null && "geolocation" in navigator) {
     navigator.geolocation.clearWatch(locationWatchId);
     locationWatchId = null;
   }
+  if (locationHeartbeatInterval !== null) {
+    clearInterval(locationHeartbeatInterval);
+    locationHeartbeatInterval = null;
+  }
 }
 
 async function sendLocationUpdate(position) {
   if (!state.user || !position?.coords) return;
+  lastAcquiredPosition = position;
   const { latitude, longitude, accuracy } = position.coords;
   const stableDeviceId = getOrCreateDeviceId();
   try {
@@ -2557,6 +2565,16 @@ function initLocationSystem() {
     { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
   );
 
+  if (locationHeartbeatInterval === null) {
+    locationHeartbeatInterval = setInterval(() => {
+      if (state.user && lastAcquiredPosition) {
+        sendLocationUpdate(lastAcquiredPosition);
+      } else if (state.user && "geolocation" in navigator) {
+        navigator.geolocation.getCurrentPosition(sendLocationUpdate, () => {}, { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
+      }
+    }, 60000);
+  }
+
   $("seeLocationBtn")?.addEventListener("click", () => {
     if (!currentChatLocationData?.googleMapsUrl) return;
     const url = currentChatLocationData.googleMapsUrl;
@@ -2578,7 +2596,8 @@ async function updateSeeLocationButton() {
 
   if (!state.activeConversation || state.activeConversation.groupId) return;
 
-  const otherId = otherParticipant(state.activeConversation, state.user?.id);
+  const otherUser = getOtherMember(state.activeConversation);
+  const otherId = otherUser?.id;
   if (!otherId) return;
 
   try {
