@@ -550,7 +550,7 @@ function renderUsers() {
             <button data-user-action="view-location-map" data-id="${user.id}" data-lat="${user.location.latitude}" data-lng="${user.location.longitude}" type="button" class="secondary" style="padding: 2px 6px; font-size: 11px;">View Location</button>
           </div>
         </div>
-      ` : `<small class="settings-note" style="margin-top: 4px;">📍 Location unavailable</small>`}
+      ` : `<small class="settings-note" style="margin-top: 4px;">📍 ${escapeHtml(user.locationUnavailabilityReason || "Location unavailable")}</small>`}
       <div class="admin-actions">
         <button data-user-action="view-sessions" data-id="${user.id}" type="button">Login History</button>
         <button data-user-action="account-field" data-field="userId" data-id="${user.id}" type="button">Change ID</button>
