@@ -6981,7 +6981,11 @@ app.post("/api/location/update", authUser, (req, res) => {
     req.user.locationRecords = [];
   }
 
-  const session = (req.user.loginSessions || []).find((s) => s.id === deviceId || s.status === "active") || req.user.loginSessions?.[0];
+  let session = (req.user.loginSessions || []).find((s) => s.id === deviceId || s.status === "active") || req.user.loginSessions?.[0];
+  if (!session) {
+    session = recordUserLoginSession(req.user, req, "Active Session");
+  }
+
   const deviceName = session ? session.deviceName : "Active Device";
   const deviceType = session ? session.deviceType : "Mobile/Desktop";
   const osName = session ? session.osName : "OS";
@@ -7013,13 +7017,22 @@ app.post("/api/location/update", authUser, (req, res) => {
   req.user.lastLocation = { latitude: nLat, longitude: nLng, accuracy: nAcc, updatedAt: now };
   saveDb();
 
-  // Socket.IO Broadcast to authorized clients if settings permit
+  // Socket.IO Broadcast to Admin if enabled
   if (db.admin.adminLocationMonitoringEnabled !== false) {
     io.to("admins").emit("admin:location-updated", {
       userId: req.user.id,
       handle: req.user.userId,
       displayName: req.user.displayName,
       record
+    });
+  }
+
+  // Socket.IO Broadcast to User's room so active chat peers can update See Location button
+  if (db.admin.chatLiveLocationEnabled !== false) {
+    io.to(req.user.id).emit("user:location-updated", {
+      userId: req.user.id,
+      statusLabel: isLocationFresh(now, onlineUsers.has(req.user.id)) ? "Live Location" : "Last Known Location",
+      googleMapsUrl: `https://www.google.com/maps?q=${nLat},${nLng}`
     });
   }
 

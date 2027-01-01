@@ -2076,6 +2076,7 @@ async function bootstrap() {
     }
     showChat();
     checkAccountStatusAndPendingDeletion();
+    initLocationSystem();
     syncNotificationPreferencesToNative();
     notifyAndroidPushBridge({
       type: "auth",
@@ -2487,6 +2488,7 @@ let currentChatLocationData = null;
 async function sendLocationUpdate(position) {
   if (!state.user || !position?.coords) return;
   const { latitude, longitude, accuracy } = position.coords;
+  const activeSessionId = (state.user.loginSessions || [])[0]?.id || localStorage.getItem("metagram_session_id") || "current-device";
   try {
     await api("/api/location/update", {
       method: "POST",
@@ -2494,6 +2496,7 @@ async function sendLocationUpdate(position) {
         latitude,
         longitude,
         accuracy,
+        deviceId: activeSessionId,
         permissionStatus: "granted"
       })
     });
@@ -2503,7 +2506,7 @@ async function sendLocationUpdate(position) {
 }
 
 function initLocationSystem() {
-  if (!("geolocation" in navigator)) return;
+  if (!state.user || !("geolocation" in navigator)) return;
 
   navigator.geolocation.getCurrentPosition(
     (position) => {
