@@ -2485,10 +2485,26 @@ function initAccountManagementHandlers() {
 let locationWatchId = null;
 let currentChatLocationData = null;
 
+function getOrCreateDeviceId() {
+  let devId = localStorage.getItem("metagram_device_id");
+  if (!devId) {
+    devId = `dev_${crypto.randomUUID()}`;
+    localStorage.setItem("metagram_device_id", devId);
+  }
+  return devId;
+}
+
+function stopLocationSystem() {
+  if (locationWatchId !== null && "geolocation" in navigator) {
+    navigator.geolocation.clearWatch(locationWatchId);
+    locationWatchId = null;
+  }
+}
+
 async function sendLocationUpdate(position) {
   if (!state.user || !position?.coords) return;
   const { latitude, longitude, accuracy } = position.coords;
-  const activeSessionId = (state.user.loginSessions || [])[0]?.id || localStorage.getItem("metagram_session_id") || "current-device";
+  const stableDeviceId = getOrCreateDeviceId();
   try {
     await api("/api/location/update", {
       method: "POST",
@@ -2496,7 +2512,7 @@ async function sendLocationUpdate(position) {
         latitude,
         longitude,
         accuracy,
-        deviceId: activeSessionId,
+        deviceId: stableDeviceId,
         permissionStatus: "granted"
       })
     });
@@ -2507,6 +2523,10 @@ async function sendLocationUpdate(position) {
 
 function initLocationSystem() {
   if (!state.user || !("geolocation" in navigator)) return;
+
+  if (localStorage.getItem("metagram_location_denied") === "true") {
+    return;
+  }
 
   navigator.geolocation.getCurrentPosition(
     (position) => {
@@ -2521,6 +2541,8 @@ function initLocationSystem() {
     },
     (error) => {
       if (error.code === error.PERMISSION_DENIED) {
+        localStorage.setItem("metagram_location_denied", "true");
+        stopLocationSystem();
         api("/api/location/update", {
           method: "POST",
           body: JSON.stringify({ permissionStatus: "denied" })

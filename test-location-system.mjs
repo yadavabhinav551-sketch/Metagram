@@ -10,7 +10,15 @@ function isValidCoordinates(lat, lng) {
 function isLocationFresh(updatedAt, isOnline) {
   if (!updatedAt || !isOnline) return false;
   const ageMs = Date.now() - new Date(updatedAt).getTime();
-  return ageMs <= 15 * 60 * 1000;
+  return ageMs <= 5 * 60 * 1000;
+}
+
+function getLocationStatusLabel(updatedAt, isOnline) {
+  if (!updatedAt) return "Location Unavailable";
+  const ageMs = Date.now() - new Date(updatedAt).getTime();
+  if (isOnline && ageMs <= 5 * 60 * 1000) return "Live Location";
+  if (ageMs <= 24 * 60 * 60 * 1000) return "Last Known Location";
+  return "Stale Location";
 }
 
 function buildGoogleMapsUrl(lat, lng) {
@@ -27,13 +35,16 @@ test("Coordinate validation rejects out-of-range or invalid values", () => {
 
 test("Location freshness calculation marks online recent updates as Live", () => {
   const now = new Date().toISOString();
+  const threeMinsAgo = new Date(Date.now() - 3 * 60 * 1000).toISOString();
   const tenMinsAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
-  const twentyMinsAgo = new Date(Date.now() - 20 * 60 * 1000).toISOString();
 
   assert.strictEqual(isLocationFresh(now, true), true);
-  assert.strictEqual(isLocationFresh(tenMinsAgo, true), true);
-  assert.strictEqual(isLocationFresh(twentyMinsAgo, true), false, "Older than 15 mins should be stale");
+  assert.strictEqual(isLocationFresh(threeMinsAgo, true), true);
+  assert.strictEqual(isLocationFresh(tenMinsAgo, true), false, "Older than 5 mins should be Last Known Location");
   assert.strictEqual(isLocationFresh(now, false), false, "Offline user location should not be live");
+  assert.strictEqual(getLocationStatusLabel(now, true), "Live Location");
+  assert.strictEqual(getLocationStatusLabel(tenMinsAgo, true), "Last Known Location");
+  assert.strictEqual(getLocationStatusLabel(now, false), "Last Known Location");
 });
 
 test("Google Maps URL generator produces correct URL format", () => {
