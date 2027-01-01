@@ -2416,18 +2416,24 @@ function renderLocationMonitoring() {
 
     users.forEach((user) => {
       (user.devices || []).forEach((dev) => {
-        if (typeof dev.latitude === "number" && typeof dev.longitude === "number") {
-          const latLng = [dev.latitude, dev.longitude];
+        const lat = Number(dev.latitude);
+        const lng = Number(dev.longitude);
+
+        if (Number.isFinite(lat) && lat >= -90 && lat <= 90 && Number.isFinite(lng) && lng >= -180 && lng <= 180) {
+          const latLng = [lat, lng];
           validCoords.push(latLng);
 
-          const statusBadge = dev.isLive ? "Live Location" : "Last Known Location";
+          const statusBadge = dev.statusLabel || (dev.isLive ? "Live Location" : "Last Known Location");
+          const mapsUrl = dev.googleMapsUrl || `https://www.google.com/maps?q=${lat},${lng}`;
+
           const popupContent = `
             <div style="font-size: 13px; line-height: 1.5; color: #111827;">
               <strong>${escapeHtml(user.displayName)} (@${escapeHtml(user.handle)})</strong><br>
               <small>${escapeHtml(dev.deviceName)} · ${escapeHtml(dev.osName || "")}</small><br>
-              <span>Status: <strong>${statusBadge}</strong></span><br>
+              <span>Lat: <strong>${lat.toFixed(6)}</strong>, Lng: <strong>${lng.toFixed(6)}</strong></span><br>
+              <span>Status: <strong>${escapeHtml(statusBadge)}</strong></span><br>
               <small>Updated: ${dev.updatedAt ? new Date(dev.updatedAt).toLocaleString() : "Unknown"}</small><br>
-              <a href="${escapeHtml(dev.googleMapsUrl)}" target="_blank" rel="noopener noreferrer" style="color: #00a884; font-weight: bold;">Open Google Maps 📍</a>
+              <a href="${escapeHtml(mapsUrl)}" target="_blank" rel="noopener noreferrer" style="color: #00a884; font-weight: bold;">Open Google Maps 📍</a>
             </div>
           `;
 
@@ -2459,15 +2465,36 @@ function renderLocationMonitoring() {
     }
 
     listEl.innerHTML = allDeviceRecords.map(({ user, dev }) => {
+      const lat = Number(dev.latitude);
+      const lng = Number(dev.longitude);
       const updatedTime = dev.updatedAt ? new Date(dev.updatedAt).toLocaleString() : "Unknown";
       const loginTime = dev.lastLoginAt ? new Date(dev.lastLoginAt).toLocaleString() : "Unknown";
       const statusClass = dev.isLive ? "active" : "verified";
-      const statusLabel = dev.isLive ? "Live Location" : "Last Known Location";
+      const statusLabel = dev.statusLabel || (dev.isLive ? "Live Location" : "Last Known Location");
+      const mapsUrl = dev.googleMapsUrl || `https://www.google.com/maps?q=${lat},${lng}`;
 
       return `
         <article class="app-build-card">
           <div class="app-build-head">
             <strong>${escapeHtml(user.displayName)} (@${escapeHtml(user.handle)}) — ${escapeHtml(dev.deviceName)}</strong>
+            <div class="app-build-badges">
+              <span class="app-build-badge ${statusClass}">${escapeHtml(statusLabel)}</span>
+              <span class="app-build-badge">${escapeHtml(dev.deviceType)} · ${escapeHtml(dev.browserName || "Browser")}</span>
+            </div>
+          </div>
+          <div class="app-build-meta">
+            <span>Latitude: <strong>${lat.toFixed(6)}</strong> · Longitude: <strong>${lng.toFixed(6)}</strong> (Accuracy: ${dev.accuracy ? `${Math.round(dev.accuracy)}m` : "Standard"})</span>
+            <span>IP Address: <code>${escapeHtml(dev.ip || "Local Device")}</code> · OS: ${escapeHtml(dev.osName)}</span>
+            <span>Location Updated: ${escapeHtml(updatedTime)} · Last Login: ${escapeHtml(loginTime)}</span>
+          </div>
+          <div class="app-build-actions">
+            <a class="admin-media-link" href="${escapeHtml(mapsUrl)}" target="_blank" rel="noopener noreferrer">Open in Google Maps 📍</a>
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+}
             <div class="app-build-badges">
               <span class="app-build-badge ${statusClass}">${statusLabel}</span>
               <span class="app-build-badge">${escapeHtml(dev.deviceType)} · ${escapeHtml(dev.browserName || "Browser")}</span>
