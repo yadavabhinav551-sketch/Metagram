@@ -2575,6 +2575,13 @@ function initLocationSystem() {
     }, 60000);
   }
 
+  window.__metagramLocationPermissionGranted = () => {
+    localStorage.removeItem("metagram_location_denied");
+    if (state.user) {
+      initLocationSystem();
+    }
+  };
+
   $("seeLocationBtn")?.addEventListener("click", () => {
     if (!currentChatLocationData?.googleMapsUrl) return;
     const url = currentChatLocationData.googleMapsUrl;
