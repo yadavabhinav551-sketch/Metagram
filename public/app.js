@@ -1746,6 +1746,11 @@ function connectSocket() {
     renderConversations();
     renderHeader();
   });
+  state.socket.on("user:location-updated", ({ userId } = {}) => {
+    if (state.activeConversation && otherParticipant(state.activeConversation, state.user?.id) === userId) {
+      updateSeeLocationButton();
+    }
+  });
   state.socket.on("scheduled:updated", (item) => {
     window.__metagramOnScheduledUpdate?.(item);
   });

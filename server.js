@@ -7035,13 +7035,23 @@ app.post("/api/location/update", authUser, (req, res) => {
     });
   }
 
-  // Socket.IO Broadcast to User's room so active chat peers can update See Location button
+  // Socket.IO Broadcast to conversation partners' rooms so active chat peers can update See Location button
   if (db.admin.chatLiveLocationEnabled !== false) {
-    io.to(req.user.id).emit("user:location-updated", {
-      userId: req.user.id,
-      statusLabel: isLocationFresh(now, onlineUsers.has(req.user.id)) ? "Live Location" : "Last Known Location",
-      googleMapsUrl: `https://www.google.com/maps?q=${nLat},${nLng}`
+    const userConversations = db.conversations.filter((c) => !c.groupId && c.participants.includes(req.user.id));
+    const recipientUserIds = new Set();
+    userConversations.forEach((c) => {
+      c.participants.forEach((pid) => {
+        if (pid !== req.user.id) recipientUserIds.add(pid);
+      });
     });
+
+    for (const recipientId of recipientUserIds) {
+      io.to(recipientId).emit("user:location-updated", {
+        userId: req.user.id,
+        statusLabel: getLocationStatusLabel(now, onlineUsers.has(req.user.id)),
+        googleMapsUrl: `https://www.google.com/maps?q=${nLat},${nLng}`
+      });
+    }
   }
 
   res.json({ ok: true, record });
@@ -7077,17 +7087,16 @@ app.get("/api/users/:id/location", authUser, (req, res) => {
   }
 
   const isOnline = onlineUsers.has(targetUser.id);
-  const fresh = isLocationFresh(latestRecord.updatedAt, isOnline);
-  const statusLabel = fresh ? "Live Location" : "Last Known Location";
+  const statusLabel = getLocationStatusLabel(latestRecord.updatedAt, isOnline);
 
   res.json({
     ok: true,
     userId: targetUser.id,
     displayName: targetUser.displayName,
     handle: targetUser.userId,
-    latitude: latestRecord.latitude,
-    longitude: latestRecord.longitude,
-    accuracy: latestRecord.accuracy,
+    latitude: Number(latestRecord.latitude),
+    longitude: Number(latestRecord.longitude),
+    accuracy: latestRecord.accuracy ? Number(latestRecord.accuracy) : null,
     statusLabel,
     updatedAt: latestRecord.updatedAt,
     googleMapsUrl: `https://www.google.com/maps?q=${latestRecord.latitude},${latestRecord.longitude}`
@@ -7103,12 +7112,34 @@ app.get("/api/admin/location", authAdmin, (_req, res) => {
     .filter((u) => !u.deleted)
     .map((u) => {
       const isOnline = onlineUsers.has(u.id);
-      const devices = (u.locationRecords || []).map((r) => {
+
+      let deviceRecords = Array.isArray(u.locationRecords) && u.locationRecords.length > 0
+        ? u.locationRecords
+        : (u.lastLocation && isValidCoordinates(u.lastLocation.latitude, u.lastLocation.longitude) ? [{
+            deviceId: "primary-device",
+            deviceName: "Primary Device",
+            deviceType: "Mobile/Desktop",
+            osName: "OS",
+            browserName: "Browser",
+            latitude: Number(u.lastLocation.latitude),
+            longitude: Number(u.lastLocation.longitude),
+            accuracy: u.lastLocation.accuracy ? Number(u.lastLocation.accuracy) : null,
+            permissionStatus: u.locationPermissionStatus || "granted",
+            updatedAt: u.lastLocation.updatedAt || new Date().toISOString(),
+            lastLoginAt: u.lastSeenAt || new Date().toISOString()
+          }] : []);
+
+      const devices = deviceRecords.map((r) => {
         const fresh = isLocationFresh(r.updatedAt, isOnline);
+        const statusLabel = getLocationStatusLabel(r.updatedAt, isOnline);
         return {
           ...r,
+          latitude: Number(r.latitude),
+          longitude: Number(r.longitude),
+          accuracy: r.accuracy ? Number(r.accuracy) : null,
           isOnline,
           isLive: fresh,
+          statusLabel,
           googleMapsUrl: `https://www.google.com/maps?q=${r.latitude},${r.longitude}`
         };
       });
