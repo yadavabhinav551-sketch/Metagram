@@ -1510,10 +1510,14 @@ function adminUser(user) {
     deviceName: latestRecord.deviceName || "Device",
     deviceType: latestRecord.deviceType || "Mobile/Desktop",
     updatedAt: latestRecord.updatedAt,
-    statusLabel: getLocationStatusLabel(latestRecord.updatedAt, isOnline),
+    statusLabel: getLocationStatusLabel(latestRecord.updatedAt, isOnline, latestRecord.permissionStatus || user.locationPermissionStatus),
     isLive: isLocationFresh(latestRecord.updatedAt, isOnline),
     googleMapsUrl: `https://www.google.com/maps?q=${latestRecord.latitude},${latestRecord.longitude}`
   } : null;
+
+  const unavailabilityReason = user.locationPermissionStatus === "denied"
+    ? "Location permission not granted by user"
+    : (!latestRecord ? "No location recorded yet (waiting for first GPS fix)" : "Location unavailable");
 
   return {
     ...publicUser(user),
@@ -1527,7 +1531,8 @@ function adminUser(user) {
     hiddenChatSecretResetRequestedAt: user.hiddenChatSecretResetRequestedAt || null,
     privacyUnlockCode: user.privacyCodeAdminValue || null,
     hasPrivacyUnlockCode: Boolean(user.privacyCodeHash),
-    location: validLocation
+    location: validLocation,
+    locationUnavailabilityReason: unavailabilityReason
   };
 }
 
@@ -6987,12 +6992,14 @@ function isLocationFresh(updatedAt, isOnline) {
   return ageMs <= 5 * 60 * 1000;
 }
 
-function getLocationStatusLabel(updatedAt, isOnline) {
-  if (!updatedAt) return "Location Unavailable";
+function getLocationStatusLabel(updatedAt, isOnline, permissionStatus) {
+  if (permissionStatus === "denied") return "Location permission not granted";
+  if (!updatedAt) return "No location recorded yet (waiting for first GPS fix)";
   const ageMs = Date.now() - new Date(updatedAt).getTime();
   if (isOnline && ageMs <= 5 * 60 * 1000) return "Live Location";
-  if (ageMs <= 24 * 60 * 60 * 1000) return "Last Known Location";
-  return "Stale Location";
+  if (isOnline && ageMs <= 24 * 60 * 60 * 1000) return "User online — showing last known location";
+  if (!isOnline && ageMs <= 24 * 60 * 60 * 1000) return "User offline — showing last known location";
+  return "Last location expired";
 }
 
 app.post("/api/location/update", authUser, (req, res) => {
