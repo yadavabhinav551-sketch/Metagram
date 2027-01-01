@@ -6948,6 +6948,187 @@ app.patch("/api/admin/users/:id/account-details", authAdmin, async (req, res) =>
   res.json({ user: adminUser(user) });
 });
 
+function isValidCoordinates(lat, lng) {
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  return Number.isFinite(nLat) && nLat >= -90 && nLat <= 90 && Number.isFinite(nLng) && nLng >= -180 && nLng <= 180;
+}
+
+function isLocationFresh(updatedAt, isOnline) {
+  if (!updatedAt || !isOnline) return false;
+  const ageMs = Date.now() - new Date(updatedAt).getTime();
+  return ageMs <= 15 * 60 * 1000;
+}
+
+app.post("/api/location/update", authUser, (req, res) => {
+  const { latitude, longitude, accuracy, permissionStatus, deviceId } = req.body;
+  if (permissionStatus === "denied") {
+    req.user.locationPermissionStatus = "denied";
+    saveDb();
+    return res.json({ ok: true, status: "denied" });
+  }
+
+  if (!isValidCoordinates(latitude, longitude)) {
+    return res.status(400).json({ error: "Invalid latitude or longitude coordinates." });
+  }
+
+  const nLat = Number(latitude);
+  const nLng = Number(longitude);
+  const nAcc = Number.isFinite(Number(accuracy)) ? Number(accuracy) : null;
+  const now = new Date().toISOString();
+
+  if (!Array.isArray(req.user.locationRecords)) {
+    req.user.locationRecords = [];
+  }
+
+  const session = (req.user.loginSessions || []).find((s) => s.id === deviceId || s.status === "active") || req.user.loginSessions?.[0];
+  const deviceName = session ? session.deviceName : "Active Device";
+  const deviceType = session ? session.deviceType : "Mobile/Desktop";
+  const osName = session ? session.osName : "OS";
+  const browserName = session ? session.browserName : "Browser";
+  const recordId = session ? session.id : (deviceId || "default-device");
+
+  const existingIdx = req.user.locationRecords.findIndex((r) => r.deviceId === recordId);
+  const record = {
+    deviceId: recordId,
+    deviceName,
+    deviceType,
+    osName,
+    browserName,
+    latitude: nLat,
+    longitude: nLng,
+    accuracy: nAcc,
+    permissionStatus: "granted",
+    updatedAt: now,
+    lastLoginAt: session ? session.loginAt : now
+  };
+
+  if (existingIdx >= 0) {
+    req.user.locationRecords[existingIdx] = record;
+  } else {
+    req.user.locationRecords = [record, ...req.user.locationRecords].slice(0, 10);
+  }
+
+  req.user.locationPermissionStatus = "granted";
+  req.user.lastLocation = { latitude: nLat, longitude: nLng, accuracy: nAcc, updatedAt: now };
+  saveDb();
+
+  // Socket.IO Broadcast to authorized clients if settings permit
+  if (db.admin.adminLocationMonitoringEnabled !== false) {
+    io.to("admins").emit("admin:location-updated", {
+      userId: req.user.id,
+      handle: req.user.userId,
+      displayName: req.user.displayName,
+      record
+    });
+  }
+
+  res.json({ ok: true, record });
+});
+
+app.get("/api/users/:id/location", authUser, (req, res) => {
+  if (db.admin.chatLiveLocationEnabled === false) {
+    return res.status(403).json({ error: "Live Location sharing for Chat Users is currently disabled by Administrator." });
+  }
+
+  const targetUser = db.users.find((u) => u.id === req.params.id);
+  if (!targetUser || targetUser.deleted || targetUser.blocked || targetUser.suspended || targetUser.accountStatus === "deactivated") {
+    return res.status(404).json({ error: "Location unavailable for this account." });
+  }
+
+  // Authorization check: Must be in a conversation with target user
+  const isParticipant = db.conversations.some((c) => (
+    c.participants.includes(req.user.id) && c.participants.includes(targetUser.id)
+  ));
+  if (!isParticipant) {
+    return res.status(403).json({ error: "You are not authorized to view this user's location." });
+  }
+
+  const latestRecord = (targetUser.locationRecords || [])[0] || (targetUser.lastLocation ? {
+    latitude: targetUser.lastLocation.latitude,
+    longitude: targetUser.lastLocation.longitude,
+    accuracy: targetUser.lastLocation.accuracy,
+    updatedAt: targetUser.lastLocation.updatedAt
+  } : null);
+
+  if (!latestRecord || !isValidCoordinates(latestRecord.latitude, latestRecord.longitude)) {
+    return res.status(404).json({ error: "Location unavailable." });
+  }
+
+  const isOnline = onlineUsers.has(targetUser.id);
+  const fresh = isLocationFresh(latestRecord.updatedAt, isOnline);
+  const statusLabel = fresh ? "Live Location" : "Last Known Location";
+
+  res.json({
+    ok: true,
+    userId: targetUser.id,
+    displayName: targetUser.displayName,
+    handle: targetUser.userId,
+    latitude: latestRecord.latitude,
+    longitude: latestRecord.longitude,
+    accuracy: latestRecord.accuracy,
+    statusLabel,
+    updatedAt: latestRecord.updatedAt,
+    googleMapsUrl: `https://www.google.com/maps?q=${latestRecord.latitude},${latestRecord.longitude}`
+  });
+});
+
+app.get("/api/admin/location", authAdmin, (_req, res) => {
+  if (db.admin.adminLocationMonitoringEnabled === false) {
+    return res.status(403).json({ error: "Admin Location Monitoring is currently turned OFF in Admin Settings." });
+  }
+
+  const locationData = db.users
+    .filter((u) => !u.deleted)
+    .map((u) => {
+      const isOnline = onlineUsers.has(u.id);
+      const devices = (u.locationRecords || []).map((r) => {
+        const fresh = isLocationFresh(r.updatedAt, isOnline);
+        return {
+          ...r,
+          isOnline,
+          isLive: fresh,
+          googleMapsUrl: `https://www.google.com/maps?q=${r.latitude},${r.longitude}`
+        };
+      });
+
+      return {
+        userId: u.id,
+        displayName: u.displayName,
+        handle: u.userId,
+        email: u.email || "No email",
+        isOnline,
+        devices
+      };
+    });
+
+  res.json({
+    chatLiveLocationEnabled: db.admin.chatLiveLocationEnabled !== false,
+    adminLocationMonitoringEnabled: db.admin.adminLocationMonitoringEnabled !== false,
+    users: locationData
+  });
+});
+
+app.patch("/api/admin/location/settings", authAdmin, (req, res) => {
+  const { chatLiveLocationEnabled, adminLocationMonitoringEnabled } = req.body;
+  if (typeof chatLiveLocationEnabled === "boolean") {
+    db.admin.chatLiveLocationEnabled = chatLiveLocationEnabled;
+  }
+  if (typeof adminLocationMonitoringEnabled === "boolean") {
+    db.admin.adminLocationMonitoringEnabled = adminLocationMonitoringEnabled;
+  }
+  saveDb();
+  io.to("admins").emit("admin:location-settings-updated", {
+    chatLiveLocationEnabled: db.admin.chatLiveLocationEnabled !== false,
+    adminLocationMonitoringEnabled: db.admin.adminLocationMonitoringEnabled !== false
+  });
+  res.json({
+    ok: true,
+    chatLiveLocationEnabled: db.admin.chatLiveLocationEnabled !== false,
+    adminLocationMonitoringEnabled: db.admin.adminLocationMonitoringEnabled !== false
+  });
+});
+
 app.get("/api/admin/account-management", authAdmin, (_req, res) => {
   const pendingDeletions = db.users
     .filter((user) => user.deletionRequest && user.deletionRequest.status === "pending")

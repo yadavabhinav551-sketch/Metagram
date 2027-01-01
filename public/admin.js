@@ -43,7 +43,8 @@ const ADMIN_SECTIONS = {
   groups: { title: "Groups", description: "Organize members and manage group spaces." },
   settings: { title: "Settings", description: "Configure access, appearance and platform data." },
   "app-updates": { title: "App Updates", description: "Manage automated GitHub Actions Android builds and release rollouts." },
-  "account-mgmt": { title: "Account Management", description: "Monitor 30-day pending deletions and deactivated accounts." }
+  "account-mgmt": { title: "Account Management", description: "Monitor 30-day pending deletions and deactivated accounts." },
+  location: { title: "User Location Monitoring", description: "Device-wise GPS location records, live updates, and Leaflet map visualization." }
 };
 
 function showAdminSection(sectionName, persist = true) {
@@ -66,6 +67,9 @@ function showAdminSection(sectionName, persist = true) {
   }
   if (section === "account-mgmt" && adminState.token) {
     loadAccountManagement().catch(() => {});
+  }
+  if (section === "location" && adminState.token) {
+    loadLocationMonitoring().catch(() => {});
   }
 }
 
@@ -2343,6 +2347,159 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
+});
+
+let adminLeafletMapInstance = null;
+let adminLeafletMarkers = new Map();
+
+async function loadLocationMonitoring() {
+  if (!adminState.token) return null;
+  try {
+    const data = await adminApi("/api/admin/location");
+    adminState.locationData = data;
+
+    if ($("adminChatLiveLocationToggle")) {
+      $("adminChatLiveLocationToggle").checked = Boolean(data.chatLiveLocationEnabled);
+    }
+    if ($("adminLocationMonitoringToggle")) {
+      $("adminLocationMonitoringToggle").checked = Boolean(data.adminLocationMonitoringEnabled);
+    }
+
+    renderLocationMonitoring();
+    return data;
+  } catch (error) {
+    alert(error.message || "Could not load location monitoring data.");
+  }
+}
+
+function initAdminLeafletMap(initialLat = 20.5937, initialLng = 78.9629, zoom = 5) {
+  if (adminLeafletMapInstance || !window.L || !$("adminLeafletMap")) return;
+
+  adminLeafletMapInstance = L.map("adminLeafletMap").setView([initialLat, initialLng], zoom);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  }).addTo(adminLeafletMapInstance);
+}
+
+function renderLocationMonitoring() {
+  const data = adminState.locationData || {};
+  const users = Array.isArray(data.users) ? data.users : [];
+
+  // 1. Initialize or update Leaflet Map
+  if (window.L && $("adminLeafletMap")) {
+    if (!adminLeafletMapInstance) {
+      initAdminLeafletMap();
+    }
+    // Clear old markers
+    for (const marker of adminLeafletMarkers.values()) {
+      marker.remove();
+    }
+    adminLeafletMarkers.clear();
+
+    const validCoords = [];
+
+    users.forEach((user) => {
+      (user.devices || []).forEach((dev) => {
+        if (typeof dev.latitude === "number" && typeof dev.longitude === "number") {
+          const latLng = [dev.latitude, dev.longitude];
+          validCoords.push(latLng);
+
+          const statusBadge = dev.isLive ? "Live Location" : "Last Known Location";
+          const popupContent = `
+            <div style="font-size: 13px; line-height: 1.5; color: #111827;">
+              <strong>${escapeHtml(user.displayName)} (@${escapeHtml(user.handle)})</strong><br>
+              <small>${escapeHtml(dev.deviceName)} · ${escapeHtml(dev.osName || "")}</small><br>
+              <span>Status: <strong>${statusBadge}</strong></span><br>
+              <small>Updated: ${dev.updatedAt ? new Date(dev.updatedAt).toLocaleString() : "Unknown"}</small><br>
+              <a href="${escapeHtml(dev.googleMapsUrl)}" target="_blank" rel="noopener noreferrer" style="color: #00a884; font-weight: bold;">Open Google Maps 📍</a>
+            </div>
+          `;
+
+          const marker = L.marker(latLng).addTo(adminLeafletMapInstance).bindPopup(popupContent);
+          adminLeafletMarkers.set(`${user.userId}_${dev.deviceId}`, marker);
+        }
+      });
+    });
+
+    if (validCoords.length > 0 && adminLeafletMapInstance) {
+      const bounds = L.latLngBounds(validCoords);
+      adminLeafletMapInstance.fitBounds(bounds, { padding: [50, 50], maxZoom: 15 });
+    }
+  }
+
+  // 2. Render Device-Wise Location List
+  const listEl = $("adminLocationDeviceList");
+  if (listEl) {
+    const allDeviceRecords = [];
+    users.forEach((user) => {
+      (user.devices || []).forEach((dev) => {
+        allDeviceRecords.push({ user, dev });
+      });
+    });
+
+    if (!allDeviceRecords.length) {
+      listEl.innerHTML = `<div class="app-build-card"><small class="settings-note">No device GPS locations recorded yet.</small></div>`;
+      return;
+    }
+
+    listEl.innerHTML = allDeviceRecords.map(({ user, dev }) => {
+      const updatedTime = dev.updatedAt ? new Date(dev.updatedAt).toLocaleString() : "Unknown";
+      const loginTime = dev.lastLoginAt ? new Date(dev.lastLoginAt).toLocaleString() : "Unknown";
+      const statusClass = dev.isLive ? "active" : "verified";
+      const statusLabel = dev.isLive ? "Live Location" : "Last Known Location";
+
+      return `
+        <article class="app-build-card">
+          <div class="app-build-head">
+            <strong>${escapeHtml(user.displayName)} (@${escapeHtml(user.handle)}) — ${escapeHtml(dev.deviceName)}</strong>
+            <div class="app-build-badges">
+              <span class="app-build-badge ${statusClass}">${statusLabel}</span>
+              <span class="app-build-badge">${escapeHtml(dev.deviceType)} · ${escapeHtml(dev.browserName || "Browser")}</span>
+            </div>
+          </div>
+          <div class="app-build-meta">
+            <span>Coordinates: <strong>${dev.latitude.toFixed(6)}, ${dev.longitude.toFixed(6)}</strong> (Accuracy: ${dev.accuracy ? `${Math.round(dev.accuracy)}m` : "Standard"})</span>
+            <span>IP Address: <code>${escapeHtml(dev.ip || "Local Device")}</code> · OS: ${escapeHtml(dev.osName)}</span>
+            <span>Location Updated: ${escapeHtml(updatedTime)} · Last Login: ${escapeHtml(loginTime)}</span>
+          </div>
+          <div class="app-build-actions">
+            <a class="admin-media-link" href="${escapeHtml(dev.googleMapsUrl)}" target="_blank" rel="noopener noreferrer">Open in Google Maps 📍</a>
+          </div>
+        </article>
+      `;
+    }).join("");
+  }
+}
+
+$("adminChatLiveLocationToggle")?.addEventListener("change", async (event) => {
+  const enabled = event.target.checked;
+  try {
+    await adminApi("/api/admin/location/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ chatLiveLocationEnabled: enabled })
+    });
+  } catch (error) {
+    event.target.checked = !enabled;
+    alert(error.message || "Failed to update chat location sharing setting.");
+  }
+});
+
+$("adminLocationMonitoringToggle")?.addEventListener("change", async (event) => {
+  const enabled = event.target.checked;
+  try {
+    await adminApi("/api/admin/location/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ adminLocationMonitoringEnabled: enabled })
+    });
+  } catch (error) {
+    event.target.checked = !enabled;
+    alert(error.message || "Failed to update admin location monitoring setting.");
+  }
+});
+
+$("refreshLocationBtn")?.addEventListener("click", async () => {
+  await loadLocationMonitoring();
 });
 
 $("disableActiveReleaseBtn")?.addEventListener("click", async () => {
