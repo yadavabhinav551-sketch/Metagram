@@ -69,7 +69,11 @@ function showAdminSection(sectionName, persist = true) {
     loadAccountManagement().catch(() => {});
   }
   if (section === "location" && adminState.token) {
-    loadLocationMonitoring().catch(() => {});
+    loadLocationMonitoring().then(() => {
+      if (adminLeafletMapInstance) {
+        setTimeout(() => adminLeafletMapInstance.invalidateSize(), 200);
+      }
+    }).catch(() => {});
   }
 }
 
@@ -1178,6 +1182,17 @@ function connectAdminSocket() {
       applyAppUpdatesPayload(payload);
     } else {
       loadAppUpdates().catch(() => {});
+    }
+  });
+  adminState.socket.on("admin:location-updated", () => {
+    if (localStorage.getItem("adminSection") === "location") {
+      loadLocationMonitoring().catch(() => {});
+    }
+  });
+  adminState.socket.on("admin:location-settings-updated", (settings) => {
+    if (settings && typeof settings === "object") {
+      if ($("adminChatLiveLocationToggle")) $("adminChatLiveLocationToggle").checked = Boolean(settings.chatLiveLocationEnabled);
+      if ($("adminLocationMonitoringToggle")) $("adminLocationMonitoringToggle").checked = Boolean(settings.adminLocationMonitoringEnabled);
     }
   });
   adminState.socket.on("presence", (presence = []) => {
