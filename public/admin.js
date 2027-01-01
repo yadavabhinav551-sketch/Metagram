@@ -2495,24 +2495,6 @@ function renderLocationMonitoring() {
     }).join("");
   }
 }
-            <div class="app-build-badges">
-              <span class="app-build-badge ${statusClass}">${statusLabel}</span>
-              <span class="app-build-badge">${escapeHtml(dev.deviceType)} · ${escapeHtml(dev.browserName || "Browser")}</span>
-            </div>
-          </div>
-          <div class="app-build-meta">
-            <span>Coordinates: <strong>${dev.latitude.toFixed(6)}, ${dev.longitude.toFixed(6)}</strong> (Accuracy: ${dev.accuracy ? `${Math.round(dev.accuracy)}m` : "Standard"})</span>
-            <span>IP Address: <code>${escapeHtml(dev.ip || "Local Device")}</code> · OS: ${escapeHtml(dev.osName)}</span>
-            <span>Location Updated: ${escapeHtml(updatedTime)} · Last Login: ${escapeHtml(loginTime)}</span>
-          </div>
-          <div class="app-build-actions">
-            <a class="admin-media-link" href="${escapeHtml(dev.googleMapsUrl)}" target="_blank" rel="noopener noreferrer">Open in Google Maps 📍</a>
-          </div>
-        </article>
-      `;
-    }).join("");
-  }
-}
 
 $("adminChatLiveLocationToggle")?.addEventListener("change", async (event) => {
   const enabled = event.target.checked;
