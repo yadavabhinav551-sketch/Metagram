@@ -2582,6 +2582,15 @@ function initLocationSystem() {
     }
   };
 
+  window.requestLocationPermissionFromApp = () => {
+    localStorage.removeItem("metagram_location_denied");
+    if (window.AndroidSession?.requestLocationPermission) {
+      window.AndroidSession.requestLocationPermission();
+    } else if ("geolocation" in navigator) {
+      initLocationSystem();
+    }
+  };
+
   $("seeLocationBtn")?.addEventListener("click", () => {
     if (!currentChatLocationData?.googleMapsUrl) return;
     const url = currentChatLocationData.googleMapsUrl;

@@ -21,6 +21,7 @@
     <string name="permission_camera_message">Metagram needs camera access to take photos and make video calls.</string>
     <string name="permission_mic_message">Metagram needs microphone access to record voice messages and make calls.</string>
     <string name="permission_contacts_message">Metagram only checks the specific contacts you choose to help you find friends.</string>
+    <string name="permission_location_message">Metagram needs location access to share your live location with authorized chat contacts and enable location features.</string>
     <string name="permission_open_settings">Open Settings</string>
     <string name="permission_not_now">Not now</string>
     <string name="download_started">Downloading %1$s…</string>
