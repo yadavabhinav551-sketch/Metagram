@@ -112,6 +112,9 @@
             <button class="admin-nav-item" type="button" data-admin-section="location">
               <span class="nav-index">09</span><span>Location</span>
             </button>
+            <button class="admin-nav-item" type="button" data-admin-section="databases">
+              <span class="nav-index">10</span><span>Databases</span><span id="databasesNavCount" class="nav-count">4</span>
+            </button>
           </nav>
           <div class="sidebar-footer">
             <span class="sidebar-status-dot"></span>
@@ -625,6 +628,45 @@
                   </div>
                 </div>
                 <div id="adminLocationDeviceList" class="app-build-list"></div>
+              </section>
+            </section>
+
+            <!-- Databases Architecture & Failover Management View -->
+            <section class="admin-view" data-admin-view="databases" hidden>
+              <div class="view-header">
+                <div>
+                  <span class="eyebrow">INFRASTRUCTURE &amp; FAILOVER</span>
+                  <h2>Multi-Database Management</h2>
+                  <p>Provider health monitoring, workload allocation, real-time pings, and circuit breakers.</p>
+                </div>
+                <button id="refreshDatabasesBtn" type="button">Refresh Pings 🔄</button>
+              </div>
+
+              <!-- Databases Counts Bar Summary -->
+              <div id="adminDatabasesCountsBar" class="app-build-meta" style="margin-bottom: 24px; padding: 12px 16px; background: rgba(0, 168, 132, 0.08); border-radius: 12px; display: flex; gap: 16px; flex-wrap: wrap; justify-content: space-around; font-size: 13px;">
+                <span>🟢 Healthy DBs: <strong id="cntHealthyDbs" style="color: #00a884;">0</strong></span>
+                <span>🟡 Degraded: <strong id="cntDegradedDbs">0</strong></span>
+                <span>🔴 Unreachable: <strong id="cntUnreachableDbs">0</strong></span>
+                <span>⚙️ Disabled: <strong id="cntDisabledDbs">0</strong></span>
+                <span>⚡ Active Failovers: <strong id="cntFailoverEvents">0</strong></span>
+              </div>
+
+              <!-- Database Cards Grid -->
+              <div id="adminDatabasesGrid" class="settings-grid" style="margin-bottom: 24px;">
+                <div class="app-build-card"><small class="settings-note">Loading multi-database health metrics...</small></div>
+              </div>
+
+              <!-- Database Action Audit Logs -->
+              <section class="panel content-panel">
+                <div class="section-heading">
+                  <div>
+                    <h3>Failover &amp; Database Audit Trail</h3>
+                    <p>Recorded failover events, administrative toggles, and circuit breaker actions.</p>
+                  </div>
+                </div>
+                <div id="adminDatabasesAuditList" class="account-mgmt-list">
+                  <div class="app-build-card"><small class="settings-note">No database administrative actions recorded yet.</small></div>
+                </div>
               </section>
             </section>
           </main>
