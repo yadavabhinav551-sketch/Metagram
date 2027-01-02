@@ -2766,6 +2766,8 @@ function renderDatabasesMonitoring() {
       const statusBadgeClass = isHealthy ? "active" : isDegraded ? "warning" : isDisabled ? "status-logged-out" : "danger";
       const statusLabel = isHealthy ? "Healthy 🟢" : isDegraded ? "Degraded 🟡" : isDisabled ? "Disabled ⚙️" : "Unreachable 🔴";
       const lastCheck = db.lastCheckAt ? new Date(db.lastCheckAt).toLocaleString() : "Never";
+      const cbState = db.circuitBreaker?.state || "HEALTHY";
+      const cbBadgeClass = cbState === "HEALTHY" ? "active" : cbState === "HALF_OPEN" ? "warning" : cbState === "DISABLED" ? "status-logged-out" : "danger";
 
       return `
         <section class="panel content-panel" style="padding: 16px;">
@@ -2774,7 +2776,10 @@ function renderDatabasesMonitoring() {
               <h3>${escapeHtml(db.name)}</h3>
               <p>${escapeHtml(db.provider)} · <strong>${escapeHtml(db.role)}</strong></p>
             </div>
-            <span class="app-build-badge ${statusBadgeClass}">${escapeHtml(statusLabel)}</span>
+            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+              <span class="app-build-badge ${statusBadgeClass}">${escapeHtml(statusLabel)}</span>
+              <span class="app-build-badge ${cbBadgeClass}">CB: ${escapeHtml(cbState)}</span>
+            </div>
           </div>
           <div class="app-build-meta" style="font-size: 12px; line-height: 1.6;">
             <span>Latency: <strong>${db.latencyMs}ms</strong> · Last Ping: ${escapeHtml(lastCheck)}</span>

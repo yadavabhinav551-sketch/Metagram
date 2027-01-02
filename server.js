@@ -7214,6 +7214,7 @@ const databaseRegistry = {
     enabled: true,
     lastCheckAt: null,
     latencyMs: 0,
+    circuitBreaker: { state: "HEALTHY", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
     assignedWorkloads: [
       "Users & Authentication",
       "Login Sessions",
@@ -7235,6 +7236,7 @@ const databaseRegistry = {
     enabled: true,
     lastCheckAt: null,
     latencyMs: 0,
+    circuitBreaker: { state: "HEALTHY", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
     assignedWorkloads: ["Admin Audit Logs", "Master Settings Controls", "CI/CD App Builds"],
     metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
   },
@@ -7247,6 +7249,7 @@ const databaseRegistry = {
     enabled: false,
     lastCheckAt: null,
     latencyMs: 0,
+    circuitBreaker: { state: "DISABLED", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
     assignedWorkloads: ["System Audit Logs", "App Build Metadata", "Analytical Reporting"],
     metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
   },
@@ -7259,6 +7262,7 @@ const databaseRegistry = {
     enabled: false,
     lastCheckAt: null,
     latencyMs: 0,
+    circuitBreaker: { state: "DISABLED", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
     assignedWorkloads: ["Client Offline Outbox Metadata", "Edge Notification Cache"],
     metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
   }
@@ -7280,10 +7284,82 @@ function recordDbAuditLog(action, key, adminId, details) {
   return entry;
 }
 
+function updateCircuitBreakerState(target, isSuccess, errorMsg = null) {
+  const cb = target.circuitBreaker;
+  if (!target.enabled) {
+    cb.state = "DISABLED";
+    target.status = "disabled";
+    return;
+  }
+
+  if (isSuccess) {
+    cb.consecutiveFailures = 0;
+    cb.nextAttemptAt = null;
+    cb.state = "HEALTHY";
+    target.status = "healthy";
+    target.metrics.lastSuccessAt = new Date().toISOString();
+  } else {
+    cb.consecutiveFailures++;
+    target.metrics.errors++;
+    target.metrics.lastError = errorMsg || "Circuit breaker error";
+
+    if (cb.consecutiveFailures >= cb.failureThreshold) {
+      cb.state = "OPEN";
+      cb.nextAttemptAt = Date.now() + cb.cooldownMs;
+      target.status = "unreachable";
+    } else {
+      cb.state = "DEGRADED";
+      target.status = "degraded";
+    }
+  }
+}
+
+function checkCircuitBreakerProbeAllowed(target) {
+  const cb = target.circuitBreaker;
+  if (!target.enabled) return false;
+  if (cb.state === "HEALTHY" || cb.state === "DEGRADED") return true;
+  if (cb.state === "OPEN") {
+    if (cb.nextAttemptAt && Date.now() >= cb.nextAttemptAt) {
+      cb.state = "HALF_OPEN";
+      target.status = "degraded";
+      return true;
+    }
+    return false;
+  }
+  if (cb.state === "HALF_OPEN") return true;
+  return false;
+}
+
+function getNormalizedTursoHttpUrl(rawUrl) {
+  if (!rawUrl) return "";
+  return rawUrl
+    .trim()
+    .replace(/^libsql:\/\//i, "https://")
+    .replace(/^http:\/\//i, "https://");
+}
+
+function parseNeonHttpConfig(rawUrl) {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    return { url: trimmed, authHeader: null };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname;
+    const password = decodeURIComponent(parsed.password || "");
+    const httpsUrl = `https://${host}/sql`;
+    const authHeader = password ? `Bearer ${password}` : null;
+    return { url: httpsUrl, authHeader };
+  } catch {
+    return { url: trimmed, authHeader: null };
+  }
+}
+
 async function pingMongoPrimary() {
   const target = databaseRegistry.mongo_primary;
   if (!target.enabled) {
-    target.status = "disabled";
+    updateCircuitBreakerState(target, false, "Disabled by admin");
     return target;
   }
   const start = Date.now();
@@ -7291,21 +7367,18 @@ async function pingMongoPrimary() {
     if (mongoClient) {
       await mongoClient.db(MONGODB_DB).command({ ping: 1 });
       target.latencyMs = Date.now() - start;
-      target.status = "healthy";
       target.lastCheckAt = new Date().toISOString();
-      target.metrics.lastSuccessAt = target.lastCheckAt;
       target.metrics.reads++;
+      updateCircuitBreakerState(target, true);
     } else {
-      target.status = "degraded";
       target.latencyMs = Date.now() - start;
       target.lastCheckAt = new Date().toISOString();
+      updateCircuitBreakerState(target, false, "Local JSON fallback active");
     }
   } catch (err) {
-    target.status = "unreachable";
     target.latencyMs = Date.now() - start;
-    target.metrics.errors++;
-    target.metrics.lastError = err.message || String(err);
     target.lastCheckAt = new Date().toISOString();
+    updateCircuitBreakerState(target, false, err.message || String(err));
   }
   return target;
 }
@@ -7313,7 +7386,7 @@ async function pingMongoPrimary() {
 async function pingMongoAdmin() {
   const target = databaseRegistry.mongo_admin;
   if (!target.enabled) {
-    target.status = "disabled";
+    updateCircuitBreakerState(target, false, "Disabled by admin");
     return target;
   }
   const start = Date.now();
@@ -7321,22 +7394,18 @@ async function pingMongoAdmin() {
     if (adminMongoClient) {
       await adminMongoClient.db(MONGODB_ADMIN_DB).command({ ping: 1 });
       target.latencyMs = Date.now() - start;
-      target.status = "healthy";
       target.lastCheckAt = new Date().toISOString();
-      target.metrics.lastSuccessAt = target.lastCheckAt;
       target.metrics.reads++;
+      updateCircuitBreakerState(target, true);
     } else {
-      target.status = "unreachable";
       target.latencyMs = 0;
-      target.metrics.lastError = MONGODB_ADMIN_URI ? "Admin MongoDB connection failed" : "MONGODB_ADMIN_URI not configured";
       target.lastCheckAt = new Date().toISOString();
+      updateCircuitBreakerState(target, false, MONGODB_ADMIN_URI ? "Admin MongoDB connection failed" : "MONGODB_ADMIN_URI not configured");
     }
   } catch (err) {
-    target.status = "unreachable";
     target.latencyMs = Date.now() - start;
-    target.metrics.errors++;
-    target.metrics.lastError = err.message || String(err);
     target.lastCheckAt = new Date().toISOString();
+    updateCircuitBreakerState(target, false, err.message || String(err));
   }
   return target;
 }
@@ -7345,37 +7414,49 @@ async function pingNeonPostgres() {
   const target = databaseRegistry.neon_postgres;
   if (!NEON_DATABASE_URL) {
     target.status = "disabled";
+    target.circuitBreaker.state = "DISABLED";
     target.metrics.lastError = "NEON_DATABASE_URL environment variable not configured";
     target.lastCheckAt = new Date().toISOString();
     return target;
   }
   if (!target.enabled) {
-    target.status = "disabled";
+    updateCircuitBreakerState(target, false, "Disabled by admin");
     return target;
   }
+
+  if (!checkCircuitBreakerProbeAllowed(target)) {
+    target.lastCheckAt = new Date().toISOString();
+    return target;
+  }
+
+  const neonCfg = parseNeonHttpConfig(NEON_DATABASE_URL);
+  if (!neonCfg || !neonCfg.url) {
+    updateCircuitBreakerState(target, false, "Invalid NEON_DATABASE_URL format");
+    target.lastCheckAt = new Date().toISOString();
+    return target;
+  }
+
   const start = Date.now();
   try {
-    const res = await fetch(NEON_DATABASE_URL, {
+    const headers = { "Content-Type": "application/json" };
+    if (neonCfg.authHeader) headers["Authorization"] = neonCfg.authHeader;
+
+    const res = await fetch(neonCfg.url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ query: "SELECT 1;" }),
       signal: AbortSignal.timeout(5000)
     });
     target.latencyMs = Date.now() - start;
     if (res.ok) {
-      target.status = "healthy";
-      target.metrics.lastSuccessAt = new Date().toISOString();
       target.metrics.reads++;
+      updateCircuitBreakerState(target, true);
     } else {
-      target.status = "degraded";
-      target.metrics.errors++;
-      target.metrics.lastError = `HTTP ${res.status} response from Neon`;
+      updateCircuitBreakerState(target, false, `HTTP ${res.status} response from Neon`);
     }
   } catch (err) {
-    target.status = "unreachable";
     target.latencyMs = Date.now() - start;
-    target.metrics.errors++;
-    target.metrics.lastError = err.message || String(err);
+    updateCircuitBreakerState(target, false, err.message || String(err));
   }
   target.lastCheckAt = new Date().toISOString();
   return target;
@@ -7385,17 +7466,25 @@ async function pingTursoLibsql() {
   const target = databaseRegistry.turso_libsql;
   if (!TURSO_DATABASE_URL) {
     target.status = "disabled";
+    target.circuitBreaker.state = "DISABLED";
     target.metrics.lastError = "TURSO_DATABASE_URL environment variable not configured";
     target.lastCheckAt = new Date().toISOString();
     return target;
   }
   if (!target.enabled) {
-    target.status = "disabled";
+    updateCircuitBreakerState(target, false, "Disabled by admin");
     return target;
   }
+
+  if (!checkCircuitBreakerProbeAllowed(target)) {
+    target.lastCheckAt = new Date().toISOString();
+    return target;
+  }
+
+  const tursoHttpEndpoint = getNormalizedTursoHttpUrl(TURSO_DATABASE_URL);
   const start = Date.now();
   try {
-    const res = await fetch(`${TURSO_DATABASE_URL}/v2/pipeline`, {
+    const res = await fetch(`${tursoHttpEndpoint}/v2/pipeline`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -7406,19 +7495,14 @@ async function pingTursoLibsql() {
     });
     target.latencyMs = Date.now() - start;
     if (res.ok) {
-      target.status = "healthy";
-      target.metrics.lastSuccessAt = new Date().toISOString();
       target.metrics.reads++;
+      updateCircuitBreakerState(target, true);
     } else {
-      target.status = "degraded";
-      target.metrics.errors++;
-      target.metrics.lastError = `HTTP ${res.status} response from Turso`;
+      updateCircuitBreakerState(target, false, `HTTP ${res.status} response from Turso`);
     }
   } catch (err) {
-    target.status = "unreachable";
     target.latencyMs = Date.now() - start;
-    target.metrics.errors++;
-    target.metrics.lastError = err.message || String(err);
+    updateCircuitBreakerState(target, false, err.message || String(err));
   }
   target.lastCheckAt = new Date().toISOString();
   return target;
