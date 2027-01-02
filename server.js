@@ -968,8 +968,23 @@ function validateEnvConfigOnStartup() {
   console.log("-----------------------------------------");
 }
 
+function syncPersistedDatabaseSettings() {
+  if (db?.admin?.disabledDatabases && typeof db.admin.disabledDatabases === "object") {
+    for (const [key, isDisabled] of Object.entries(db.admin.disabledDatabases)) {
+      if (databaseRegistry[key] && key !== "mongo_primary") {
+        databaseRegistry[key].enabled = !isDisabled;
+        if (isDisabled) {
+          databaseRegistry[key].status = "disabled";
+          databaseRegistry[key].circuitBreaker.state = "DISABLED";
+        }
+      }
+    }
+  }
+}
+
 let db = await loadDb();
 validateEnvConfigOnStartup();
+syncPersistedDatabaseSettings();
 
 async function ensureDefaultAdmin() {
   try {
@@ -7700,11 +7715,26 @@ app.post("/api/admin/databases/:key/toggle", authAdmin, async (req, res) => {
   }
 
   target.enabled = !target.enabled;
+
+  if (target.enabled) {
+    target.circuitBreaker.state = "HALF_OPEN";
+    target.circuitBreaker.consecutiveFailures = 0;
+    target.circuitBreaker.nextAttemptAt = null;
+    target.status = "degraded";
+  } else {
+    target.circuitBreaker.state = "DISABLED";
+    target.status = "disabled";
+  }
+
+  if (!db.admin.disabledDatabases) db.admin.disabledDatabases = {};
+  db.admin.disabledDatabases[key] = !target.enabled;
+  saveDb();
+
   const actionName = target.enabled ? "ENABLE_DATABASE" : "DISABLE_DATABASE";
   recordDbAuditLog(actionName, key, req.user?.id, `Database ${target.name} set to enabled=${target.enabled}`);
 
   await runAllDatabasePings();
-  io.to("admins").emit("admin:databases-updated", { key, enabled: target.enabled, status: target.status });
+  io.to("admins").emit("admin:databases-updated", { key, enabled: target.enabled, status: target.status, circuitBreaker: target.circuitBreaker });
 
   res.json({ ok: true, database: target, auditLogs: dbActionAuditLogs });
 });
