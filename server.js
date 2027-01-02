@@ -880,6 +880,8 @@ function normalizeDb(raw = {}) {
     sharedItems: raw.sharedItems || [],
     pushSubscriptions: raw.pushSubscriptions || [],
     fcmTokens: Array.isArray(raw.fcmTokens) ? raw.fcmTokens : [],
+    outboxQueue: Array.isArray(raw.outboxQueue) ? raw.outboxQueue : [],
+    deadLetterQueue: Array.isArray(raw.deadLetterQueue) ? raw.deadLetterQueue : [],
     admin
   };
 }
@@ -7518,6 +7520,137 @@ async function pingTursoLibsql() {
   return target;
 }
 
+const INSTANCE_WORKER_ID = `worker_${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
+let lastOutboxReconciliationAt = null;
+
+function enqueueOutboxItem(workload, targetDbKey, payload) {
+  const item = {
+    id: `out_${crypto.randomUUID()}`,
+    opId: payload.opId || `op_${crypto.randomUUID()}`,
+    workload,
+    targetDbKey,
+    payload,
+    createdAt: new Date().toISOString(),
+    retryCount: 0,
+    maxRetries: 5,
+    lastError: null,
+    nextRetryAt: new Date().toISOString(),
+    workerLeaseId: null,
+    workerLeaseExpiresAt: null,
+    status: "pending"
+  };
+  if (!Array.isArray(db.outboxQueue)) db.outboxQueue = [];
+  db.outboxQueue.push(item);
+  saveDb();
+  return item;
+}
+
+function claimOutboxBatch(workerId, batchSize = 10, leaseMs = 30000) {
+  if (!Array.isArray(db.outboxQueue)) return [];
+  const now = Date.now();
+  const claimed = [];
+
+  for (const item of db.outboxQueue) {
+    if (claimed.length >= batchSize) break;
+    const isPending = item.status === "pending";
+    const isExpiredLease = item.status === "processing" && item.workerLeaseExpiresAt && new Date(item.workerLeaseExpiresAt).getTime() < now;
+    const isReadyForRetry = item.nextRetryAt && new Date(item.nextRetryAt).getTime() <= now;
+
+    if ((isPending || isExpiredLease) && isReadyForRetry) {
+      item.status = "processing";
+      item.workerLeaseId = workerId;
+      item.workerLeaseExpiresAt = new Date(now + leaseMs).toISOString();
+      claimed.push(item);
+    }
+  }
+
+  if (claimed.length > 0) saveDb();
+  return claimed;
+}
+
+async function executeOutboxItem(item) {
+  if (item.targetDbKey === "neon_postgres") {
+    const neonCfg = parseNeonHttpConfig(NEON_DATABASE_URL);
+    if (!neonCfg || !neonCfg.url) throw new Error("Neon DB not configured");
+    const res = await fetch(neonCfg.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Neon-Connection-String": neonCfg.connectionString },
+      body: JSON.stringify({ query: item.payload.sql || "SELECT 1;", params: item.payload.params || [] }),
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!res.ok) throw new Error(`Neon HTTP ${res.status}`);
+    return true;
+  }
+
+  if (item.targetDbKey === "turso_libsql") {
+    const tursoHttpEndpoint = getNormalizedTursoHttpUrl(TURSO_DATABASE_URL);
+    if (!tursoHttpEndpoint || !TURSO_AUTH_TOKEN) throw new Error("Turso DB not configured");
+    const res = await fetch(`${tursoHttpEndpoint}/v2/pipeline`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${TURSO_AUTH_TOKEN}` },
+      body: JSON.stringify({
+        requests: [{
+          type: "execute",
+          stmt: { sql: item.payload.sql || "SELECT 1;", args: item.payload.args || [] }
+        }]
+      }),
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!res.ok) throw new Error(`Turso HTTP ${res.status}`);
+    return true;
+  }
+
+  return true;
+}
+
+async function processOutboxQueueBatch() {
+  const batch = claimOutboxBatch(INSTANCE_WORKER_ID, 10, 30000);
+  if (!batch.length) return;
+
+  for (const item of batch) {
+    const targetDb = databaseRegistry[item.targetDbKey];
+    if (!targetDb || !checkCircuitBreakerProbeAllowed(targetDb)) {
+      item.status = "pending";
+      item.workerLeaseId = null;
+      item.workerLeaseExpiresAt = null;
+      continue;
+    }
+
+    try {
+      await executeOutboxItem(item);
+      item.status = "completed";
+      updateCircuitBreakerState(targetDb, true);
+      db.outboxQueue = db.outboxQueue.filter((i) => i.id !== item.id);
+      lastOutboxReconciliationAt = new Date().toISOString();
+      if (targetDb.metrics) targetDb.metrics.writes++;
+    } catch (err) {
+      item.retryCount = (item.retryCount || 0) + 1;
+      item.lastError = err.message || String(err);
+      updateCircuitBreakerState(targetDb, false, item.lastError);
+
+      if (item.retryCount >= (item.maxRetries || 5)) {
+        item.status = "dead_letter";
+        if (!Array.isArray(db.deadLetterQueue)) db.deadLetterQueue = [];
+        db.deadLetterQueue.unshift(item);
+        db.outboxQueue = db.outboxQueue.filter((i) => i.id !== item.id);
+        recordDbAuditLog("DEAD_LETTER_EVENT", item.targetDbKey, "system", `Op ${item.id} moved to dead-letter queue: ${item.lastError}`);
+      } else {
+        item.status = "pending";
+        const backoffMs = Math.min(300000, Math.pow(2, item.retryCount) * 1000 + Math.random() * 500);
+        item.nextRetryAt = new Date(Date.now() + backoffMs).toISOString();
+        item.workerLeaseId = null;
+        item.workerLeaseExpiresAt = null;
+      }
+    }
+  }
+
+  saveDb();
+}
+
+setInterval(() => {
+  processOutboxQueueBatch().catch((err) => console.warn("Outbox worker error:", err.message));
+}, 15000);
+
 async function runAllDatabasePings() {
   await Promise.allSettled([
     pingMongoPrimary(),
@@ -7537,13 +7670,21 @@ app.get("/api/admin/databases", authAdmin, async (_req, res) => {
     degraded: dbList.filter((d) => d.status === "degraded").length,
     unreachable: dbList.filter((d) => d.status === "unreachable").length,
     disabled: dbList.filter((d) => d.status === "disabled" || !d.enabled).length,
-    failoverEvents: dbActionAuditLogs.filter((l) => l.action.includes("FAILOVER") || l.action.includes("DISABLE")).length
+    failoverEvents: dbActionAuditLogs.filter((l) => l.action.includes("FAILOVER") || l.action.includes("DISABLE")).length,
+    pendingOutboxCount: Array.isArray(db.outboxQueue) ? db.outboxQueue.length : 0,
+    deadLetterCount: Array.isArray(db.deadLetterQueue) ? db.deadLetterQueue.length : 0,
+    lastReconciliationAt: lastOutboxReconciliationAt
   };
 
   res.json({
     counts,
     databases: dbs,
-    auditLogs: dbActionAuditLogs
+    auditLogs: dbActionAuditLogs,
+    outboxStats: {
+      pending: counts.pendingOutboxCount,
+      deadLetter: counts.deadLetterCount,
+      lastReconciliationAt: counts.lastReconciliationAt
+    }
   });
 });
 
