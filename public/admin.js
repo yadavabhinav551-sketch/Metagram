@@ -545,9 +545,10 @@ function renderUsers() {
         <div class="admin-location-summary" style="margin-top: 6px; padding: 6px 8px; background: rgba(0, 168, 132, 0.1); border-radius: 6px; font-size: 12px;">
           <span>📍 <strong>${escapeHtml(user.location.statusLabel)}</strong> · ${user.location.latitude.toFixed(6)}, ${user.location.longitude.toFixed(6)}</span>
           <small style="display: block; opacity: 0.8; margin-top: 2px;">${escapeHtml(user.location.deviceName)} · ${user.location.accuracy ? `${Math.round(user.location.accuracy)}m acc` : "Standard"}</small>
-          <div style="margin-top: 4px; display: flex; gap: 8px; align-items: center;">
+          <div style="margin-top: 4px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
             <a class="admin-media-link" href="${escapeHtml(user.location.googleMapsUrl)}" target="_blank" rel="noopener noreferrer" style="font-size: 11px;">Google Maps 📍</a>
-            <button data-user-action="view-location-map" data-id="${user.id}" data-lat="${user.location.latitude}" data-lng="${user.location.longitude}" type="button" class="secondary" style="padding: 2px 6px; font-size: 11px;">View Location</button>
+            <button data-user-action="view-live-modal" data-id="${user.id}" type="button" class="secondary" style="padding: 2px 6px; font-size: 11px;">View Live Location</button>
+            <button data-user-action="view-location-map" data-id="${user.id}" data-lat="${user.location.latitude}" data-lng="${user.location.longitude}" type="button" class="secondary" style="padding: 2px 6px; font-size: 11px;">View on Leaflet Map</button>
           </div>
         </div>
       ` : `<small class="settings-note" style="margin-top: 4px;">📍 ${escapeHtml(user.locationUnavailabilityReason || "Location unavailable")}</small>`}
@@ -1194,7 +1195,27 @@ function connectAdminSocket() {
       loadAppUpdates().catch(() => {});
     }
   });
-  adminState.socket.on("admin:location-updated", () => {
+  adminState.socket.on("admin:location-updated", (data) => {
+    if (data && data.userId) {
+      const targetUser = adminState.users.find((u) => u.id === data.userId);
+      if (targetUser && data.record) {
+        targetUser.location = {
+          latitude: Number(data.record.latitude),
+          longitude: Number(data.record.longitude),
+          accuracy: data.record.accuracy ? Number(data.record.accuracy) : null,
+          deviceName: data.record.deviceName || "Device",
+          deviceType: data.record.deviceType || "Mobile/Desktop",
+          updatedAt: data.record.updatedAt,
+          statusLabel: data.statusLabel || "Live Location",
+          isLive: true,
+          googleMapsUrl: `https://www.google.com/maps?q=${data.record.latitude},${data.record.longitude}`
+        };
+        renderUsers();
+        if (activeLiveLocationUser && activeLiveLocationUser.id === data.userId) {
+          updateAdminLiveLocationModalUI(activeLiveLocationUser, targetUser.location);
+        }
+      }
+    }
     if (localStorage.getItem("adminSection") === "location") {
       loadLocationMonitoring().catch(() => {});
     }
@@ -1289,6 +1310,10 @@ $("adminUsers").addEventListener("click", async (event) => {
     await openUserSessionsModal(user);
     return;
   }
+  if (action === "view-live-modal") {
+    openAdminLiveLocationModal(user);
+    return;
+  }
   if (action === "view-location-map") {
     const lat = Number(button.dataset.lat);
     const lng = Number(button.dataset.lng);
@@ -1374,6 +1399,99 @@ async function openUserSessionsModal(user) {
 
 $("adminUserSessionsCloseBtn")?.addEventListener("click", () => $("adminUserSessionsModal")?.classList.add("hidden"));
 $("adminUserSessionsDoneBtn")?.addEventListener("click", () => $("adminUserSessionsModal")?.classList.add("hidden"));
+
+let activeLiveLocationUser = null;
+let adminModalLeafletMapInstance = null;
+let adminModalLeafletMarker = null;
+
+function initAdminModalLeafletMap(initialLat, initialLng, zoom = 15) {
+  if (adminModalLeafletMapInstance || !window.L || !$("adminModalLeafletMap")) return;
+  adminModalLeafletMapInstance = L.map("adminModalLeafletMap").setView([initialLat, initialLng], zoom);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  }).addTo(adminModalLeafletMapInstance);
+}
+
+function updateAdminLiveLocationModalUI(user, locationData) {
+  const titleEl = $("adminLiveLocationTitle");
+  const descEl = $("adminLiveLocationDesc");
+  const metaEl = $("adminLiveLocationMeta");
+  const mapsLinkEl = $("adminLiveLocationGoogleMapsLink");
+
+  if (!user || !metaEl) return;
+
+  const loc = locationData || user.location;
+  if (!loc || !Number.isFinite(Number(loc.latitude)) || !Number.isFinite(Number(loc.longitude))) {
+    if (titleEl) titleEl.textContent = `Live Location — ${user.displayName}`;
+    if (descEl) descEl.textContent = `@${user.userId} · Location unavailable`;
+    metaEl.innerHTML = `<span>Status: <strong>${escapeHtml(user.locationUnavailabilityReason || "Location unavailable")}</strong></span>`;
+    if (mapsLinkEl) mapsLinkEl.style.display = "none";
+    return;
+  }
+
+  const lat = Number(loc.latitude);
+  const lng = Number(loc.longitude);
+  const statusLabel = loc.statusLabel || (loc.isLive ? "Live Location" : "Last Known Location");
+  const updatedTime = loc.updatedAt ? new Date(loc.updatedAt).toLocaleString() : "Unknown";
+  const mapsUrl = loc.googleMapsUrl || `https://www.google.com/maps?q=${lat},${lng}`;
+
+  if (titleEl) titleEl.textContent = `Live Location — ${user.displayName}`;
+  if (descEl) descEl.textContent = `@${user.userId} · Real-time tracking`;
+  metaEl.innerHTML = `
+    <span>Status: <strong>${escapeHtml(statusLabel)}</strong></span><br>
+    <span>Latitude: <strong>${lat.toFixed(6)}</strong> · Longitude: <strong>${lng.toFixed(6)}</strong> (Accuracy: ${loc.accuracy ? `${Math.round(loc.accuracy)}m` : "Standard"})</span><br>
+    <small>Device: ${escapeHtml(loc.deviceName || "Mobile/Desktop")} · Updated: ${escapeHtml(updatedTime)}</small>
+  `;
+
+  if (mapsLinkEl) {
+    mapsLinkEl.href = mapsUrl;
+    mapsLinkEl.style.display = "inline-block";
+  }
+
+  if (window.L && $("adminModalLeafletMap")) {
+    if (!adminModalLeafletMapInstance) {
+      initAdminModalLeafletMap(lat, lng, 15);
+    }
+    adminModalLeafletMapInstance.invalidateSize();
+    adminModalLeafletMapInstance.setView([lat, lng], adminModalLeafletMapInstance.getZoom() || 15);
+
+    if (adminModalLeafletMarker) {
+      adminModalLeafletMarker.setLatLng([lat, lng]);
+    } else {
+      adminModalLeafletMarker = L.marker([lat, lng]).addTo(adminModalLeafletMapInstance);
+    }
+    adminModalLeafletMarker.bindPopup(`
+      <strong>${escapeHtml(user.displayName)}</strong><br>
+      <small>${escapeHtml(statusLabel)}</small><br>
+      <small>Lat: ${lat.toFixed(6)}, Lng: ${lng.toFixed(6)}</small>
+    `).openPopup();
+  }
+}
+
+function openAdminLiveLocationModal(user) {
+  activeLiveLocationUser = user;
+  const modal = $("adminLiveLocationModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  updateAdminLiveLocationModalUI(user, user.location);
+  setTimeout(() => {
+    if (adminModalLeafletMapInstance) adminModalLeafletMapInstance.invalidateSize();
+  }, 200);
+}
+
+function closeAdminLiveLocationModal() {
+  activeLiveLocationUser = null;
+  const modal = $("adminLiveLocationModal");
+  if (modal) modal.classList.add("hidden");
+  if (adminModalLeafletMarker) {
+    adminModalLeafletMarker.remove();
+    adminModalLeafletMarker = null;
+  }
+}
+
+$("closeAdminLiveLocationBtn")?.addEventListener("click", closeAdminLiveLocationModal);
+$("closeAdminLiveLocationFooterBtn")?.addEventListener("click", closeAdminLiveLocationModal);
 
 async function deleteUserAccount(user) {
   if (!user || !user.id) return;

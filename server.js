@@ -7059,12 +7059,15 @@ app.post("/api/location/update", authUser, (req, res) => {
   req.user.lastLocation = { latitude: nLat, longitude: nLng, accuracy: nAcc, updatedAt: now };
   saveDb();
 
+  const statusLabel = getLocationStatusLabel(now, true, "granted");
+
   // Socket.IO Broadcast to Admin if enabled
   if (db.admin.adminLocationMonitoringEnabled !== false) {
     io.to("admins").emit("admin:location-updated", {
       userId: req.user.id,
       handle: req.user.userId,
       displayName: req.user.displayName,
+      statusLabel,
       record
     });
   }
