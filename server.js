@@ -957,7 +957,17 @@ async function loadDb() {
   return normalizeDb(initialDb);
 }
 
+function validateEnvConfigOnStartup() {
+  console.log("--- METAGRAM MULTI-DATABASE ENV CHECK ---");
+  console.log(`[MongoDB Primary]: ${MONGODB_URI ? "CONFIGURED (Atlas)" : "NOT CONFIGURED (Using local JSON buffer)"}`);
+  console.log(`[MongoDB Admin]:   ${MONGODB_ADMIN_URI ? "CONFIGURED (Admin Cluster)" : "NOT CONFIGURED (Using app cluster)"}`);
+  console.log(`[Neon Postgres]:   ${NEON_DATABASE_URL ? "CONFIGURED (Secondary Relational)" : "NOT CONFIGURED (Optional)"}`);
+  console.log(`[Turso libSQL]:    ${TURSO_DATABASE_URL ? "CONFIGURED (Secondary Edge)" : "NOT CONFIGURED (Optional)"}`);
+  console.log("-----------------------------------------");
+}
+
 let db = await loadDb();
+validateEnvConfigOnStartup();
 
 async function ensureDefaultAdmin() {
   try {
@@ -7342,17 +7352,15 @@ function parseNeonHttpConfig(rawUrl) {
   if (!rawUrl) return null;
   const trimmed = rawUrl.trim();
   if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
-    return { url: trimmed, authHeader: null };
+    return { url: trimmed, connectionString: trimmed };
   }
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname;
-    const password = decodeURIComponent(parsed.password || "");
     const httpsUrl = `https://${host}/sql`;
-    const authHeader = password ? `Bearer ${password}` : null;
-    return { url: httpsUrl, authHeader };
+    return { url: httpsUrl, connectionString: trimmed };
   } catch {
-    return { url: trimmed, authHeader: null };
+    return { url: trimmed, connectionString: trimmed };
   }
 }
 
@@ -7438,8 +7446,10 @@ async function pingNeonPostgres() {
 
   const start = Date.now();
   try {
-    const headers = { "Content-Type": "application/json" };
-    if (neonCfg.authHeader) headers["Authorization"] = neonCfg.authHeader;
+    const headers = {
+      "Content-Type": "application/json",
+      "Neon-Connection-String": neonCfg.connectionString
+    };
 
     const res = await fetch(neonCfg.url, {
       method: "POST",
