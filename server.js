@@ -55,6 +55,71 @@ const MONGODB_KEEPALIVE_INTERVAL_MS = Number(process.env.MONGODB_KEEPALIVE_INTER
 const NEON_DATABASE_URL = String(process.env.NEON_DATABASE_URL || "").trim();
 const TURSO_DATABASE_URL = String(process.env.TURSO_DATABASE_URL || "").trim();
 const TURSO_AUTH_TOKEN = String(process.env.TURSO_AUTH_TOKEN || "").trim();
+
+// MULTI-DATABASE MANAGEMENT & HEALTH ENGINE REGISTRY
+const databaseRegistry = {
+  mongo_primary: {
+    key: "mongo_primary",
+    name: "MongoDB Atlas Primary",
+    provider: "MongoDB Atlas",
+    role: "Primary (Source of Truth)",
+    status: "healthy",
+    enabled: true,
+    lastCheckAt: null,
+    latencyMs: 0,
+    circuitBreaker: { state: "HEALTHY", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
+    assignedWorkloads: [
+      "Users & Authentication",
+      "Login Sessions",
+      "1-on-1 & Group Messaging",
+      "Delivery & Read Receipts",
+      "Real-time Presence & Socket.IO",
+      "GPS Location Records",
+      "Calls & Call History",
+      "Account Status & Deletions"
+    ],
+    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
+  },
+  mongo_admin: {
+    key: "mongo_admin",
+    name: "MongoDB Atlas Admin",
+    provider: "MongoDB Atlas",
+    role: "Admin Cluster",
+    status: "unknown",
+    enabled: true,
+    lastCheckAt: null,
+    latencyMs: 0,
+    circuitBreaker: { state: "HEALTHY", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
+    assignedWorkloads: ["Admin Audit Logs", "Master Settings Controls", "CI/CD App Builds"],
+    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
+  },
+  neon_postgres: {
+    key: "neon_postgres",
+    name: "Neon PostgreSQL",
+    provider: "Neon Serverless Postgres",
+    role: "Secondary Relational",
+    status: "disabled",
+    enabled: false,
+    lastCheckAt: null,
+    latencyMs: 0,
+    circuitBreaker: { state: "DISABLED", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
+    assignedWorkloads: ["System Audit Logs", "App Build Metadata", "Analytical Reporting"],
+    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
+  },
+  turso_libsql: {
+    key: "turso_libsql",
+    name: "Turso / libSQL",
+    provider: "Turso Edge Database",
+    role: "Secondary Edge",
+    status: "disabled",
+    enabled: false,
+    lastCheckAt: null,
+    latencyMs: 0,
+    circuitBreaker: { state: "DISABLED", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
+    assignedWorkloads: ["Client Offline Outbox Metadata", "Edge Notification Cache"],
+    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
+  }
+};
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:noreply@example.com";
 const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || "BJFx_-apG37EmMF3U9OGhPqb4jIoVAIZwCNB9PdXXCHCSOJ_XeuOT4HSuysiS-mBecx02TQxcdJ6HwP0CwDnA14";
 const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || "JelHbPYGcFGSboEJCZrGfp5c9KTieNwi_ayRsfurjps";
@@ -7231,70 +7296,6 @@ app.get("/api/admin/location", authAdmin, (_req, res) => {
 });
 
 // MULTI-DATABASE MANAGEMENT & HEALTH ENGINE
-const databaseRegistry = {
-  mongo_primary: {
-    key: "mongo_primary",
-    name: "MongoDB Atlas Primary",
-    provider: "MongoDB Atlas",
-    role: "Primary (Source of Truth)",
-    status: "healthy",
-    enabled: true,
-    lastCheckAt: null,
-    latencyMs: 0,
-    circuitBreaker: { state: "HEALTHY", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
-    assignedWorkloads: [
-      "Users & Authentication",
-      "Login Sessions",
-      "1-on-1 & Group Messaging",
-      "Delivery & Read Receipts",
-      "Real-time Presence & Socket.IO",
-      "GPS Location Records",
-      "Calls & Call History",
-      "Account Status & Deletions"
-    ],
-    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
-  },
-  mongo_admin: {
-    key: "mongo_admin",
-    name: "MongoDB Atlas Admin",
-    provider: "MongoDB Atlas",
-    role: "Admin Cluster",
-    status: "unknown",
-    enabled: true,
-    lastCheckAt: null,
-    latencyMs: 0,
-    circuitBreaker: { state: "HEALTHY", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
-    assignedWorkloads: ["Admin Audit Logs", "Master Settings Controls", "CI/CD App Builds"],
-    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
-  },
-  neon_postgres: {
-    key: "neon_postgres",
-    name: "Neon PostgreSQL",
-    provider: "Neon Serverless Postgres",
-    role: "Secondary Relational",
-    status: "disabled",
-    enabled: false,
-    lastCheckAt: null,
-    latencyMs: 0,
-    circuitBreaker: { state: "DISABLED", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
-    assignedWorkloads: ["System Audit Logs", "App Build Metadata", "Analytical Reporting"],
-    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
-  },
-  turso_libsql: {
-    key: "turso_libsql",
-    name: "Turso / libSQL",
-    provider: "Turso Edge Database",
-    role: "Secondary Edge",
-    status: "disabled",
-    enabled: false,
-    lastCheckAt: null,
-    latencyMs: 0,
-    circuitBreaker: { state: "DISABLED", consecutiveFailures: 0, failureThreshold: 3, cooldownMs: 30000, nextAttemptAt: null },
-    assignedWorkloads: ["Client Offline Outbox Metadata", "Edge Notification Cache"],
-    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
-  }
-};
-
 const dbActionAuditLogs = [];
 
 function recordDbAuditLog(action, key, adminId, details) {
