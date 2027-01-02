@@ -2593,7 +2593,7 @@ function initLocationSystem() {
     }
   };
 
-  $("seeLocationBtn")?.addEventListener("click", () => {
+  $("profileSeeLocationBtn")?.addEventListener("click", () => {
     if (!currentChatLocationData?.googleMapsUrl) return;
     const url = currentChatLocationData.googleMapsUrl;
     if (window.MetagramAndroidApp?.openExternalUrl) {
@@ -2605,16 +2605,17 @@ function initLocationSystem() {
 }
 
 async function updateSeeLocationButton() {
-  const btn = $("seeLocationBtn");
-  const label = $("seeLocationLabel");
+  const btn = $("profileSeeLocationBtn");
+  const label = $("profileSeeLocationLabel");
   if (!btn) return;
 
   currentChatLocationData = null;
   btn.classList.add("hidden");
 
-  if (!state.activeConversation || state.activeConversation.groupId) return;
+  const conversation = currentContactDetailsConversation() || state.activeConversation;
+  if (!conversation || conversation.groupId) return;
 
-  const otherUser = getOtherMember(state.activeConversation);
+  const otherUser = getOtherMember(conversation);
   const otherId = otherUser?.id;
   if (!otherId) return;
 
@@ -2622,7 +2623,7 @@ async function updateSeeLocationButton() {
     const res = await api(`/api/users/${encodeURIComponent(otherId)}/location`);
     if (res?.ok && res.googleMapsUrl) {
       currentChatLocationData = res;
-      if (label) label.textContent = `See Location (${res.statusLabel || "Map"})`;
+      if (label) label.textContent = `See Location (${res.statusLabel || "Live Location"})`;
       btn.classList.remove("hidden");
     }
   } catch {
@@ -4940,6 +4941,7 @@ function showContactDetails() {
   }
   $("contactLockChatBtn").textContent = conversation.locked ? "Unlock chat" : "Lock chat";
   $("contactHideChatBtn").textContent = conversation.hidden ? "Unhide chat" : "Hide chat";
+  updateSeeLocationButton();
   $("contactDetailsModal").classList.remove("hidden");
 }
 

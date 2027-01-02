@@ -12,6 +12,8 @@ const state = {
   lastNativeGoogleCredentialAt: 0,
   signupMode: "google_and_otp",
   emailOtpEnabled: true,
+  browserPlusEnabled: true,
+  secretCodeLoginEnabled: false,
   animations: { enabled: true, ambient: true, surfaces: true, accents: true, interactions: true },
   authLoginMethod: "password",
   authMode: "login",
@@ -743,6 +745,22 @@ function loadCachedMessages(conversationId) {
   return readJson(cacheKey(`cachedMessages:${conversationId}`), []);
 }
 
+function saveMessageDraft(conversationId, text) {
+  if (!conversationId || !state.user?.id) return;
+  const key = cacheKey(`draft:${conversationId}:${state.user.id}`);
+  if (text && text.trim()) {
+    localStorage.setItem(key, text);
+  } else {
+    localStorage.removeItem(key);
+  }
+}
+
+function getMessageDraft(conversationId) {
+  if (!conversationId || !state.user?.id) return "";
+  const key = cacheKey(`draft:${conversationId}:${state.user.id}`);
+  return localStorage.getItem(key) || "";
+}
+
 function cacheOfflineUnlockCode(code) {
   if (state.user?.id && /^\d{6}$/.test(code)) {
     localStorage.setItem(cacheKey(`offlinePrivacyCode:${state.user.id}`), code);
@@ -844,6 +862,15 @@ function applySignupMode(mode) {
   }
 }
 
+function applySecretCodeLoginEnabled(enabled) {
+  state.secretCodeLoginEnabled = Boolean(enabled);
+  $("calculatorCodeLoginTab")?.classList.toggle("hidden", !state.secretCodeLoginEnabled);
+  $("loginMethodTabs")?.classList.toggle("hidden", !state.emailOtpEnabled && !state.secretCodeLoginEnabled);
+  if (!state.secretCodeLoginEnabled && state.authLoginMethod === "code") {
+    setAuthLoginMethod("password");
+  }
+}
+
 function applyEmailOtpEnabled(enabled) {
   state.emailOtpEnabled = enabled !== false;
   if (!$("accountChangeMethod").closest("label").classList.contains("hidden")) {
@@ -855,7 +882,7 @@ function applyEmailOtpEnabled(enabled) {
     : "Email-code recovery is disabled. Verify the Google account linked to your verified email.";
   $("recoverPasswordSubmit").classList.toggle("hidden", !state.emailOtpEnabled);
   $("recoverPasswordSubmit").disabled = !state.emailOtpEnabled || !state.passwordResetOtpSent;
-  $("loginMethodTabs").classList.toggle("hidden", !state.emailOtpEnabled);
+  $("loginMethodTabs").classList.toggle("hidden", !state.emailOtpEnabled && !state.secretCodeLoginEnabled);
   $("otpLoginTab").classList.toggle("hidden", !state.emailOtpEnabled);
   $("manualSignupPasswordGroup").classList.toggle("hidden", state.emailOtpEnabled);
   $("manualSignupCheckUserId").classList.toggle("hidden", state.emailOtpEnabled);
@@ -884,11 +911,28 @@ function applyEmailOtpEnabled(enabled) {
 
 function setAuthLoginMethod(method) {
   if (method === "otp" && !state.emailOtpEnabled) method = "password";
-  state.authLoginMethod = method === "otp" ? "otp" : "password";
-  $("passwordLoginTab").classList.toggle("active", state.authLoginMethod === "password");
-  $("otpLoginTab").classList.toggle("active", state.authLoginMethod === "otp");
-  $("loginForm").classList.toggle("hidden", state.authLoginMethod !== "password");
-  $("loginOtpForm").classList.toggle("hidden", state.authLoginMethod !== "otp");
+  if (method === "code" && !state.secretCodeLoginEnabled) method = "password";
+  state.authLoginMethod = method;
+  $("passwordLoginTab")?.classList.toggle("active", state.authLoginMethod === "password");
+  $("otpLoginTab")?.classList.toggle("active", state.authLoginMethod === "otp");
+  $("calculatorCodeLoginTab")?.classList.toggle("active", state.authLoginMethod === "code");
+  $("loginForm")?.classList.toggle("hidden", state.authLoginMethod === "otp");
+  $("loginOtpForm")?.classList.toggle("hidden", state.authLoginMethod !== "otp");
+
+  const passwordInput = $("loginForm")?.querySelector('input[name="password"]');
+  if (passwordInput) {
+    if (state.authLoginMethod === "code") {
+      passwordInput.placeholder = "6-digit Calculator Lock Code";
+      passwordInput.inputMode = "numeric";
+      passwordInput.pattern = "[0-9]{6}";
+      passwordInput.maxLength = 6;
+    } else {
+      passwordInput.placeholder = "Password";
+      passwordInput.removeAttribute("inputMode");
+      passwordInput.removeAttribute("pattern");
+      passwordInput.removeAttribute("maxLength");
+    }
+  }
   $("authError").textContent = "";
   renderGoogleSignInButton("login");
 }
@@ -1685,9 +1729,14 @@ function connectSocket() {
   state.socket.on("app:animations", ({ animations } = {}) => {
     applyAnimationSettings(animations);
   });
-  state.socket.on("app:auth-settings", ({ emailOtpEnabled, signupMode } = {}) => {
+  state.socket.on("app:theme", ({ theme } = {}) => {
+    if (theme) applyCustomTheme(theme);
+  });
+  state.socket.on("app:auth-settings", ({ emailOtpEnabled, signupMode, secretCodeLoginEnabled, browserPlusEnabled } = {}) => {
     if (emailOtpEnabled !== undefined) applyEmailOtpEnabled(emailOtpEnabled);
+    if (browserPlusEnabled !== undefined) applyBrowserPlusEnabled(browserPlusEnabled);
     if (signupMode !== undefined) applySignupMode(signupMode);
+    if (secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(secretCodeLoginEnabled);
   });
   state.socket.on("app:ai-settings", ({ enabled } = {}) => {
     applyVelonaAiGlobalSetting(Boolean(enabled));
@@ -1696,6 +1745,11 @@ function connectSocket() {
     state.presence = presence;
     renderConversations();
     renderHeader();
+  });
+  state.socket.on("user:location-updated", ({ userId } = {}) => {
+    if (state.activeConversation && otherParticipant(state.activeConversation, state.user?.id) === userId) {
+      updateSeeLocationButton();
+    }
   });
   state.socket.on("scheduled:updated", (item) => {
     window.__metagramOnScheduledUpdate?.(item);
@@ -1763,6 +1817,22 @@ function connectSocket() {
     const message = state.messages.find((item) => item.id === messageId);
     if (message) {
       message.reactions = reactions;
+      renderMessages({ preserveScroll: true });
+    }
+    scheduleConversationRefresh();
+  });
+  state.socket.on("message:saved", ({ messageId, savedState }) => {
+    const message = state.messages.find((item) => item.id === messageId);
+    if (message) {
+      message.savedState = savedState;
+      renderMessages({ preserveScroll: true });
+    }
+    scheduleConversationRefresh();
+  });
+  state.socket.on("message:unsaved", ({ messageId, savedState }) => {
+    const message = state.messages.find((item) => item.id === messageId);
+    if (message) {
+      message.savedState = savedState;
       renderMessages({ preserveScroll: true });
     }
     scheduleConversationRefresh();
@@ -2010,6 +2080,8 @@ async function bootstrap() {
       return;
     }
     showChat();
+    checkAccountStatusAndPendingDeletion();
+    initLocationSystem();
     syncNotificationPreferencesToNative();
     notifyAndroidPushBridge({
       type: "auth",
@@ -2112,8 +2184,11 @@ async function checkRequiredUpdate(updateNotify = null) {
     }
     if (config.signupMode !== undefined) applySignupMode(config.signupMode);
     if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
+    if (config.browserPlusEnabled !== undefined) applyBrowserPlusEnabled(config.browserPlusEnabled);
+    if (config.secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(config.secretCodeLoginEnabled);
     if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
     if (config.animations !== undefined) applyAnimationSettings(config.animations);
+    if (config.theme) applyCustomTheme(config.theme);
     if (Array.isArray(config.iceServers) && config.iceServers.length) {
       state.iceServers = config.iceServers;
     }
@@ -2177,29 +2252,384 @@ function applyVelonaAiGlobalSetting(enabled) {
   window.__metagramOnAiSettings?.(isEnabled);
 }
 
+function applyBrowserPlusEnabled(enabled) {
+  state.browserPlusEnabled = enabled !== false;
+  const navItem = document.querySelector('[data-main-tab="browser-plus"]');
+  if (navItem) {
+    navItem.classList.toggle("hidden", !state.browserPlusEnabled);
+  }
+  if (!state.browserPlusEnabled && state.mainTab === "browser-plus") {
+    setMainTab("chats");
+  }
+}
+
+const DEFAULT_THEME_TOKENS = Object.freeze({
+  primary: "#00a884",
+  primaryHover: "#008f6e",
+  bg: "#0b141a",
+  surface: "#111b21",
+  card: "#202c33",
+  cardHover: "#2a3942",
+  textPrimary: "#e9edef",
+  textMuted: "#8696a0",
+  textFaint: "#667781",
+  bubbleOut: "#005c4b",
+  bubbleIn: "#202c33",
+  line: "#222d34",
+  link: "#53bdeb",
+  success: "#00a884",
+  warning: "#ffd279",
+  danger: "#ea4335",
+  info: "#53bdeb"
+});
+
+const THEME_CSS_VAR_MAP = Object.freeze({
+  primary: "--wa-emerald",
+  primaryHover: "--wa-emerald-hover",
+  bg: "--wa-bg",
+  surface: "--wa-surface",
+  card: "--wa-card",
+  cardHover: "--wa-card-hover",
+  textPrimary: "--wa-text-primary",
+  textMuted: "--wa-text-muted",
+  textFaint: "--wa-text-faint",
+  bubbleOut: "--wa-bubble-out",
+  bubbleIn: "--wa-bubble-in",
+  line: "--wa-line",
+  link: "--wa-link",
+  danger: "--wa-danger",
+  warning: "--wa-warning",
+  info: "--wa-info",
+  success: "--wa-success"
+});
+
+function isValidHexColor(color) {
+  return typeof color === "string" && /^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})$/.test(color.trim());
+}
+
+function isDefaultThemeTokens(tokens = {}) {
+  if (!tokens || Object.keys(tokens).length === 0) return true;
+  for (const [key, defaultVal] of Object.entries(DEFAULT_THEME_TOKENS)) {
+    if (tokens[key] && tokens[key].toLowerCase() !== defaultVal.toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyCustomTheme(tokens = {}) {
+  const root = document.documentElement;
+  if (!root) return;
+
+  if (isDefaultThemeTokens(tokens)) {
+    for (const cssVar of Object.values(THEME_CSS_VAR_MAP)) {
+      root.style.removeProperty(cssVar);
+    }
+    return;
+  }
+
+  for (const [key, cssVar] of Object.entries(THEME_CSS_VAR_MAP)) {
+    if (tokens[key] && isValidHexColor(tokens[key])) {
+      root.style.setProperty(cssVar, tokens[key]);
+    } else {
+      root.style.removeProperty(cssVar);
+    }
+  }
+}
+
 async function refreshPublicAnimationSettings() {
   const response = await fetch("/api/app-config", { cache: "no-store" });
   if (!response.ok) throw new Error(`Animation settings request failed (${response.status}).`);
   const config = await response.json();
   if (config.animations) applyAnimationSettings(config.animations);
+  if (config.theme) applyCustomTheme(config.theme);
   if (config.signupMode !== undefined) applySignupMode(config.signupMode);
   if (config.emailOtpEnabled !== undefined) applyEmailOtpEnabled(config.emailOtpEnabled);
+  if (config.browserPlusEnabled !== undefined) applyBrowserPlusEnabled(config.browserPlusEnabled);
+  if (config.secretCodeLoginEnabled !== undefined) applySecretCodeLoginEnabled(config.secretCodeLoginEnabled);
   if (config.velonaAiEnabled !== undefined) applyVelonaAiGlobalSetting(Boolean(config.velonaAiEnabled));
 }
 
-function refreshPublicAnimationSettingsWithLog() {
-  refreshPublicAnimationSettings().catch((error) => {
-    console.warn("Could not refresh website animation preferences:", error);
+let deletionCountdownInterval = null;
+
+function updateDeletionCountdown(scheduledDeletionAt) {
+  const box = $("countdownText");
+  if (!box || !scheduledDeletionAt) return;
+  const now = Date.now();
+  const target = new Date(scheduledDeletionAt).getTime();
+  const diff = Math.max(0, target - now);
+
+  if (diff <= 0) {
+    box.textContent = "00 Days : 00 Hours : 00 Minutes : 00 Seconds (Processing Deletion)";
+    return;
+  }
+
+  const seconds = Math.floor((diff / 1000) % 60);
+  const minutes = Math.floor((diff / (1000 * 60)) % 60);
+  const hours = Math.floor((diff / (1000 * 60 * 60)) % 24);
+  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+
+  const pad = (num) => String(num).padStart(2, "0");
+  box.textContent = `${pad(days)} Days : ${pad(hours)} Hours : ${pad(minutes)} Minutes : ${pad(seconds)} Seconds`;
+}
+
+function startDeletionCountdownTimer(scheduledDeletionAt) {
+  if (deletionCountdownInterval) clearInterval(deletionCountdownInterval);
+  updateDeletionCountdown(scheduledDeletionAt);
+  deletionCountdownInterval = setInterval(() => {
+    updateDeletionCountdown(scheduledDeletionAt);
+  }, 1000);
+}
+
+function checkAccountStatusAndPendingDeletion() {
+  if (!state.user) return;
+
+  // 1. Check if account is temporarily deactivated
+  if (state.user.accountStatus === "deactivated") {
+    $("accountReactivationModal")?.classList.remove("hidden");
+    state.socket?.disconnect();
+    return;
+  }
+
+  // 2. Check if account deletion is pending (30-day grace period)
+  if (state.user.deletionRequest && state.user.deletionRequest.status === "pending") {
+    startDeletionCountdownTimer(state.user.deletionRequest.scheduledDeletionAt);
+    $("accountDeletionPendingModal")?.classList.remove("hidden");
+  }
+}
+
+function initAccountManagementHandlers() {
+  // Deactivation Modal Triggers
+  $("deactivateAccountBtn")?.addEventListener("click", () => {
+    $("deactivatePasswordInput").value = "";
+    $("deactivateMessage").textContent = "";
+    $("accountDeactivationModal")?.classList.remove("hidden");
+  });
+
+  $("closeDeactivateModalBtn")?.addEventListener("click", () => $("accountDeactivationModal")?.classList.add("hidden"));
+  $("cancelDeactivateBtn")?.addEventListener("click", () => $("accountDeactivationModal")?.classList.add("hidden"));
+
+  $("confirmDeactivateBtn")?.addEventListener("click", async () => {
+    const password = $("deactivatePasswordInput").value.trim();
+    $("deactivateMessage").textContent = "Processing account deactivation...";
+    try {
+      const res = await api("/api/account/deactivate", {
+        method: "POST",
+        body: JSON.stringify({ password })
+      });
+      alert(res.message || "Your account has been temporarily deactivated.");
+      localStorage.removeItem("chat_token");
+      location.reload();
+    } catch (err) {
+      $("deactivateMessage").textContent = err.message || "Deactivation failed.";
+    }
+  });
+
+  // Deletion Request Modal Triggers
+  $("deleteAccountBtn")?.addEventListener("click", () => {
+    $("deletePasswordInput").value = "";
+    $("deleteMessage").textContent = "";
+    $("accountDeletionModal")?.classList.remove("hidden");
+  });
+
+  $("closeDeleteModalBtn")?.addEventListener("click", () => $("accountDeletionModal")?.classList.add("hidden"));
+  $("cancelDeleteBtn")?.addEventListener("click", () => $("accountDeletionModal")?.classList.add("hidden"));
+
+  $("confirmDeleteBtn")?.addEventListener("click", async () => {
+    const password = $("deletePasswordInput").value.trim();
+    $("deleteMessage").textContent = "Submitting deletion request...";
+    try {
+      const res = await api("/api/account/delete-request", {
+        method: "POST",
+        body: JSON.stringify({ password })
+      });
+      state.user.deletionRequest = res.deletionRequest;
+      $("accountDeletionModal")?.classList.add("hidden");
+      $("profileModal")?.classList.add("hidden");
+      startDeletionCountdownTimer(res.deletionRequest.scheduledDeletionAt);
+      $("accountDeletionPendingModal")?.classList.remove("hidden");
+    } catch (err) {
+      $("deleteMessage").textContent = err.message || "Deletion request failed.";
+    }
+  });
+
+  // Countdown Login Popup Handlers
+  $("ignoreDeletionBtn")?.addEventListener("click", () => {
+    $("accountDeletionPendingModal")?.classList.add("hidden");
+  });
+
+  $("cancelDeletionRequestBtn")?.addEventListener("click", async () => {
+    if (!confirm("Are you sure you want to cancel your 30-day account deletion request? / क्या आप अकाउंट डिलीट करने का अनुरोध रद्द करना चाहते हैं?")) return;
+    $("pendingDeletionMessage").textContent = "Cancelling deletion request...";
+    try {
+      await api("/api/account/cancel-deletion", { method: "POST" });
+      if (deletionCountdownInterval) clearInterval(deletionCountdownInterval);
+      if (state.user.deletionRequest) state.user.deletionRequest.status = "cancelled";
+      $("accountDeletionPendingModal")?.classList.add("hidden");
+      alert("Account deletion request cancelled successfully. / आपका अकाउंट डिलीट करने का अनुरोध रद्द कर दिया गया है।");
+    } catch (err) {
+      $("pendingDeletionMessage").textContent = err.message || "Could not cancel deletion request.";
+    }
+  });
+
+  // Reactivation Modal Handler
+  $("confirmReactivateBtn")?.addEventListener("click", async () => {
+    $("reactivateMessage").textContent = "Reactivating your account...";
+    try {
+      const res = await api("/api/account/reactivate", { method: "POST" });
+      state.user = res.user;
+      $("accountReactivationModal")?.classList.add("hidden");
+      alert(res.message || "Your account has been reactivated!");
+      location.reload();
+    } catch (err) {
+      $("reactivateMessage").textContent = err.message || "Could not reactivate account.";
+    }
   });
 }
 
-window.addEventListener("focus", refreshPublicAnimationSettingsWithLog);
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refreshPublicAnimationSettingsWithLog();
-});
-window.setInterval(() => {
-  if (!document.hidden) refreshPublicAnimationSettingsWithLog();
-}, 60000);
+let locationWatchId = null;
+let currentChatLocationData = null;
+
+function getOrCreateDeviceId() {
+  let devId = localStorage.getItem("metagram_device_id");
+  if (!devId) {
+    devId = `dev_${crypto.randomUUID()}`;
+    localStorage.setItem("metagram_device_id", devId);
+  }
+  return devId;
+}
+
+let locationHeartbeatInterval = null;
+let lastAcquiredPosition = null;
+
+function stopLocationSystem() {
+  if (locationWatchId !== null && "geolocation" in navigator) {
+    navigator.geolocation.clearWatch(locationWatchId);
+    locationWatchId = null;
+  }
+  if (locationHeartbeatInterval !== null) {
+    clearInterval(locationHeartbeatInterval);
+    locationHeartbeatInterval = null;
+  }
+}
+
+async function sendLocationUpdate(position) {
+  if (!state.user || !position?.coords) return;
+  lastAcquiredPosition = position;
+  const { latitude, longitude, accuracy } = position.coords;
+  const stableDeviceId = getOrCreateDeviceId();
+  try {
+    await api("/api/location/update", {
+      method: "POST",
+      body: JSON.stringify({
+        latitude,
+        longitude,
+        accuracy,
+        deviceId: stableDeviceId,
+        permissionStatus: "granted"
+      })
+    });
+  } catch (error) {
+    console.warn("Location update submission failed:", error.message || error);
+  }
+}
+
+function initLocationSystem() {
+  if (!state.user || !("geolocation" in navigator)) return;
+
+  if (localStorage.getItem("metagram_location_denied") === "true") {
+    return;
+  }
+
+  navigator.geolocation.getCurrentPosition(
+    (position) => {
+      sendLocationUpdate(position);
+      if (locationWatchId === null) {
+        locationWatchId = navigator.geolocation.watchPosition(
+          sendLocationUpdate,
+          (err) => console.warn("Watch position error:", err.message),
+          { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 }
+        );
+      }
+    },
+    (error) => {
+      if (error.code === error.PERMISSION_DENIED) {
+        localStorage.setItem("metagram_location_denied", "true");
+        stopLocationSystem();
+        api("/api/location/update", {
+          method: "POST",
+          body: JSON.stringify({ permissionStatus: "denied" })
+        }).catch(() => {});
+      }
+    },
+    { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+  );
+
+  if (locationHeartbeatInterval === null) {
+    locationHeartbeatInterval = setInterval(() => {
+      if (state.user && "geolocation" in navigator) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => sendLocationUpdate(pos),
+          (err) => console.warn("Periodic GPS heartbeat error:", err.message),
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
+        );
+      }
+    }, 30000);
+  }
+
+  window.__metagramLocationPermissionGranted = () => {
+    localStorage.removeItem("metagram_location_denied");
+    if (state.user) {
+      initLocationSystem();
+    }
+  };
+
+  window.requestLocationPermissionFromApp = () => {
+    localStorage.removeItem("metagram_location_denied");
+    if (window.AndroidSession?.requestLocationPermission) {
+      window.AndroidSession.requestLocationPermission();
+    } else if ("geolocation" in navigator) {
+      initLocationSystem();
+    }
+  };
+
+  $("profileSeeLocationBtn")?.addEventListener("click", () => {
+    if (!currentChatLocationData?.googleMapsUrl) return;
+    const url = currentChatLocationData.googleMapsUrl;
+    if (window.MetagramAndroidApp?.openExternalUrl) {
+      window.MetagramAndroidApp.openExternalUrl(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  });
+}
+
+async function updateSeeLocationButton() {
+  const btn = $("profileSeeLocationBtn");
+  const label = $("profileSeeLocationLabel");
+  if (!btn) return;
+
+  currentChatLocationData = null;
+  btn.classList.add("hidden");
+
+  const conversation = currentContactDetailsConversation() || state.activeConversation;
+  if (!conversation || conversation.groupId) return;
+
+  const otherUser = getOtherMember(conversation);
+  const otherId = otherUser?.id;
+  if (!otherId) return;
+
+  try {
+    const res = await api(`/api/users/${encodeURIComponent(otherId)}/location`);
+    if (res?.ok && res.googleMapsUrl) {
+      currentChatLocationData = res;
+      if (label) label.textContent = `See Location (${res.statusLabel || "Live Location"})`;
+      btn.classList.remove("hidden");
+    }
+  } catch {
+    btn.classList.add("hidden");
+  }
+}
 
 function buildUpdateUrl(version = state.updateNotify?.version || 1) {
   return `${location.origin}/?updated=${encodeURIComponent(version)}&t=${Date.now()}`;
@@ -2618,9 +3048,10 @@ async function blockUser(userId, userName) {
   }
 }
 
-$("notificationToggle")?.addEventListener("change", (event) => {
+$("notificationToggle")?.addEventListener("change", async (event) => {
   if (!state.user) return;
   const nextEnabled = event.target.checked === true;
+  const previousEnabled = state.user.notificationEnabled !== false;
   state.user.notificationEnabled = nextEnabled;
   cacheCurrentUser();
   syncNotificationPreferencesToNative({ requestPermission: nextEnabled });
@@ -2631,20 +3062,71 @@ $("notificationToggle")?.addEventListener("change", (event) => {
       unregisterPushSubscription().catch(() => {});
     }
   }
-  if ($("profileMessage")) {
-    $("profileMessage").textContent = nextEnabled ? "Push notifications enabled." : "Push notifications disabled.";
-    $("profileMessage").classList.add("success-text");
+  try {
+    const result = await api("/api/me", {
+      method: "PATCH",
+      body: JSON.stringify({ notificationEnabled: nextEnabled })
+    });
+    if (result?.user) {
+      state.user = result.user;
+      cacheCurrentUser();
+      const confirmed = state.user.notificationEnabled !== false;
+      $("notificationToggle").checked = confirmed;
+      syncNotificationPreferencesToNative({ requestPermission: confirmed });
+    }
+    if ($("profileMessage")) {
+      $("profileMessage").textContent = nextEnabled ? "Push notifications enabled." : "Push notifications disabled.";
+      $("profileMessage").classList.add("success-text");
+    }
+  } catch (error) {
+    if (error?.offline) {
+      if ($("profileMessage")) {
+        $("profileMessage").textContent = nextEnabled
+          ? "Connect to internet to enable notifications on server."
+          : "Notifications muted on this device. Connect to internet to sync.";
+        $("profileMessage").classList.remove("success-text");
+      }
+      return;
+    }
+    state.user.notificationEnabled = previousEnabled;
+    $("notificationToggle").checked = previousEnabled;
+    cacheCurrentUser();
+    syncNotificationPreferencesToNative({ requestPermission: false });
+    if ($("profileMessage")) {
+      $("profileMessage").textContent = error?.message || "Could not update notification setting.";
+      $("profileMessage").classList.remove("success-text");
+    }
   }
 });
 
-$("showMobileToggle")?.addEventListener("change", (event) => {
+$("showMobileToggle")?.addEventListener("change", async (event) => {
   if (!state.user) return;
   const nextShow = event.target.checked === true;
+  const previousShow = state.user.showMobileNumber !== false;
   state.user.showMobileNumber = nextShow;
   cacheCurrentUser();
-  if ($("profileMessage")) {
-    $("profileMessage").textContent = nextShow ? "Mobile number visible." : "Mobile number hidden.";
-    $("profileMessage").classList.add("success-text");
+  try {
+    const result = await api("/api/me", {
+      method: "PATCH",
+      body: JSON.stringify({ showMobileNumber: nextShow })
+    });
+    if (result?.user) {
+      state.user = result.user;
+      cacheCurrentUser();
+      $("showMobileToggle").checked = state.user.showMobileNumber !== false;
+    }
+    if ($("profileMessage")) {
+      $("profileMessage").textContent = nextShow ? "Mobile number is now visible to other users." : "Mobile number is now hidden from other users.";
+      $("profileMessage").classList.add("success-text");
+    }
+  } catch (error) {
+    state.user.showMobileNumber = previousShow;
+    $("showMobileToggle").checked = previousShow;
+    cacheCurrentUser();
+    if ($("profileMessage")) {
+      $("profileMessage").textContent = error?.message || "Could not update mobile number visibility.";
+      $("profileMessage").classList.remove("success-text");
+    }
   }
 });
 
@@ -3558,12 +4040,37 @@ function openInAppBrowser(rawInput = "https://www.google.com") {
   }
 }
 
+function openBrowserPlus(rawInput = "https://www.google.com") {
+  if (state.browserPlusEnabled === false) {
+    alert("Browser Plus is currently disabled by administrator.");
+    return;
+  }
+  const targetUrl = resolveBrowserTargetUrl(rawInput);
+  console.log("[METAGRAM_BROWSER_PLUS] 2. openBrowserPlus entered, rawInput:", rawInput, "targetUrl:", targetUrl);
+  try {
+    localStorage.setItem("metagramLastBrowserPlusUrl", targetUrl);
+  } catch {}
+  const theme = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  console.log("[METAGRAM_BROWSER_PLUS] 3. window.AndroidNative available:", Boolean(window.AndroidNative));
+  const launchedNative = notifyAndroidNativeBridge({
+    type: "open_browser_plus",
+    url: targetUrl,
+    theme,
+    browserPlusEnabled: state.browserPlusEnabled !== false
+  });
+  console.log("[METAGRAM_BROWSER_PLUS] 3b. notifyAndroidNativeBridge result:", launchedNative);
+  if (!launchedNative && !isAndroidNativeApp()) {
+    window.open(targetUrl, "_blank", "noopener,noreferrer");
+  }
+}
+
 function renderSectionPanel() {
   const title = {
     updates: ["Updates", "Share a status and catch up with your friends."],
     communities: ["Communities", "Your group conversations, all in one place."],
     calls: ["Calls", "Your recent voice and video call history."],
-    browser: ["Browser", "Browse the web directly inside the app."]
+    browser: ["Browser", "Browse the web directly inside the app."],
+    "browser-plus": ["Browser Plus", "Independent multi-tab browser with shortcuts for Snapchat, Instagram, and search."]
   }[state.mainTab];
   if (!title) return;
 
@@ -3598,6 +4105,41 @@ function renderSectionPanel() {
           <div class="browser-shortcuts-grid">
             ${shortcuts.map((item) => `
               <button class="browser-shortcut-btn" type="button" data-browser-url="${escapeHtml(item.url)}">
+                <span class="browser-shortcut-icon">${escapeHtml(item.icon)}</span>
+                <span>
+                  <strong>${escapeHtml(item.name)}</strong>
+                  <small>${escapeHtml(item.subtitle)}</small>
+                </span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+      </section>`;
+    return;
+  }
+
+  if (state.mainTab === "browser-plus") {
+    let savedUrl = "https://www.google.com";
+    try {
+      savedUrl = localStorage.getItem("metagramLastBrowserPlusUrl") || "https://www.google.com";
+    } catch {}
+    const shortcuts = [
+      { name: "Snapchat", subtitle: "web.snapchat.com", icon: "👻", url: "https://web.snapchat.com/" },
+      { name: "Instagram", subtitle: "instagram.com", icon: "📸", url: "https://www.instagram.com" },
+      { name: "Google", subtitle: "google.com", icon: "G", url: "https://www.google.com" },
+      { name: "YouTube", subtitle: "youtube.com", icon: "▶", url: "https://m.youtube.com" }
+    ];
+    $("sectionPanelContent").innerHTML = `
+      <section class="browser-section">
+        <div class="browser-launcher-card">
+          <form id="browserPlusUrlForm" class="browser-search-form">
+            <input id="browserPlusUrlInput" type="search" inputmode="url" placeholder="Search Google or type URL..." autocomplete="off" autocapitalize="none">
+            <button class="primary" type="submit">Go</button>
+          </form>
+          <button class="primary" type="button" data-browser-plus-url="${escapeHtml(savedUrl)}">Open Browser Plus</button>
+          <div class="browser-shortcuts-grid">
+            ${shortcuts.map((item) => `
+              <button class="browser-shortcut-btn" type="button" data-browser-plus-url="${escapeHtml(item.url)}">
                 <span class="browser-shortcut-icon">${escapeHtml(item.icon)}</span>
                 <span>
                   <strong>${escapeHtml(item.name)}</strong>
@@ -3721,7 +4263,8 @@ function renderSectionPanel() {
 }
 
 async function setMainTab(tab) {
-  if (!["chats", "updates", "communities", "calls", "browser"].includes(tab)) return;
+  console.log("[METAGRAM_BROWSER_PLUS] setMainTab called with tab:", tab);
+  if (!["chats", "updates", "communities", "calls", "browser", "browser-plus"].includes(tab)) return;
   let flushTask = null;
   if (tab !== "chats" && state.activeConversation?.id && $("chatView").classList.contains("conversation-open")) {
     const closingConversationId = state.activeConversation.id;
@@ -3774,6 +4317,10 @@ async function setMainTab(tab) {
     if (isAndroidNativeApp()) {
       openInAppBrowser(localStorage.getItem("metagramLastBrowserUrl") || "https://www.google.com");
     }
+    return;
+  } else if (tab === "browser-plus") {
+    renderSectionPanel();
+    openBrowserPlus(localStorage.getItem("metagramLastBrowserPlusUrl") || "https://www.google.com");
     return;
   } else {
     state.conversationView = "active";
@@ -4302,6 +4849,7 @@ function renderHeader() {
     $("callBtn").classList.toggle("active-call", state.call.active && state.call.conversationId === conversation.id);
     $("videoCallBtn").classList.toggle("active-call", state.call.active && state.call.conversationId === conversation.id);
   }
+  updateSeeLocationButton();
   syncChatOptionsMenu();
 }
 
@@ -4393,6 +4941,7 @@ function showContactDetails() {
   }
   $("contactLockChatBtn").textContent = conversation.locked ? "Unlock chat" : "Lock chat";
   $("contactHideChatBtn").textContent = conversation.hidden ? "Unhide chat" : "Hide chat";
+  updateSeeLocationButton();
   $("contactDetailsModal").classList.remove("hidden");
 }
 
@@ -4694,18 +5243,23 @@ function renderMessages({ preserveScroll = true } = {}) {
     const searchHit = state.messageSearch.matches.includes(message.id);
     const currentHit = searchHit && state.messageSearch.matches[state.messageSearch.index] === message.id;
     const starred = (state.user.starredMessageIds || []).includes(message.id);
+    const savedState = message.savedState;
+    const isSaved = Boolean(savedState?.saved);
+    const savedByMe = savedState?.savedByUserId === state.user?.id;
+    const savedLabel = isSaved ? (savedByMe ? "You saved this message" : `${savedState.savedByUserName || "Someone"} saved this message`) : "";
     return `
       ${dateDivider}
       <article class="message ${own ? "own" : ""} ${message.pending ? "pending" : ""} ${selected ? "selected" : ""} ${searchHit ? "search-hit" : ""} ${currentHit ? "current-hit" : ""}" data-message="${message.id}" ${message.clientMessageId ? `data-client-message-id="${escapeHtml(message.clientMessageId)}"` : ""}>
         ${state.selectionMode ? `<label class="message-select"><input type="checkbox" data-select-message="${message.id}" ${selected ? "checked" : ""}> Select</label>` : ""}
         ${renderReplyPreview(message.replyTo)}
         ${renderMedia(message.media, message)}
-        ${message.text ? `<p>${renderMessageText(message.text, state.messageSearch.query)}</p>` : ""}
+        ${message.text ? `<p dir="auto" class="message-text-content">${renderMessageText(message.text, state.messageSearch.query)}</p>` : ""}
         ${renderReactions(message)}
         <footer>
           <time>${new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
           ${message.editedAt ? `<span class="edited-label">edited</span>` : ""}
           ${starred ? `<span class="star-label">saved</span>` : ""}
+          ${isSaved ? `<span class="saved-badge" title="${escapeHtml(savedLabel)}">★ ${escapeHtml(savedByMe ? "You saved" : (savedState.savedByUserName || "Saved"))}</span>` : ""}
           ${own ? renderOutgoingStatusMarkup(message, ticks) : ""}
         </footer>
         ${state.reactionPickerMessageId === message.id ? renderReactionPicker(message) : ""}
@@ -4786,10 +5340,12 @@ function exitSelectionMode() {
 
 function renderReplyPreview(replyTo) {
   if (!replyTo) return "";
+  const name = escapeHtml(replyTo.senderName || "User");
+  const text = escapeHtml(replyTo.text || replyTo.mediaName || "Message");
   return `
-    <div class="reply-preview">
-      <strong>${escapeHtml(replyTo.senderName || "User")}</strong>
-      <span>${escapeHtml(replyTo.text || replyTo.mediaName || "Message")}</span>
+    <div class="reply-preview" dir="auto">
+      <strong class="reply-preview-sender">${name}</strong>
+      <span class="reply-preview-text" dir="auto">${text}</span>
     </div>
   `;
 }
@@ -4899,6 +5455,7 @@ function renderReactionPicker(message) {
     `;
   }
   const isStarred = (state.user.starredMessageIds || []).includes(message.id);
+  const isSaved = Boolean(message.savedState?.saved);
   return `
     <div class="reaction-picker message-action-popover" role="menu" aria-label="Message actions">
       <div class="reaction-picker-reactions">
@@ -4908,7 +5465,7 @@ function renderReactionPicker(message) {
       <span class="message-action-divider" role="separator"></span>
       <div class="message-action-grid">
         ${renderMessageActionButton({ attrs: `data-action-reply="${message.id}"`, icon: "reply", label: "Reply" })}
-        ${renderMessageActionButton({ attrs: `data-star="${message.id}"`, icon: isStarred ? "saved" : "save", label: isStarred ? "Unsave" : "Save" })}
+        ${renderMessageActionButton({ attrs: `data-save-msg="${message.id}"`, icon: isSaved ? "saved" : "save", label: isSaved ? "Unsave" : "Save" })}
         ${canEditMessage(message) ? renderMessageActionButton({ attrs: `data-edit="${message.id}"`, icon: "edit", label: "Edit" }) : ""}
         ${message.senderId === state.user.id ? renderMessageActionButton({ attrs: `data-details="${message.id}"`, icon: "details", label: "Details" }) : ""}
         ${renderMessageActionButton({ attrs: `data-share-message="${message.id}"`, icon: "forward", label: "Forward" })}
@@ -5071,12 +5628,19 @@ function senderName(senderId) {
 
 function renderReplyComposer() {
   const message = state.messages.find((item) => item.id === state.replyToMessageId);
-  $("replyComposer").classList.toggle("hidden", !message);
+  const composer = $("replyComposer");
+  if (!composer) return;
+  composer.classList.toggle("hidden", !message);
   if (!message) {
-    $("replyComposerText").textContent = "";
+    if ($("replyComposerName")) $("replyComposerName").textContent = "";
+    if ($("replyComposerText")) $("replyComposerText").textContent = "";
     return;
   }
-  $("replyComposerText").innerHTML = `<strong>${escapeHtml(senderName(message.senderId))}</strong><span>${escapeHtml(messageSnippet(message))}</span>`;
+  const name = senderName(message.senderId);
+  const snippet = messageSnippet(message);
+
+  if ($("replyComposerName")) $("replyComposerName").textContent = name;
+  if ($("replyComposerText")) $("replyComposerText").textContent = snippet;
 }
 
 function clearReplyComposer() {
@@ -6717,6 +7281,7 @@ async function openConversationById(conversationId, messageId = null, knownConve
     state.lockedChatCode = "";
   }
   if (state.activeConversation?.id && state.activeConversation.id !== conversationId) {
+    saveMessageDraft(state.activeConversation.id, $("messageInput")?.value || "");
     const prevConversationId = state.activeConversation.id;
     recordViewedAfterViewingMessages(prevConversationId);
     const snapshot = {
@@ -6755,6 +7320,7 @@ async function openConversationById(conversationId, messageId = null, knownConve
   state.messages = conversation.locked ? [] : mergeOutboxIntoMessages(conversationId, initialCached);
   if (!conversation.locked) rehydrateOfflineMediaPreviews(conversationId).catch(() => {});
   renderMessages({ preserveScroll: false });
+  if ($("messageInput")) $("messageInput").value = getMessageDraft(conversationId);
   await loadMessages(conversationId);
   if (messageId) {
     const element = $("messages").querySelector(`[data-message="${CSS.escape(messageId)}"]`);
@@ -9053,6 +9619,7 @@ $("loginTab").addEventListener("click", () => setAuthMode("login"));
 $("signupTab").addEventListener("click", () => setAuthMode("signup"));
 $("passwordLoginTab").addEventListener("click", () => setAuthLoginMethod("password"));
 $("otpLoginTab").addEventListener("click", () => setAuthLoginMethod("otp"));
+$("calculatorCodeLoginTab")?.addEventListener("click", () => setAuthLoginMethod("code"));
 $("loginOtpForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   const submitButton = $("loginOtpSubmit");
@@ -10744,8 +11311,27 @@ $("declineCallBtn").addEventListener("click", () => {
   endCall(false, "declined");
 });
 $("endCallBtn").addEventListener("click", () => endCall(true));
+function adjustMessageInputHeight() {
+  const input = $("messageInput");
+  if (!input || input.tagName !== "TEXTAREA") return;
+  input.style.height = "auto";
+  const newHeight = Math.min(Math.max(input.scrollHeight, 42), 140);
+  input.style.height = `${newHeight}px`;
+}
+
 $("messageInput").addEventListener("input", () => {
+  adjustMessageInputHeight();
+  if (state.activeConversation?.id) {
+    saveMessageDraft(state.activeConversation.id, $("messageInput").value);
+  }
   if (state.activeConversation && state.socket?.connected) state.socket.emit("typing", { conversationId: state.activeConversation.id, typing: true });
+});
+
+$("messageInput").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    $("messageForm")?.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+  }
 });
 
 $("loginForm").addEventListener("submit", async (event) => {
@@ -10919,7 +11505,6 @@ $("profileForm").addEventListener("submit", async (event) => {
   const form = new FormData(event.target);
   const body = {
     notificationEnabled: $("notificationToggle")?.checked === true,
-    showMobileNumber: $("showMobileToggle")?.checked === true,
     messageAutoDelete: {
       enabled: $("messageAutoDeleteToggle").checked,
       ttlHours: Number($("messageAutoDeleteTtl")?.value || 24)
@@ -11061,6 +11646,11 @@ $("sectionPanelContent").addEventListener("click", async (event) => {
     openInAppBrowser(browserTarget.dataset.browserUrl);
     return;
   }
+  const browserPlusTarget = event.target.closest("[data-browser-plus-url]");
+  if (browserPlusTarget) {
+    openBrowserPlus(browserPlusTarget.dataset.browserPlusUrl);
+    return;
+  }
   const callHistory = event.target.closest("[data-call-conversation]");
   if (callHistory) {
     await openConversationById(callHistory.dataset.callConversation);
@@ -11071,6 +11661,11 @@ $("sectionPanelContent").addEventListener("submit", (event) => {
     event.preventDefault();
     const input = $("browserUrlInput");
     openInAppBrowser(input?.value || "https://www.google.com");
+  }
+  if (event.target?.id === "browserPlusUrlForm") {
+    event.preventDefault();
+    const input = $("browserPlusUrlInput");
+    openBrowserPlus(input?.value || "https://www.google.com");
   }
 });
 
@@ -11291,6 +11886,20 @@ $("messages").addEventListener("click", async (event) => {
   const detailsButton = event.target.closest("[data-details]");
   if (detailsButton) {
     showMessageDetails(detailsButton.dataset.details);
+    return;
+  }
+  const saveMsgButton = event.target.closest("[data-save-msg]");
+  if (saveMsgButton) {
+    const id = saveMsgButton.dataset.saveMsg;
+    const message = state.messages.find((item) => item.id === id);
+    const isSaved = Boolean(message?.savedState?.saved);
+    const endpoint = isSaved ? `/api/messages/${id}/unsave` : `/api/messages/${id}/save`;
+    const res = await api(endpoint, { method: "POST" });
+    if (res?.ok && message) {
+      message.savedState = res.savedState;
+      renderMessages({ preserveScroll: true });
+      closeReactionPicker();
+    }
     return;
   }
   const starButton = event.target.closest("[data-star]");
@@ -11543,6 +12152,7 @@ $("messageForm").addEventListener("submit", (event) => {
   }
   sendTextMessage(state.activeConversation.id, text, state.replyToMessageId);
   $("messageInput").value = "";
+  saveMessageDraft(state.activeConversation.id, "");
   clearReplyComposer();
 });
 
@@ -12043,4 +12653,5 @@ initImageViewer();
 renderEmojiPicker();
 if ($("cameraSelect")) $("cameraSelect").value = state.cameraFacingMode;
 enhanceNativeSelects();
+initAccountManagementHandlers();
 state.bootstrapPromise = bootstrap();
