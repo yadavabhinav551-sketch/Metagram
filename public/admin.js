@@ -44,7 +44,8 @@ const ADMIN_SECTIONS = {
   settings: { title: "Settings", description: "Configure access, appearance and platform data." },
   "app-updates": { title: "App Updates", description: "Manage automated GitHub Actions Android builds and release rollouts." },
   "account-mgmt": { title: "Account Management", description: "Monitor 30-day pending deletions and deactivated accounts." },
-  location: { title: "User Location Monitoring", description: "Device-wise GPS location records, live updates, and Leaflet map visualization." }
+  location: { title: "User Location Monitoring", description: "Device-wise GPS location records, live updates, and Leaflet map visualization." },
+  databases: { title: "Multi-Database Management", description: "Provider health monitoring, workload allocation, real-time pings, and circuit breakers." }
 };
 
 function showAdminSection(sectionName, persist = true) {
@@ -67,6 +68,9 @@ function showAdminSection(sectionName, persist = true) {
   }
   if (section === "account-mgmt" && adminState.token) {
     loadAccountManagement().catch(() => {});
+  }
+  if (section === "databases" && adminState.token) {
+    loadDatabasesMonitoring().catch(() => {});
   }
   if (section === "location" && adminState.token) {
     loadLocationMonitoring().then(() => {
@@ -2725,6 +2729,124 @@ $("fitMapToLiveUsersBtn")?.addEventListener("click", () => {
       const bounds = L.latLngBounds(coords);
       adminLeafletMapInstance.fitBounds(bounds, { padding: [50, 50], maxZoom: 15 });
     }
+  }
+});
+
+async function loadDatabasesMonitoring() {
+  if (!adminState.token) return null;
+  try {
+    const data = await adminApi("/api/admin/databases");
+    adminState.databasesData = data;
+    renderDatabasesMonitoring();
+    return data;
+  } catch (error) {
+    alert(error.message || "Could not load multi-database health metrics.");
+  }
+}
+
+function renderDatabasesMonitoring() {
+  const data = adminState.databasesData || {};
+  const counts = data.counts || { healthy: 0, degraded: 0, unreachable: 0, disabled: 0, failoverEvents: 0 };
+  const dbs = data.databases || {};
+  const auditLogs = Array.isArray(data.auditLogs) ? data.auditLogs : [];
+
+  if ($("cntHealthyDbs")) $("cntHealthyDbs").textContent = counts.healthy;
+  if ($("cntDegradedDbs")) $("cntDegradedDbs").textContent = counts.degraded;
+  if ($("cntUnreachableDbs")) $("cntUnreachableDbs").textContent = counts.unreachable;
+  if ($("cntDisabledDbs")) $("cntDisabledDbs").textContent = counts.disabled;
+  if ($("cntFailoverEvents")) $("cntFailoverEvents").textContent = counts.failoverEvents;
+
+  const gridEl = $("adminDatabasesGrid");
+  if (gridEl) {
+    const dbList = Object.values(dbs);
+    gridEl.innerHTML = dbList.map((db) => {
+      const isHealthy = db.status === "healthy";
+      const isDegraded = db.status === "degraded";
+      const isDisabled = db.status === "disabled" || !db.enabled;
+      const statusBadgeClass = isHealthy ? "active" : isDegraded ? "warning" : isDisabled ? "status-logged-out" : "danger";
+      const statusLabel = isHealthy ? "Healthy 🟢" : isDegraded ? "Degraded 🟡" : isDisabled ? "Disabled ⚙️" : "Unreachable 🔴";
+      const lastCheck = db.lastCheckAt ? new Date(db.lastCheckAt).toLocaleString() : "Never";
+
+      return `
+        <section class="panel content-panel" style="padding: 16px;">
+          <div class="section-heading" style="margin-bottom: 12px; display: flex; justify-content: space-between; align-items: flex-start;">
+            <div>
+              <h3>${escapeHtml(db.name)}</h3>
+              <p>${escapeHtml(db.provider)} · <strong>${escapeHtml(db.role)}</strong></p>
+            </div>
+            <span class="app-build-badge ${statusBadgeClass}">${escapeHtml(statusLabel)}</span>
+          </div>
+          <div class="app-build-meta" style="font-size: 12px; line-height: 1.6;">
+            <span>Latency: <strong>${db.latencyMs}ms</strong> · Last Ping: ${escapeHtml(lastCheck)}</span>
+            <span>Reads: <strong>${db.metrics?.reads || 0}</strong> · Writes: <strong>${db.metrics?.writes || 0}</strong> · Errors: <strong>${db.metrics?.errors || 0}</strong></span>
+            ${db.metrics?.lastError ? `<span style="color: #ef4444;">Last Error: ${escapeHtml(db.metrics.lastError)}</span>` : ""}
+          </div>
+          <div style="margin-top: 12px;">
+            <strong>Assigned Workloads:</strong>
+            <ul style="margin: 6px 0; padding-left: 20px; font-size: 12px;">
+              ${(db.assignedWorkloads || []).map((w) => `<li>${escapeHtml(w)}</li>`).join("")}
+            </ul>
+          </div>
+          <div style="margin-top: 12px; display: flex; justify-content: space-between; align-items: center;">
+            <button type="button" class="${db.enabled ? "secondary" : "primary"}" data-admin-toggle-db="${escapeHtml(db.key)}" ${db.key === "mongo_primary" ? "disabled title='Primary MongoDB cannot be disabled'" : ""}>
+              ${db.enabled ? "Disable Workload" : "Enable Workload"}
+            </button>
+            <small style="opacity: 0.7;">Key: <code>${escapeHtml(db.key)}</code></small>
+          </div>
+        </section>
+      `;
+    }).join("");
+  }
+
+  const auditEl = $("adminDatabasesAuditList");
+  if (auditEl) {
+    if (!auditLogs.length) {
+      auditEl.innerHTML = `<div class="app-build-card"><small class="settings-note">No database administrative actions or failover events recorded yet.</small></div>`;
+    } else {
+      auditEl.innerHTML = auditLogs.map((log) => `
+        <div class="app-build-card">
+          <div class="app-build-head">
+            <strong>${escapeHtml(log.action)} — Database: ${escapeHtml(log.databaseKey)}</strong>
+            <small>${new Date(log.timestamp).toLocaleString()}</small>
+          </div>
+          <div class="app-build-meta">
+            <span>Admin ID: <code>${escapeHtml(log.adminId)}</code></span>
+            <span>Details: ${escapeHtml(log.details)}</span>
+          </div>
+        </div>
+      `).join("");
+    }
+  }
+}
+
+document.addEventListener("click", async (event) => {
+  const toggleDbBtn = event.target.closest("[data-admin-toggle-db]");
+  if (toggleDbBtn) {
+    const key = toggleDbBtn.dataset.adminToggleDb;
+    if (key === "mongo_primary") {
+      alert("Primary MongoDB Atlas cannot be disabled as it is the primary source of truth.");
+      return;
+    }
+    const confirmed = confirm(`Are you sure you want to toggle database status for workload key "${key}"?`);
+    if (!confirmed) return;
+    try {
+      const res = await adminApi(`/api/admin/databases/${key}/toggle`, { method: "POST" });
+      alert("Database status updated.");
+      await loadDatabasesMonitoring();
+    } catch (err) {
+      alert(err.message || "Failed to update database status.");
+    }
+    return;
+  }
+});
+
+$("refreshDatabasesBtn")?.addEventListener("click", async () => {
+  const btn = $("refreshDatabasesBtn");
+  btn.disabled = true;
+  try {
+    await loadDatabasesMonitoring();
+  } finally {
+    btn.disabled = false;
   }
 });
 

@@ -52,6 +52,9 @@ const MONGODB_ADMIN_COLLECTION = process.env.MONGODB_ADMIN_COLLECTION || "admin_
 const MONGODB_ADMIN_TLS_ALLOW_INVALID_CERTIFICATES = String(process.env.MONGODB_ADMIN_TLS_ALLOW_INVALID_CERTIFICATES || "false").toLowerCase() === "true";
 const MONGODB_ADMIN_TLS_ALLOW_INVALID_HOSTNAMES = String(process.env.MONGODB_ADMIN_TLS_ALLOW_INVALID_HOSTNAMES || "false").toLowerCase() === "true";
 const MONGODB_KEEPALIVE_INTERVAL_MS = Number(process.env.MONGODB_KEEPALIVE_INTERVAL_MS || 10 * 60 * 1000);
+const NEON_DATABASE_URL = String(process.env.NEON_DATABASE_URL || "").trim();
+const TURSO_DATABASE_URL = String(process.env.TURSO_DATABASE_URL || "").trim();
+const TURSO_AUTH_TOKEN = String(process.env.TURSO_AUTH_TOKEN || "").trim();
 const VAPID_SUBJECT = process.env.VAPID_SUBJECT || "mailto:noreply@example.com";
 const VAPID_PUBLIC_KEY = process.env.VAPID_PUBLIC_KEY || "BJFx_-apG37EmMF3U9OGhPqb4jIoVAIZwCNB9PdXXCHCSOJ_XeuOT4HSuysiS-mBecx02TQxcdJ6HwP0CwDnA14";
 const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY || "JelHbPYGcFGSboEJCZrGfp5c9KTieNwi_ayRsfurjps";
@@ -7198,6 +7201,277 @@ app.get("/api/admin/location", authAdmin, (_req, res) => {
     adminLocationMonitoringEnabled: db.admin.adminLocationMonitoringEnabled !== false,
     users: locationData
   });
+});
+
+// MULTI-DATABASE MANAGEMENT & HEALTH ENGINE
+const databaseRegistry = {
+  mongo_primary: {
+    key: "mongo_primary",
+    name: "MongoDB Atlas Primary",
+    provider: "MongoDB Atlas",
+    role: "Primary (Source of Truth)",
+    status: "healthy",
+    enabled: true,
+    lastCheckAt: null,
+    latencyMs: 0,
+    assignedWorkloads: [
+      "Users & Authentication",
+      "Login Sessions",
+      "1-on-1 & Group Messaging",
+      "Delivery & Read Receipts",
+      "Real-time Presence & Socket.IO",
+      "GPS Location Records",
+      "Calls & Call History",
+      "Account Status & Deletions"
+    ],
+    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
+  },
+  mongo_admin: {
+    key: "mongo_admin",
+    name: "MongoDB Atlas Admin",
+    provider: "MongoDB Atlas",
+    role: "Admin Cluster",
+    status: "unknown",
+    enabled: true,
+    lastCheckAt: null,
+    latencyMs: 0,
+    assignedWorkloads: ["Admin Audit Logs", "Master Settings Controls", "CI/CD App Builds"],
+    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
+  },
+  neon_postgres: {
+    key: "neon_postgres",
+    name: "Neon PostgreSQL",
+    provider: "Neon Serverless Postgres",
+    role: "Secondary Relational",
+    status: "disabled",
+    enabled: false,
+    lastCheckAt: null,
+    latencyMs: 0,
+    assignedWorkloads: ["System Audit Logs", "App Build Metadata", "Analytical Reporting"],
+    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
+  },
+  turso_libsql: {
+    key: "turso_libsql",
+    name: "Turso / libSQL",
+    provider: "Turso Edge Database",
+    role: "Secondary Edge",
+    status: "disabled",
+    enabled: false,
+    lastCheckAt: null,
+    latencyMs: 0,
+    assignedWorkloads: ["Client Offline Outbox Metadata", "Edge Notification Cache"],
+    metrics: { reads: 0, writes: 0, errors: 0, lastError: null, lastSuccessAt: null }
+  }
+};
+
+const dbActionAuditLogs = [];
+
+function recordDbAuditLog(action, key, adminId, details) {
+  const entry = {
+    id: `dbal_${crypto.randomUUID()}`,
+    timestamp: new Date().toISOString(),
+    action,
+    databaseKey: key,
+    adminId: adminId || "system",
+    details
+  };
+  dbActionAuditLogs.unshift(entry);
+  if (dbActionAuditLogs.length > 50) dbActionAuditLogs.pop();
+  return entry;
+}
+
+async function pingMongoPrimary() {
+  const target = databaseRegistry.mongo_primary;
+  if (!target.enabled) {
+    target.status = "disabled";
+    return target;
+  }
+  const start = Date.now();
+  try {
+    if (mongoClient) {
+      await mongoClient.db(MONGODB_DB).command({ ping: 1 });
+      target.latencyMs = Date.now() - start;
+      target.status = "healthy";
+      target.lastCheckAt = new Date().toISOString();
+      target.metrics.lastSuccessAt = target.lastCheckAt;
+      target.metrics.reads++;
+    } else {
+      target.status = "degraded";
+      target.latencyMs = Date.now() - start;
+      target.lastCheckAt = new Date().toISOString();
+    }
+  } catch (err) {
+    target.status = "unreachable";
+    target.latencyMs = Date.now() - start;
+    target.metrics.errors++;
+    target.metrics.lastError = err.message || String(err);
+    target.lastCheckAt = new Date().toISOString();
+  }
+  return target;
+}
+
+async function pingMongoAdmin() {
+  const target = databaseRegistry.mongo_admin;
+  if (!target.enabled) {
+    target.status = "disabled";
+    return target;
+  }
+  const start = Date.now();
+  try {
+    if (adminMongoClient) {
+      await adminMongoClient.db(MONGODB_ADMIN_DB).command({ ping: 1 });
+      target.latencyMs = Date.now() - start;
+      target.status = "healthy";
+      target.lastCheckAt = new Date().toISOString();
+      target.metrics.lastSuccessAt = target.lastCheckAt;
+      target.metrics.reads++;
+    } else {
+      target.status = "unreachable";
+      target.latencyMs = 0;
+      target.metrics.lastError = MONGODB_ADMIN_URI ? "Admin MongoDB connection failed" : "MONGODB_ADMIN_URI not configured";
+      target.lastCheckAt = new Date().toISOString();
+    }
+  } catch (err) {
+    target.status = "unreachable";
+    target.latencyMs = Date.now() - start;
+    target.metrics.errors++;
+    target.metrics.lastError = err.message || String(err);
+    target.lastCheckAt = new Date().toISOString();
+  }
+  return target;
+}
+
+async function pingNeonPostgres() {
+  const target = databaseRegistry.neon_postgres;
+  if (!NEON_DATABASE_URL) {
+    target.status = "disabled";
+    target.metrics.lastError = "NEON_DATABASE_URL environment variable not configured";
+    target.lastCheckAt = new Date().toISOString();
+    return target;
+  }
+  if (!target.enabled) {
+    target.status = "disabled";
+    return target;
+  }
+  const start = Date.now();
+  try {
+    const res = await fetch(NEON_DATABASE_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "SELECT 1;" }),
+      signal: AbortSignal.timeout(5000)
+    });
+    target.latencyMs = Date.now() - start;
+    if (res.ok) {
+      target.status = "healthy";
+      target.metrics.lastSuccessAt = new Date().toISOString();
+      target.metrics.reads++;
+    } else {
+      target.status = "degraded";
+      target.metrics.errors++;
+      target.metrics.lastError = `HTTP ${res.status} response from Neon`;
+    }
+  } catch (err) {
+    target.status = "unreachable";
+    target.latencyMs = Date.now() - start;
+    target.metrics.errors++;
+    target.metrics.lastError = err.message || String(err);
+  }
+  target.lastCheckAt = new Date().toISOString();
+  return target;
+}
+
+async function pingTursoLibsql() {
+  const target = databaseRegistry.turso_libsql;
+  if (!TURSO_DATABASE_URL) {
+    target.status = "disabled";
+    target.metrics.lastError = "TURSO_DATABASE_URL environment variable not configured";
+    target.lastCheckAt = new Date().toISOString();
+    return target;
+  }
+  if (!target.enabled) {
+    target.status = "disabled";
+    return target;
+  }
+  const start = Date.now();
+  try {
+    const res = await fetch(`${TURSO_DATABASE_URL}/v2/pipeline`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${TURSO_AUTH_TOKEN}`
+      },
+      body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql: "SELECT 1;" } }] }),
+      signal: AbortSignal.timeout(5000)
+    });
+    target.latencyMs = Date.now() - start;
+    if (res.ok) {
+      target.status = "healthy";
+      target.metrics.lastSuccessAt = new Date().toISOString();
+      target.metrics.reads++;
+    } else {
+      target.status = "degraded";
+      target.metrics.errors++;
+      target.metrics.lastError = `HTTP ${res.status} response from Turso`;
+    }
+  } catch (err) {
+    target.status = "unreachable";
+    target.latencyMs = Date.now() - start;
+    target.metrics.errors++;
+    target.metrics.lastError = err.message || String(err);
+  }
+  target.lastCheckAt = new Date().toISOString();
+  return target;
+}
+
+async function runAllDatabasePings() {
+  await Promise.allSettled([
+    pingMongoPrimary(),
+    pingMongoAdmin(),
+    pingNeonPostgres(),
+    pingTursoLibsql()
+  ]);
+  return databaseRegistry;
+}
+
+app.get("/api/admin/databases", authAdmin, async (_req, res) => {
+  const dbs = await runAllDatabasePings();
+  const dbList = Object.values(dbs);
+
+  const counts = {
+    healthy: dbList.filter((d) => d.status === "healthy").length,
+    degraded: dbList.filter((d) => d.status === "degraded").length,
+    unreachable: dbList.filter((d) => d.status === "unreachable").length,
+    disabled: dbList.filter((d) => d.status === "disabled" || !d.enabled).length,
+    failoverEvents: dbActionAuditLogs.filter((l) => l.action.includes("FAILOVER") || l.action.includes("DISABLE")).length
+  };
+
+  res.json({
+    counts,
+    databases: dbs,
+    auditLogs: dbActionAuditLogs
+  });
+});
+
+app.post("/api/admin/databases/:key/toggle", authAdmin, async (req, res) => {
+  const { key } = req.params;
+  const target = databaseRegistry[key];
+  if (!target) {
+    return res.status(404).json({ error: "Invalid database key specified." });
+  }
+
+  if (key === "mongo_primary") {
+    return res.status(400).json({ error: "Primary MongoDB Atlas cannot be disabled as it is the primary source of truth." });
+  }
+
+  target.enabled = !target.enabled;
+  const actionName = target.enabled ? "ENABLE_DATABASE" : "DISABLE_DATABASE";
+  recordDbAuditLog(actionName, key, req.user?.id, `Database ${target.name} set to enabled=${target.enabled}`);
+
+  await runAllDatabasePings();
+  io.to("admins").emit("admin:databases-updated", { key, enabled: target.enabled, status: target.status });
+
+  res.json({ ok: true, database: target, auditLogs: dbActionAuditLogs });
 });
 
 app.patch("/api/admin/location/settings", authAdmin, (req, res) => {
