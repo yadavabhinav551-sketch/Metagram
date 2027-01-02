@@ -2545,6 +2545,84 @@ function renderLocationMonitoring() {
   const data = adminState.locationData || {};
   const users = Array.isArray(data.users) ? data.users : [];
 
+  // Summary counts
+  let cntOnline = 0;
+  let cntLiveGps = 0;
+  let cntLastKnown = 0;
+  let cntUnavailable = 0;
+
+  users.forEach((user) => {
+    if (user.isOnline) cntOnline++;
+    const validDevs = (user.devices || []).filter((d) => Number.isFinite(Number(d.latitude)) && Number.isFinite(Number(d.longitude)));
+    if (!validDevs.length) {
+      cntUnavailable++;
+    } else if (validDevs.some((d) => d.isLive)) {
+      cntLiveGps++;
+    } else {
+      cntLastKnown++;
+    }
+  });
+
+  if ($("cntOnlineUsers")) $("cntOnlineUsers").textContent = cntOnline;
+  if ($("cntLiveGpsUsers")) $("cntLiveGpsUsers").textContent = cntLiveGps;
+  if ($("cntLastKnownUsers")) $("cntLastKnownUsers").textContent = cntLastKnown;
+  if ($("cntUnavailableUsers")) $("cntUnavailableUsers").textContent = cntUnavailable;
+
+  // Render Live Users Panel (Online Users)
+  const liveUsersEl = $("adminLiveUsersList");
+  if (liveUsersEl) {
+    const onlineUsersList = users.filter((u) => u.isOnline);
+    if (!onlineUsersList.length) {
+      liveUsersEl.innerHTML = `<div class="app-build-card"><small class="settings-note">No users currently online.</small></div>`;
+    } else {
+      liveUsersEl.innerHTML = onlineUsersList.map((user) => {
+        const validDevs = (user.devices || []).filter((d) => Number.isFinite(Number(d.latitude)) && Number.isFinite(Number(d.longitude)));
+        if (!validDevs.length) {
+          return `
+            <div class="app-build-card">
+              <div class="app-build-head">
+                <strong>${escapeHtml(user.displayName)} (@${escapeHtml(user.handle)})</strong>
+                <span class="app-build-badge active">Online</span>
+              </div>
+              <div class="app-build-meta">
+                <span style="color: #ef4444;">📍 ${escapeHtml(user.locationUnavailabilityReason || "Location unavailable")}</span>
+              </div>
+            </div>
+          `;
+        }
+
+        return validDevs.map((dev) => {
+          const lat = Number(dev.latitude);
+          const lng = Number(dev.longitude);
+          const statusBadge = dev.statusLabel || (dev.isLive ? "Live Location" : "Last Known Location");
+          const statusClass = dev.isLive ? "active" : "verified";
+          const updatedTime = dev.updatedAt ? new Date(dev.updatedAt).toLocaleString() : "Unknown";
+          const mapsUrl = dev.googleMapsUrl || `https://www.google.com/maps?q=${lat},${lng}`;
+
+          return `
+            <div class="app-build-card">
+              <div class="app-build-head">
+                <strong>${escapeHtml(user.displayName)} (@${escapeHtml(user.handle)}) — ${escapeHtml(dev.deviceName)}</strong>
+                <div class="app-build-badges">
+                  <span class="app-build-badge active">Online</span>
+                  <span class="app-build-badge ${statusClass}">${escapeHtml(statusBadge)}</span>
+                </div>
+              </div>
+              <div class="app-build-meta">
+                <span>Latitude: <strong>${lat.toFixed(6)}</strong> · Longitude: <strong>${lng.toFixed(6)}</strong> (Accuracy: ${dev.accuracy ? `${Math.round(dev.accuracy)}m` : "Standard"})</span>
+                <span>Device: ${escapeHtml(dev.deviceName)} · OS: ${escapeHtml(dev.osName || "OS")} · Updated: ${escapeHtml(updatedTime)}</span>
+              </div>
+              <div class="app-build-actions">
+                <a class="admin-media-link" href="${escapeHtml(mapsUrl)}" target="_blank" rel="noopener noreferrer">Open Google Maps 📍</a>
+                <button type="button" class="secondary" data-user-action="view-location-map" data-id="${user.userId}" data-lat="${lat}" data-lng="${lng}">View on Map</button>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }).join("");
+    }
+  }
+
   // 1. Initialize or update Leaflet Map
   if (window.L && $("adminLeafletMap")) {
     if (!adminLeafletMapInstance) {
@@ -2639,6 +2717,16 @@ function renderLocationMonitoring() {
     }).join("");
   }
 }
+
+$("fitMapToLiveUsersBtn")?.addEventListener("click", () => {
+  if (adminLeafletMapInstance && adminLeafletMarkers.size > 0) {
+    const coords = Array.from(adminLeafletMarkers.values()).map((m) => m.getLatLng());
+    if (coords.length > 0) {
+      const bounds = L.latLngBounds(coords);
+      adminLeafletMapInstance.fitBounds(bounds, { padding: [50, 50], maxZoom: 15 });
+    }
+  }
+});
 
 $("adminChatLiveLocationToggle")?.addEventListener("change", async (event) => {
   const enabled = event.target.checked;

@@ -561,6 +561,14 @@
                 <button id="refreshLocationBtn" type="button">Refresh</button>
               </div>
 
+              <!-- Summary Counts Bar -->
+              <div id="adminLocationCountsBar" class="app-build-meta" style="margin-bottom: 24px; padding: 12px 16px; background: rgba(0, 168, 132, 0.08); border-radius: 12px; display: flex; gap: 16px; flex-wrap: wrap; justify-content: space-around; font-size: 13px;">
+                <span>🟢 Online Users: <strong id="cntOnlineUsers">0</strong></span>
+                <span>📡 Live GPS Users: <strong id="cntLiveGpsUsers" style="color: #00a884;">0</strong></span>
+                <span>⏱️ Last Known Location: <strong id="cntLastKnownUsers">0</strong></span>
+                <span>⚠️ Unavailable: <strong id="cntUnavailableUsers">0</strong></span>
+              </div>
+
               <!-- Master Settings Controls -->
               <div class="settings-grid" style="margin-bottom: 24px;">
                 <section class="panel content-panel">
@@ -583,13 +591,27 @@
                 </section>
               </div>
 
-              <!-- Leaflet Map Section -->
+              <!-- Live Users Section -->
               <section class="panel content-panel" style="margin-bottom: 24px;">
                 <div class="section-heading">
+                  <div>
+                    <h3>Live Users Panel</h3>
+                    <p>Real-time GPS status and coordinates for currently online users.</p>
+                  </div>
+                </div>
+                <div id="adminLiveUsersList" class="account-mgmt-list">
+                  <div class="app-build-card"><small class="settings-note">Loading online users location data...</small></div>
+                </div>
+              </section>
+
+              <!-- Leaflet Map Section -->
+              <section class="panel content-panel" style="margin-bottom: 24px;">
+                <div class="section-heading" style="display: flex; justify-content: space-between; align-items: center;">
                   <div>
                     <h3>Live Leaflet Location Map</h3>
                     <p>Real-time device location markers across OpenStreetMap tiles.</p>
                   </div>
+                  <button id="fitMapToLiveUsersBtn" type="button" class="secondary" style="font-size: 12px;">Fit Map to Live Users 📍</button>
                 </div>
                 <div id="adminLeafletMap" style="height: 420px; width: 100%; border-radius: 12px; background: #1f2937;"></div>
               </section>

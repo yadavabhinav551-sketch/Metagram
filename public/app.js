@@ -2567,12 +2567,14 @@ function initLocationSystem() {
 
   if (locationHeartbeatInterval === null) {
     locationHeartbeatInterval = setInterval(() => {
-      if (state.user && lastAcquiredPosition) {
-        sendLocationUpdate(lastAcquiredPosition);
-      } else if (state.user && "geolocation" in navigator) {
-        navigator.geolocation.getCurrentPosition(sendLocationUpdate, () => {}, { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
+      if (state.user && "geolocation" in navigator) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => sendLocationUpdate(pos),
+          (err) => console.warn("Periodic GPS heartbeat error:", err.message),
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
+        );
       }
-    }, 60000);
+    }, 30000);
   }
 
   window.__metagramLocationPermissionGranted = () => {
