@@ -2755,6 +2755,8 @@ function renderDatabasesMonitoring() {
   if ($("cntUnreachableDbs")) $("cntUnreachableDbs").textContent = counts.unreachable;
   if ($("cntDisabledDbs")) $("cntDisabledDbs").textContent = counts.disabled;
   if ($("cntFailoverEvents")) $("cntFailoverEvents").textContent = counts.failoverEvents;
+  if ($("cntPendingOutbox")) $("cntPendingOutbox").textContent = counts.pendingOutboxCount || 0;
+  if ($("cntDeadLetter")) $("cntDeadLetter").textContent = counts.deadLetterCount || 0;
 
   const gridEl = $("adminDatabasesGrid");
   if (gridEl) {
