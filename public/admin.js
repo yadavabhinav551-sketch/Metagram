@@ -2834,14 +2834,21 @@ document.addEventListener("click", async (event) => {
       alert("Primary MongoDB Atlas cannot be disabled as it is the primary source of truth.");
       return;
     }
-    const confirmed = confirm(`Are you sure you want to toggle database status for workload key "${key}"?`);
+    const targetDb = adminState.databasesData?.databases?.[key];
+    const willEnable = !targetDb?.enabled;
+    const actionText = willEnable ? "enable" : "disable";
+    const confirmed = confirm(`Are you sure you want to ${actionText} database workload for "${key}"?`);
     if (!confirmed) return;
+
+    toggleDbBtn.disabled = true;
     try {
       const res = await adminApi(`/api/admin/databases/${key}/toggle`, { method: "POST" });
-      alert("Database status updated.");
+      alert(res.message || `Database workload ${willEnable ? "enabled" : "disabled"}.`);
       await loadDatabasesMonitoring();
     } catch (err) {
       alert(err.message || "Failed to update database status.");
+    } finally {
+      toggleDbBtn.disabled = false;
     }
     return;
   }
